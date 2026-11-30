@@ -113,7 +113,11 @@ pub async fn remove_service(name: &str) -> bool {
 /// like an IPv6 address (contains `:`) — the same shape `security.rs`'s own
 /// source-address validator already accepts for both address families.
 pub fn rich_rule_spec(port: &str, proto: &str, action: &str, from: Option<&str>) -> String {
-    let verdict = if action.eq_ignore_ascii_case("deny") { "reject" } else { "accept" };
+    let verdict = if action.eq_ignore_ascii_case("deny") {
+        "reject"
+    } else {
+        "accept"
+    };
     match from {
         Some(src) => {
             let family = if src.contains(':') { "ipv6" } else { "ipv4" };
@@ -164,6 +168,20 @@ pub async fn allow_tcp_ports(ports: &[&str]) -> Vec<String> {
     }
     reload().await;
     failed
+}
+
+/// Operator-facing remediation hint for closing an unexpected TCP port,
+/// tailored to whichever firewall is actually enforcing on this host.
+pub fn deny_port_hint(port: u16, fw: Firewall) -> String {
+    match fw {
+        Firewall::Firewalld => format!(
+            "If this port is not needed, close it with: firewall-cmd --permanent --remove-port={port}/tcp && firewall-cmd --reload"
+        ),
+        Firewall::Ufw => format!("If this port is not needed, close it with: ufw deny {port}/tcp"),
+        Firewall::None => format!(
+            "If this port is not needed, stop the service listening on port {port}/tcp or block it in your firewall"
+        ),
+    }
 }
 
 async fn run(bin: &str, args: &[&str]) -> bool {

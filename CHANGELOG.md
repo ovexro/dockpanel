@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: security scanner false positives across malware, secrets, open ports, and security headers
+
+- **Malware scan (`scan_malware`)**: replaced the greedy `preg_replace .*/e` signature with a
+  delimiter-scoped POSIX ERE so legitimate patterns (such as Symfony HttpCache `Esi.php`) no
+  longer trigger false positives, fixed the non-POSIX `(?:GET|POST|REQUEST|COOKIE)` group, and
+  excluded only VCS metadata (`.git` and `.svn`) from both `find` and `grep` (keeping
+  `vendor`, `node_modules`, and writable upload/cache directories like `storage` and `cache`
+  scanned for compromised dependencies and webshells), with
+  `is_dir()` guards and `kill_on_drop(true)`.
+- **Secret scan (`scan_secrets`)**: expanded directory and file exclusions for translations, tests,
+  fixtures, caches, and type/map artifacts (reusing the shared base exclusion list), added an
+  in-memory pure-Rust `is_likely_credential_assignment` filter (running with `-m 10` and
+  deduplicating per file) to reject comments, PHP enum cases, paths, repeated characters,
+  framework casts/placeholders, and pure identifiers while preserving the redaction invariant so
+  matched secret values never enter findings.
+- **Open-port scan (`scan_open_ports`)**: built expected ports dynamically from the configured SSH
+  port and active mail/DNS services (`postfix`, `dovecot`, `pdns`/`named`/`bind9`/`unbound`/`dnsmasq`)
+  while keeping port `9090` excluded, checked loopback and `docker-proxy` listeners before
+  recording seen ports so a loopback binding cannot hide a public listener on the same port, and
+  replaced the hardcoded `ufw deny` remediation with firewall-aware hints via
+  `firewall::deny_port_hint`.
+- **Security-header scan (`scan_security_headers`)**: skipped non-site configs (`00-*.conf`,
+  `php-fpm.conf`, `default.conf`, `dockpanel.dev.conf`), stripped `#` comments, skipped configs
+  without an active `server {` block as well as reject/catch-all/disabled/redirect/ACME-only stubs,
+  and scoped `Strict-Transport-Security` checks to configs with an active `listen ... ssl`
+  directive (case-insensitive header matching). Pin: `tests/security-scanner-fp-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
