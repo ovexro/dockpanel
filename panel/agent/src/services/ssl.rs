@@ -437,11 +437,100 @@ pub const DNS_PROVIDER_DECLINED: &str = "[dns] ";
 /// outcome this guard exists to improve on.
 pub const FOREIGN_CERT_REFUSED: &str = "[foreign] ";
 
+/// Minimum remaining validity (in days) for an already-installed certificate
+/// to satisfy a non-renewal, non-forced [`provision_cert`] call without
+/// placing a duplicate ACME order.
+const EXISTING_CERT_REUSE_MIN_DAYS: i64 = 30;
+
+/// RAII cleanup guard for HTTP-01 challenge files created by a single ACME
+/// order. Removes ONLY the exact token paths this order wrote (on both success
+/// and early error paths), never wiping challenge files belonging to concurrent
+/// orders for other domains.
+struct ChallengeFileGuard {
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl ChallengeFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: std::path::PathBuf) {
+        self.paths.push(path);
+    }
+
+    async fn cleanup_now(&mut self) {
+        for path in self.paths.drain(..) {
+            tokio::fs::remove_file(&path).await.ok();
+        }
+    }
+}
+
+impl Drop for ChallengeFileGuard {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Check whether `cert_dir` already holds a readable `fullchain.pem` +
+/// `privkey.pem` pair covering `domain` with at least
+/// [`EXISTING_CERT_REUSE_MIN_DAYS`] days of validity remaining.
+async fn reusable_existing_cert_in(
+    cert_dir: &Path,
+    domain: &str,
+    profile: Option<String>,
+) -> Option<CertInfo> {
+    let cert_path = cert_dir.join("fullchain.pem");
+    let key_path = cert_dir.join("privkey.pem");
+    if !key_path.exists() {
+        return None;
+    }
+    let pem = tokio::fs::read_to_string(&cert_path).await.ok()?;
+    if cert_covers_domain(&pem, domain).is_err() {
+        return None;
+    }
+    let meta = cert_metadata(&pem).ok()?;
+    let days_remaining = (meta.not_after - chrono::Utc::now()).num_days();
+    if days_remaining < EXISTING_CERT_REUSE_MIN_DAYS {
+        return None;
+    }
+    let cert_path_str = cert_path.to_string_lossy().into_owned();
+    let expiry = get_cert_expiry(&cert_path_str).await;
+    Some(CertInfo {
+        cert_path: cert_path_str,
+        key_path: key_path.to_string_lossy().into_owned(),
+        expiry,
+        profile,
+    })
+}
+
+/// Whether a [`provision_cert`] call may reuse an existing valid certificate on
+/// disk instead of placing a fresh ACME order.
+///
+/// Reuse is skipped for renewals (`replaces_pem`), forced replacements
+/// (`replace_foreign`), and explicit ACME profile requests (e.g. `"shortlived"`
+/// must never return a cached 90-day `"classic"` certificate mislabelled as
+/// `"shortlived"`).
+fn may_reuse_existing_cert(opts: Option<&ProvisionOpts<'_>>) -> bool {
+    let is_renewal = opts.and_then(|o| o.replaces_pem).is_some();
+    let is_forced = opts.is_some_and(|o| o.replace_foreign);
+    let has_explicit_profile = opts.and_then(|o| o.profile).is_some();
+    !is_renewal && !is_forced && !has_explicit_profile
+}
+
 pub async fn provision_cert(
     account: &Account,
     domain: &str,
     opts: Option<&ProvisionOpts<'_>>,
 ) -> Result<CertInfo, String> {
+    // Serialise concurrent ACME orders for the same domain. Uses the `acme:`
+    // namespace rather than bare `domain` because callers such as
+    // `expose_domain` already hold `lock_site(domain)`.
+    let _acme_guard =
+        crate::site_lock::lock_site(&format!("acme:{}", normalise_dns_name(domain))).await;
+
     tracing::info!("Provisioning SSL for {domain}");
 
     // ⛔ THE CHOKE POINT. Asked before the order, not after, because the damage is
@@ -450,6 +539,21 @@ pub async fn provision_cert(
         if let Some(issuer) = foreign_installed_issuer(domain).await {
             tracing::warn!("Refusing ACME order for {domain}: installed certificate is from {issuer}");
             return Err(foreign_cert_refusal(domain, &issuer));
+        }
+    }
+
+    let profile_used = opts.and_then(|o| o.profile).map(String::from);
+
+    // If a concurrent caller (e.g. auto-SSL racing a manual provision click)
+    // already finished issuing a valid certificate while we waited on the
+    // per-domain ACME lock, return it rather than placing a duplicate order.
+    if may_reuse_existing_cert(opts) {
+        let cert_dir = Path::new(SSL_DIR).join(domain);
+        if let Some(existing) = reusable_existing_cert_in(&cert_dir, domain, None).await {
+            tracing::info!(
+                "Reusing existing valid SSL certificate for {domain} (>= {EXISTING_CERT_REUSE_MIN_DAYS} days remaining)"
+            );
+            return Ok(existing);
         }
     }
 
@@ -468,7 +572,6 @@ pub async fn provision_cert(
             }
         }
     }
-    let profile_used = opts.and_then(|o| o.profile).map(String::from);
     let mut order = account
         .new_order(&new_order)
         .await
@@ -480,6 +583,8 @@ pub async fn provision_cert(
     if !needs_challenge && !matches!(state.status, OrderStatus::Ready) {
         return Err(format!("{CA_DECLINED}The CA returned an unexpected order status: {:?}", state.status));
     }
+
+    let mut challenge_guard = ChallengeFileGuard::new();
 
     if needs_challenge {
         // Get authorizations and solve HTTP-01 challenge
@@ -505,10 +610,11 @@ pub async fn provision_cert(
             tokio::fs::create_dir_all(&challenge_dir)
                 .await
                 .map_err(|e| format!("Failed to create challenge dir: {e}"))?;
-            let challenge_path = format!("{challenge_dir}/{token}");
+            let challenge_path = std::path::PathBuf::from(&challenge_dir).join(&token);
             tokio::fs::write(&challenge_path, key_auth.as_str())
                 .await
                 .map_err(|e| format!("Failed to write challenge file: {e}"))?;
+            challenge_guard.track(challenge_path);
 
             tracing::info!("Challenge file written for {domain}");
 
@@ -556,13 +662,9 @@ pub async fn provision_cert(
     // Write the private key 0600-at-creation (no world-readable 0644 window).
     write_key_file(&key_path, &private_key_pem).await?;
 
-    // Clean up challenge files
-    let challenge_dir = format!("{ACME_WEBROOT}/.well-known/acme-challenge");
-    if let Ok(mut entries) = tokio::fs::read_dir(&challenge_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            tokio::fs::remove_file(entry.path()).await.ok();
-        }
-    }
+    // Clean up ONLY the challenge files written by this order (never wipe
+    // sibling domains' tokens out of the shared webroot directory).
+    challenge_guard.cleanup_now().await;
 
     // Parse expiry for response
     let expiry = get_cert_expiry(&cert_path).await;
@@ -588,6 +690,9 @@ pub async fn provision_cert_dns01(
     wildcard: bool,
     opts: Option<&ProvisionOpts<'_>>,
 ) -> Result<CertInfo, String> {
+    let _acme_guard =
+        crate::site_lock::lock_site(&format!("acme:{}", normalise_dns_name(domain))).await;
+
     let label = if wildcard { "wildcard" } else { "dns01" };
     tracing::info!("Provisioning SSL ({label}) for {domain}");
 
@@ -1714,5 +1819,125 @@ mod foreign_issuer_tests {
         assert!(msg.starts_with(FOREIGN_CERT_REFUSED), "refusal lost its marker: {msg}");
         assert!(msg.contains("DigiCert Inc"), "refusal does not name the issuer: {msg}");
         assert!(msg.contains("example.com"), "refusal does not name the domain: {msg}");
+    }
+
+    #[tokio::test]
+    async fn challenge_file_guard_removes_only_tracked_tokens() {
+        let dir = std::env::temp_dir()
+            .join(format!("dp-ssl-guard-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let own_a = dir.join("token-own-a");
+        let own_b = dir.join("token-own-b");
+        let sibling = dir.join("token-other-domain");
+
+        tokio::fs::write(&own_a, "auth-a").await.unwrap();
+        tokio::fs::write(&own_b, "auth-b").await.unwrap();
+        tokio::fs::write(&sibling, "auth-sibling").await.unwrap();
+
+        let mut guard = ChallengeFileGuard::new();
+        guard.track(own_a.clone());
+        guard.cleanup_now().await;
+
+        assert!(!own_a.exists(), "explicit cleanup must remove tracked token");
+        assert!(sibling.exists(), "explicit cleanup must preserve sibling tokens");
+
+        {
+            let mut drop_guard = ChallengeFileGuard::new();
+            drop_guard.track(own_b.clone());
+        }
+        assert!(!own_b.exists(), "Drop cleanup must remove tracked token on early return");
+        assert!(sibling.exists(), "Drop cleanup must preserve sibling tokens");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reusable_existing_cert_reuses_valid_pair_and_skips_short_or_wrong_certs() {
+        use rcgen::{CertificateParams, KeyPair};
+
+        let make_cert = |sans: &[&str], days_valid: i64| -> (String, String) {
+            let key = KeyPair::generate().unwrap();
+            let mut params =
+                CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            params.not_before = now - time::Duration::days(1);
+            params.not_after = now + time::Duration::days(days_valid);
+            let cert = params.self_signed(&key).unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+
+        // 1. Valid cert covering domain with 60 days remaining -> reused.
+        let dir = std::env::temp_dir()
+            .join(format!("dp-ssl-reuse-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (cert_pem, key_pem) = make_cert(&["reuse.example.com"], 60);
+        tokio::fs::write(dir.join("fullchain.pem"), &cert_pem).await.unwrap();
+        tokio::fs::write(dir.join("privkey.pem"), &key_pem).await.unwrap();
+        let info = reusable_existing_cert_in(&dir, "reuse.example.com", None)
+            .await
+            .expect("valid >= 30d cert should be reused");
+        assert!(info.cert_path.ends_with("fullchain.pem"));
+        assert!(info.key_path.ends_with("privkey.pem"));
+        assert!(info.expiry.is_some());
+
+        // 2. Expiring soon (< 30 days) -> not reused.
+        let (short_pem, _) = make_cert(&["reuse.example.com"], 15);
+        tokio::fs::write(dir.join("fullchain.pem"), &short_pem).await.unwrap();
+        assert!(
+            reusable_existing_cert_in(&dir, "reuse.example.com", None)
+                .await
+                .is_none(),
+            "cert expiring in < 30 days must not be reused"
+        );
+
+        // 3. Wrong domain -> not reused.
+        let (other_pem, _) = make_cert(&["other.example.com"], 60);
+        tokio::fs::write(dir.join("fullchain.pem"), &other_pem).await.unwrap();
+        assert!(
+            reusable_existing_cert_in(&dir, "reuse.example.com", None)
+                .await
+                .is_none(),
+            "cert for another domain must not be reused"
+        );
+
+        // 4. Missing private key -> not reused.
+        tokio::fs::write(dir.join("fullchain.pem"), &cert_pem).await.unwrap();
+        tokio::fs::remove_file(dir.join("privkey.pem")).await.unwrap();
+        assert!(
+            reusable_existing_cert_in(&dir, "reuse.example.com", None)
+                .await
+                .is_none(),
+            "cert without privkey.pem must not be reused"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn may_reuse_existing_cert_skips_renewals_forced_and_explicit_profiles() {
+        assert!(may_reuse_existing_cert(None));
+        assert!(may_reuse_existing_cert(Some(&ProvisionOpts::default())));
+        assert!(
+            !may_reuse_existing_cert(Some(&ProvisionOpts {
+                profile: Some("shortlived"),
+                ..Default::default()
+            })),
+            "explicit ACME profile must never reuse a cached cert"
+        );
+        assert!(
+            !may_reuse_existing_cert(Some(&ProvisionOpts {
+                replaces_pem: Some("-----BEGIN CERTIFICATE-----\n"),
+                ..Default::default()
+            })),
+            "renewal with replaces_pem must never reuse the old cert"
+        );
+        assert!(
+            !may_reuse_existing_cert(Some(&ProvisionOpts {
+                replace_foreign: true,
+                ..Default::default()
+            })),
+            "forced replace must never reuse the existing cert"
+        );
     }
 }

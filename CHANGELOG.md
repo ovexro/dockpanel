@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: Compose, SSL, and WireGuard edge cases
+
+- **WireGuard one-click template networking and privileges:** `deploy_app` now grants `NET_ADMIN` (never `SYS_MODULE`) and sets `net.ipv4.conf.all.src_valid_mark=1` for the `wireguard` template via side tables, and binds `/udp` template ports on `0.0.0.0` instead of `127.0.0.1` so UDP tunnel traffic is reachable externally while TCP templates stay loopback-only.
+- **`renew-ssl` plain-HTTP proxy upgrade:** `POST /ssl/{domain}/renew` with `runtime: None` now detects a plain-HTTP proxy vhost (no active `ssl_certificate` directive) via a shared `extract_proxy_port` + `vhost_paths` helper and upgrades it to HTTPS via `enable_ssl_for_site`. `upload_cert` and `provision_dns01` reuse the same helper instead of duplicate inline parsers.
+- **ACME concurrency and scoped HTTP-01 cleanup:** `provision_cert` and `provision_cert_dns01` now serialize concurrent orders per domain under the `acme:` lock namespace (preventing deadlocks with `lock_site(domain)`), `provision_cert` reuses an existing valid >=30-day certificate on non-renewal/non-forced calls, HTTP-01 challenge cleanup removes only the exact token files written by the current order (on both success and error paths via an RAII guard) instead of wiping `.well-known/acme-challenge/`, and the backend auto-SSL retry task exits early when a site already has SSL enabled or has been deleted.
+- **Compose `$$` unescaping and null/bare environment variables:** `parse_compose` now unescapes `$$` to `$` in both map and list `environment:` forms (so hashes like Argon2 work verbatim), omits YAML null and bare `- KEY` entries without reading host environment variables or emitting literal `"Null"`, rejects non-scalar values with an explicit error, and surfaces omitted keys as warnings in `compose_validate`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
