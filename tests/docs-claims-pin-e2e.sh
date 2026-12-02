@@ -126,7 +126,11 @@ else
     # word on either side rather than assuming a separator, since assuming one
     # is what made this check silently report "nothing" for the one suite whose
     # format differed.
-    got=$(bash "tests/$suite" 2>/dev/null | grep -iE '(pass(ed)?[^a-z]*[0-9]+|[0-9]+[^a-z]*pass(ed)?)' | tail -1 \
+    # </dev/null: this loop reads the table from its own stdin, and a suite that
+    # runs a stdin-forwarding wrapper (docker run -i, ssh) would swallow the REST
+    # of the table. The loop then ends early and the row count is silently short:
+    # that is how "13 rows" once stood in for 144.
+    got=$(bash "tests/$suite" 2>/dev/null </dev/null | grep -iE '(pass(ed)?[^a-z]*[0-9]+|[0-9]+[^a-z]*pass(ed)?)' | tail -1 \
           | grep -oiE '(pass(ed)?[^0-9a-z]*([0-9]+)|([0-9]+)[^0-9a-z]*pass(ed)?)' | head -1 | grep -oE '[0-9]+')
     if [ "$got" = "$want" ]; then
       ok "$suite reports $got assertions, as published"
