@@ -1554,6 +1554,15 @@ async fn compose_validate(
                         "message": "'entrypoint:' is not supported and will be ignored — the image's own ENTRYPOINT runs unchanged",
                     }));
                 }
+                if !svc.unvalued_env_vars.is_empty() {
+                    warnings.push(serde_json::json!({
+                        "service": svc.key,
+                        "message": format!(
+                            "Environment variable(s) without values ({}) are not inherited from the host and were omitted — set explicit values",
+                            svc.unvalued_env_vars.join(", ")
+                        ),
+                    }));
+                }
             }
         }
         Err(e) => {

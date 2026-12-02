@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: Compose `$$` unescaping and null/bare environment variables
+
+- **Compose parser (`parse_compose` / `compose_validate`)**: unescapes `$$` to `$` in both map and list `environment:` forms (so hashes like Argon2 work verbatim), omits YAML null and bare `- KEY` entries without reading host environment variables or emitting literal `"Null"`, rejects non-scalar values with an explicit error, and surfaces omitted keys as warnings in `compose_validate`. Pin: `tests/compose-env-parsing-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
