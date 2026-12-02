@@ -150,10 +150,16 @@ async fn system_info() -> Json<SystemInfo> {
 
     let mut services = Vec::new();
     for name in &service_names {
+        let (display_name, unit) = if *name == "ufw" {
+            let fw = crate::services::firewall::host_firewall_unit().await;
+            (fw.to_string(), fw.to_string())
+        } else {
+            ((*name).to_string(), (*name).to_string())
+        };
         let active = tokio::time::timeout(
             timeout,
             safe_command("systemctl")
-                .args(["is-active", "--quiet", name])
+                .args(["is-active", "--quiet", &unit])
                 .status(),
         )
         .await
@@ -162,7 +168,7 @@ async fn system_info() -> Json<SystemInfo> {
         .is_some_and(|s| s.success());
 
         services.push(ServiceStatus {
-            name: name.to_string(),
+            name: display_name,
             active,
         });
     }

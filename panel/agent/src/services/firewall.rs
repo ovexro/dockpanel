@@ -40,6 +40,48 @@ pub async fn detect() -> Firewall {
     .await
 }
 
+/// True when `firewalld` binaries are installed on this host.
+pub fn is_firewalld_installed() -> bool {
+    std::path::Path::new("/usr/bin/firewall-cmd").exists()
+        || std::path::Path::new("/usr/sbin/firewalld").exists()
+}
+
+/// Return the systemd unit name of the firewall this host uses (`"firewalld"`
+/// or `"ufw"`).
+///
+/// Unlike [`detect`], which only reports an actively enforcing firewall and
+/// caches once per process, this probes live state (active or installed) and
+/// falls back to the package-manager family default — so Diagnostics,
+/// Telemetry, and Services status inspect the host's real firewall even when
+/// it is currently stopped.
+pub async fn host_firewall_unit() -> &'static str {
+    let firewalld_installed = is_firewalld_installed();
+    // Only spawn firewalld probes when its binaries are present so Debian/Ubuntu
+    // hosts avoid two extra subprocesses per call.
+    if firewalld_installed
+        && (run("firewall-cmd", &["--state"]).await
+            || run("systemctl", &["is-active", "--quiet", "firewalld"]).await)
+    {
+        return "firewalld";
+    }
+    let ufw_installed = std::path::Path::new("/usr/sbin/ufw").exists()
+        || std::path::Path::new("/sbin/ufw").exists();
+    if ufw_installed && run("systemctl", &["is-active", "--quiet", "ufw"]).await {
+        return "ufw";
+    }
+    if firewalld_installed {
+        return "firewalld";
+    }
+    if ufw_installed || run("ufw", &["status"]).await {
+        return "ufw";
+    }
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        "firewalld"
+    } else {
+        "ufw"
+    }
+}
+
 /// Open `port`/tcp. Returns whether the port is now allowed.
 ///
 /// Unlike the code this replaces, the result is **returned** rather than

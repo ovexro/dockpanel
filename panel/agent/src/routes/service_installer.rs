@@ -67,6 +67,15 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let certbot_installed = which("certbot").await;
     let ufw_installed = which("ufw").await;
     let ufw_active = is_ufw_active().await;
+    let fw_backend = crate::services::firewall::host_firewall_unit().await;
+    let (fw_installed, fw_active) = if fw_backend == "firewalld" {
+        let installed =
+            crate::services::firewall::is_firewalld_installed() || which("firewall-cmd").await;
+        let active = is_active("firewalld").await;
+        (installed, active)
+    } else {
+        (ufw_installed, ufw_active)
+    };
     let fail2ban_installed = is_installed("fail2ban").await;
     let fail2ban_running = is_active("fail2ban").await;
 
@@ -95,6 +104,7 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
         "php": { "installed": php_installed, "running": php_running, "version": php_version },
         "certbot": { "installed": certbot_installed },
         "ufw": { "installed": ufw_installed, "active": ufw_active },
+        "firewall": { "backend": fw_backend, "installed": fw_installed, "active": fw_active },
         "fail2ban": { "installed": fail2ban_installed, "running": fail2ban_running },
         "powerdns": { "installed": pdns_installed, "running": pdns_running },
         "redis": { "installed": redis_installed, "running": redis_running },

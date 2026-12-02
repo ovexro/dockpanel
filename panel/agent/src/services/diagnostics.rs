@@ -373,10 +373,13 @@ async fn check_services() -> Vec<DiagnosticFinding> {
         }
     }
 
-    // Check optional services
+    // Check optional services — resolve the firewall unit dynamically so
+    // firewalld hosts check `firewalld` instead of raising a bogus `ufw`
+    // inactive warning.
+    let firewall_unit = crate::services::firewall::host_firewall_unit().await;
     let optional_services = [
         ("fail2ban", "Intrusion prevention"),
-        ("ufw", "Firewall"),
+        (firewall_unit, "Firewall"),
     ];
 
     for (service, label) in &optional_services {
