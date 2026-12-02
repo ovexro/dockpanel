@@ -284,34 +284,8 @@ async fn upload_cert(
         ))?;
 
     // Enable SSL in nginx — read existing config to determine runtime
-    let site_conf = format!("{}/{}.conf", crate::services::nginx::sites_dir(), body.domain);
-    let content = tokio::fs::read_to_string(&site_conf).await.unwrap_or_default();
-    let is_proxy = content.contains("proxy_pass");
-
-    let site_config = SiteConfig {
-        runtime: if is_proxy { "proxy".to_string() } else { "php".to_string() },
-        root: Some("/var/www".to_string()),
-        proxy_port: if is_proxy {
-            content.lines().find(|l| l.contains("proxy_pass"))
-                .and_then(|l| l.split(':').last())
-                .and_then(|s| s.trim_end_matches(';').trim().parse().ok())
-        } else { None },
-        php_socket: None,
-        ssl: None, ssl_cert: None, ssl_key: None,
-        rate_limit: None, max_upload_mb: None,
-        php_memory_mb: None, php_max_workers: None,
-        custom_nginx: None, php_preset: None, app_command: None,
-        fastcgi_cache: None,
-        redis_cache: None,
-        redis_db: None,
-        waf_enabled: None,
-        waf_mode: None,
-        csp_policy: None,
-        permissions_policy: None,
-        bot_protection: None,
-        pool_user: None,
-        pool_group: None,
-    };
+    let content = read_existing_vhost(&body.domain).await.unwrap_or_default();
+    let site_config = minimal_ssl_site_config_from_vhost(&content);
 
     let canonical = ssl::enable_ssl_for_site(&state.templates, &body.domain, &site_config)
         .await
@@ -487,7 +461,21 @@ async fn renew(
         // `reload`, and never fixing the reload. A warning is the whole remedy
         // this door owes.
         None => {
-            if let Err(e) = crate::services::nginx::reload().await {
+            let existing = read_existing_vhost(&domain).await;
+            let upgrade_port = existing
+                .as_deref()
+                .filter(|v| !vhost_has_ssl_certificate(v))
+                .and_then(extract_proxy_port);
+
+            if let Some(port) = upgrade_port {
+                let site_config = minimal_ssl_site_config("proxy", Some(port));
+                match ssl::enable_ssl_for_site(&state.templates, &domain, &site_config).await {
+                    Ok(outcome) => canonical = Some(outcome),
+                    Err(e) => tracing::warn!(
+                        "Nginx SSL upgrade after renewal failed for {domain}: {e}"
+                    ),
+                }
+            } else if let Err(e) = crate::services::nginx::reload().await {
                 tracing::warn!("Nginx reload after in-place renewal failed for {domain}: {e}");
             }
         }
@@ -677,39 +665,21 @@ async fn provision_dns01(
     // If NOT wildcard, enable SSL in nginx for this domain
     // (wildcard certs are applied per-site by the backend)
     let mut canonical = None;
-    if !body.wildcard {
-        let site_conf = format!("{}/{domain}.conf", crate::services::nginx::sites_dir());
-        if std::path::Path::new(&site_conf).exists() {
-            let content = tokio::fs::read_to_string(&site_conf).await.unwrap_or_default();
-            let is_proxy = content.contains("proxy_pass");
+    if !body.wildcard
+        && let Some(content) = read_existing_vhost(&domain).await
+    {
+        let site_config = minimal_ssl_site_config_from_vhost(&content);
 
-            let site_config = SiteConfig {
-                runtime: if is_proxy { "proxy".to_string() } else { "php".to_string() },
-                root: Some("/var/www".to_string()),
-                proxy_port: if is_proxy {
-                    content.lines().find(|l| l.contains("proxy_pass"))
-                        .and_then(|l| l.split(':').last())
-                        .and_then(|s| s.trim_end_matches(';').trim().parse().ok())
-                } else { None },
-                php_socket: None,
-                ssl: None, ssl_cert: None, ssl_key: None,
-                rate_limit: None, max_upload_mb: None,
-                php_memory_mb: None, php_max_workers: None,
-                custom_nginx: None, php_preset: None, app_command: None,
-                fastcgi_cache: None, redis_cache: None, redis_db: None,
-                waf_enabled: None, waf_mode: None,
-                csp_policy: None, permissions_policy: None, bot_protection: None,
-                pool_user: None, pool_group: None,
-            };
-
-            canonical = Some(
-                ssl::enable_ssl_for_site(&state.templates, &domain, &site_config)
-                    .await
-                    .map_err(|e| {
-                        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e })))
-                    })?,
-            );
-        }
+        canonical = Some(
+            ssl::enable_ssl_for_site(&state.templates, &domain, &site_config)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e })),
+                    )
+                })?,
+        );
     }
 
     Ok(Json(serde_json::json!({
@@ -722,6 +692,104 @@ async fn provision_dns01(
         "profile": cert_info.profile,
         "canonical_url": canonical,
     })))
+}
+
+/// Build a minimal `SiteConfig` for enabling SSL on an existing vhost when
+/// the caller did not supply a full site configuration (`upload_cert`,
+/// `provision_dns01`, or `renew` upgrading a plain-HTTP proxy vhost).
+fn minimal_ssl_site_config(runtime: &str, proxy_port: Option<u16>) -> SiteConfig {
+    SiteConfig {
+        runtime: runtime.to_string(),
+        root: Some("/var/www".to_string()),
+        proxy_port,
+        php_socket: None,
+        ssl: None,
+        ssl_cert: None,
+        ssl_key: None,
+        rate_limit: None,
+        max_upload_mb: None,
+        php_memory_mb: None,
+        php_max_workers: None,
+        custom_nginx: None,
+        php_preset: None,
+        app_command: None,
+        fastcgi_cache: None,
+        redis_cache: None,
+        redis_db: None,
+        waf_enabled: None,
+        waf_mode: None,
+        csp_policy: None,
+        permissions_policy: None,
+        bot_protection: None,
+        pool_user: None,
+        pool_group: None,
+    }
+}
+
+/// Derive a minimal proxy/php `SiteConfig` from an existing nginx vhost body.
+fn minimal_ssl_site_config_from_vhost(vhost: &str) -> SiteConfig {
+    let proxy_port = extract_proxy_port(vhost);
+    let runtime = if proxy_port.is_some() { "proxy" } else { "php" };
+    minimal_ssl_site_config(runtime, proxy_port)
+}
+
+/// Read the existing nginx vhost body for `domain` using the shared
+/// live/parked path resolution (`nginx::vhost_paths`), preferring the parked
+/// copy when the site is disabled.
+async fn read_existing_vhost(domain: &str) -> Option<String> {
+    let (in_service, parked) = crate::services::nginx::vhost_paths(domain);
+    if std::path::Path::new(&parked).exists() {
+        tokio::fs::read_to_string(&parked).await.ok()
+    } else {
+        tokio::fs::read_to_string(&in_service).await.ok()
+    }
+}
+
+/// Extract the local proxy target port from a rendered nginx vhost.
+///
+/// Matches a non-comment `proxy_pass` directive pointing at `127.0.0.1:<port>`
+/// or `localhost:<port>`, stripping trailing `/`, path suffixes, `;`, and
+/// inline `#` comments.
+fn extract_proxy_port(vhost: &str) -> Option<u16> {
+    for raw_line in vhost.lines() {
+        let code = raw_line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let mut tokens = code.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok != "proxy_pass" {
+                continue;
+            }
+            let Some(target) = tokens.next() else {
+                break;
+            };
+            let target = target.trim_end_matches(';');
+            let rest = target
+                .strip_prefix("http://")
+                .or_else(|| target.strip_prefix("https://"))
+                .unwrap_or(target);
+            let host_port = rest.split('/').next().unwrap_or(rest);
+            if let Some(port_str) = host_port
+                .strip_prefix("127.0.0.1:")
+                .or_else(|| host_port.strip_prefix("localhost:"))
+                && let Ok(port) = port_str.parse::<u16>()
+                && port > 0
+            {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a vhost already declares an active (non-commented) `ssl_certificate`
+/// directive.
+fn vhost_has_ssl_certificate(vhost: &str) -> bool {
+    vhost.lines().any(|raw_line| {
+        let code = raw_line.split('#').next().unwrap_or("").trim();
+        code.split_whitespace().any(|tok| tok == "ssl_certificate")
+    })
 }
 
 pub fn router() -> Router<AppState> {
@@ -782,5 +850,51 @@ mod renew_request_tests {
         assert_eq!(body.runtime.as_deref(), Some("php"));
         assert_eq!(body.root.as_deref(), Some("/var/www/x"));
         assert_eq!(body.profile.as_deref(), Some("classic"));
+    }
+
+    #[test]
+    fn extract_proxy_port_parses_loopback_and_localhost_targets() {
+        assert_eq!(
+            extract_proxy_port("server {\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n    }\n}"),
+            Some(8080)
+        );
+        assert_eq!(
+            extract_proxy_port("    proxy_pass http://127.0.0.1:8080/;"),
+            Some(8080)
+        );
+        assert_eq!(
+            extract_proxy_port("    proxy_pass http://localhost:3000/api; # comment :9999"),
+            Some(3000)
+        );
+        assert_eq!(
+            extract_proxy_port("    proxy_pass https://127.0.0.1:8443/;"),
+            Some(8443)
+        );
+    }
+
+    #[test]
+    fn extract_proxy_port_ignores_comments_and_non_proxy_vhosts() {
+        assert_eq!(
+            extract_proxy_port("# proxy_pass http://127.0.0.1:8080;\nfastcgi_pass unix:/run/php/php8.3-fpm.sock;"),
+            None
+        );
+        assert_eq!(
+            extract_proxy_port("server {\n    root /var/www/example;\n    index index.html;\n}"),
+            None
+        );
+        assert_eq!(
+            extract_proxy_port("    proxy_pass http://10.0.0.5:8080;"),
+            None
+        );
+    }
+
+    #[test]
+    fn vhost_has_ssl_certificate_ignores_comments() {
+        assert!(!vhost_has_ssl_certificate(
+            "# ssl_certificate /etc/dockpanel/ssl/a/fullchain.pem;\nproxy_pass http://127.0.0.1:8080;"
+        ));
+        assert!(vhost_has_ssl_certificate(
+            "    ssl_certificate /etc/dockpanel/ssl/a/fullchain.pem;"
+        ));
     }
 }

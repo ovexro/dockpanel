@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: `renew-ssl` plain-HTTP proxy vhost upgrade
+
+- **`POST /ssl/{domain}/renew` with `runtime: None`**: detects a plain-HTTP proxy vhost (no active `ssl_certificate` directive) via a shared `extract_proxy_port` + `read_existing_vhost` (`nginx::vhost_paths`) helper and upgrades it to HTTPS via `enable_ssl_for_site`. `upload_cert` and `provision_dns01` reuse the same helpers instead of duplicate inline parsers. Pin: `tests/renew-ssl-proxy-upgrade-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
