@@ -703,6 +703,78 @@ fn reattach_sidecar_if_any(
     Some(app_sidecar::attach_config(app_name))
 }
 
+/// Additional Linux capabilities granted to specific templates on top of the
+/// minimal baseline allowlist in [`deploy_app`].
+///
+/// Kept strictly minimal: WireGuard (`lscr.io/linuxserver/wireguard`) needs
+/// `NET_ADMIN` to create its `wg0` interface and manage routing/iptables.
+/// Kernel module loading capability is intentionally never granted (Linux >= 5.6
+/// ships WireGuard in-tree).
+static TEMPLATE_EXTRA_CAPS: &[(&str, &[&str])] = &[("wireguard", &["NET_ADMIN"])];
+
+/// Per-container sysctls applied to specific templates in [`deploy_app`].
+///
+/// WireGuard uses `fwmark` policy routing (`wg-quick`), which requires
+/// `net.ipv4.conf.all.src_valid_mark=1` inside the container's network namespace.
+static TEMPLATE_SYSCTLS: &[(&str, &[(&str, &str)])] =
+    &[("wireguard", &[("net.ipv4.conf.all.src_valid_mark", "1")])];
+
+/// Extra capabilities for a template beyond the baseline allowlist.
+fn template_extra_caps(id: &str) -> &'static [&'static str] {
+    TEMPLATE_EXTRA_CAPS
+        .iter()
+        .find(|(template_id, _)| *template_id == id)
+        .map(|(_, caps)| *caps)
+        .unwrap_or(&[])
+}
+
+/// Full `cap_add` list for a template: the minimal baseline plus any
+/// template-specific extra capabilities.
+fn template_cap_add(id: &str) -> Vec<String> {
+    let mut caps = vec![
+        "CHOWN".to_string(),
+        "SETUID".to_string(),
+        "SETGID".to_string(),
+        "NET_BIND_SERVICE".to_string(),
+        "DAC_OVERRIDE".to_string(),
+        "FOWNER".to_string(),
+        "SETFCAP".to_string(),
+    ];
+    for cap in template_extra_caps(id) {
+        if !caps.iter().any(|c| c == cap) {
+            caps.push((*cap).to_string());
+        }
+    }
+    caps
+}
+
+/// Container sysctls required by a template, if any.
+fn template_sysctls(id: &str) -> Option<HashMap<String, String>> {
+    TEMPLATE_SYSCTLS
+        .iter()
+        .find(|(template_id, _)| *template_id == id)
+        .map(|(_, pairs)| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        })
+}
+
+/// Host IP a template's published port binds to.
+///
+/// TCP templates bind `127.0.0.1` so traffic reaches them through the Nginx
+/// reverse proxy. UDP templates (such as WireGuard on `51820/udp`) cannot be
+/// proxied by HTTP Nginx and must bind `0.0.0.0` so external clients can reach
+/// the tunnel directly.
+fn template_bind_host_ip(container_port: &str) -> &'static str {
+    if container_port.ends_with("/udp") {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvVar {
     pub name: String,
@@ -4000,7 +4072,7 @@ pub async fn deploy_app(
     port_bindings.insert(
         template.container_port.to_string(),
         Some(vec![bollard::service::PortBinding {
-            host_ip: Some("127.0.0.1".to_string()),
+            host_ip: Some(template_bind_host_ip(template.container_port).to_string()),
             host_port: Some(port.to_string()),
         }]),
     );
@@ -4082,15 +4154,8 @@ pub async fn deploy_app(
         }),
         security_opt: Some(vec!["no-new-privileges:true".to_string()]),
         cap_drop: Some(vec!["ALL".to_string()]),
-        cap_add: Some(vec![
-            "CHOWN".to_string(),
-            "SETUID".to_string(),
-            "SETGID".to_string(),
-            "NET_BIND_SERVICE".to_string(),
-            "DAC_OVERRIDE".to_string(),
-            "FOWNER".to_string(),
-            "SETFCAP".to_string(),
-        ]),
+        cap_add: Some(template_cap_add(template.id)),
+        sysctls: template_sysctls(template.id),
         ..Default::default()
     };
 
@@ -8040,6 +8105,59 @@ mod tests {
 
         for (id, _) in TEMPLATE_GENERATED_HEX_ENV {
             assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
+        }
+    }
+
+    #[test]
+    fn wireguard_gets_net_admin_sysctl_and_udp_bind_without_sys_module() {
+        let wg = template_by_id("wireguard");
+        let caps = template_cap_add(wg.id);
+        assert!(caps.iter().any(|c| c == "NET_ADMIN"), "wireguard must receive NET_ADMIN");
+        assert!(
+            !caps.iter().any(|c| c == "SYS_MODULE"),
+            "wireguard must never receive SYS_MODULE"
+        );
+
+        let sysctls = template_sysctls(wg.id).expect("wireguard must declare sysctls");
+        assert_eq!(
+            sysctls.get("net.ipv4.conf.all.src_valid_mark").map(String::as_str),
+            Some("1")
+        );
+
+        assert_eq!(template_bind_host_ip(wg.container_port), "0.0.0.0");
+
+        for (id, extra_caps) in TEMPLATE_EXTRA_CAPS {
+            assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
+            for cap in *extra_caps {
+                assert_ne!(*cap, "SYS_MODULE", "SYS_MODULE must never be granted");
+                assert_ne!(*cap, "SYS_ADMIN", "SYS_ADMIN must never be granted");
+                assert_ne!(*cap, "ALL", "ALL must never be granted");
+            }
+        }
+        for (id, _) in TEMPLATE_SYSCTLS {
+            assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
+        }
+    }
+
+    #[test]
+    fn ordinary_tcp_templates_keep_loopback_bind_and_minimal_caps() {
+        for id in ["ghost", "vaultwarden"] {
+            let tmpl = template_by_id(id);
+            let caps = template_cap_add(tmpl.id);
+            assert!(
+                !caps.iter().any(|c| c == "NET_ADMIN"),
+                "{id} must not receive NET_ADMIN"
+            );
+            assert!(
+                !caps.iter().any(|c| c == "SYS_MODULE"),
+                "{id} must not receive SYS_MODULE"
+            );
+            assert!(template_sysctls(tmpl.id).is_none(), "{id} must not receive sysctls");
+            assert_eq!(
+                template_bind_host_ip(tmpl.container_port),
+                "127.0.0.1",
+                "{id} TCP port must stay bound to loopback"
+            );
         }
     }
 

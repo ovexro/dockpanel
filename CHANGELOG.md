@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed: WireGuard one-click template networking and privileges
+
+- **WireGuard template (`deploy_app`)**: grants `NET_ADMIN` (never `SYS_MODULE`) and sets `net.ipv4.conf.all.src_valid_mark=1` for the `wireguard` template via side tables, and binds `/udp` template ports on `0.0.0.0` instead of `127.0.0.1` so UDP tunnel traffic is reachable externally while TCP templates stay loopback-only. Pin: `tests/wireguard-template-networking-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
