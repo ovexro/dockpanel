@@ -53,7 +53,7 @@ export function DocHeader() {
         </Link>
         <Link
           to="/"
-          className="text-[13px] text-zinc-500 transition-colors hover:text-white"
+          className="text-[13px] text-[#8d8d97] transition-colors hover:text-white"
         >
           &larr; Back to home
         </Link>
@@ -75,7 +75,7 @@ export function DocFooter() {
               DockPanel
             </span>
           </Link>
-          <div className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] text-zinc-600">
+          <div className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] text-[#7c7c86]">
             {FOOTER_LINKS.map((l) => {
               const here = l.to === pathname;
               return (
@@ -102,8 +102,8 @@ export function DocFooter() {
           </div>
         </div>
         <div className="mt-8 flex flex-col items-start justify-between gap-2 border-t border-[#1e1e22] pt-6 sm:flex-row sm:items-center">
-          <span className="text-[12px] text-zinc-700">&copy; 2026 DockPanel</span>
-          <span className="text-[11px] text-zinc-700">Solo-developed &middot; AGPL v3</span>
+          <span className="text-[12px] text-[#7c7c86]">&copy; 2026 DockPanel</span>
+          <span className="text-[11px] text-[#7c7c86]">Solo-developed &middot; AGPL v3</span>
         </div>
       </div>
     </footer>
@@ -146,7 +146,7 @@ export function DocTitle({
             {title}
           </h1>
           <p className="mt-4 text-[15px] leading-relaxed text-[#a3a3ad]">{standfirst}</p>
-          {meta && <p className="mono tnum mt-6 text-[12px] text-[#3f3f46]">{meta}</p>}
+          {meta && <p className="mono tnum mt-6 text-[12px] text-[#7c7c86]">{meta}</p>}
         </div>
       </div>
     </section>

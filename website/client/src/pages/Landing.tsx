@@ -88,11 +88,11 @@ function AnimatedTerminal() {
         setLines([{ text: '$ ' + command, cls: 'text-zinc-300' }]);
 
         const output: { text: string; cls: string; delay: number }[] = [
-          { text: '  Detecting OS... Ubuntu 24.04 LTS', cls: 'text-zinc-600', delay: 400 },
-          { text: `  Downloading dockpanel-api (${m.binary.api} MB)...`, cls: 'text-zinc-600', delay: 600 },
-          { text: '  Downloading dockpanel-agent...', cls: 'text-zinc-600', delay: 350 },
-          { text: '  Configuring nginx & PostgreSQL...', cls: 'text-zinc-600', delay: 500 },
-          { text: '  Starting services...', cls: 'text-zinc-600', delay: 400 },
+          { text: '  Detecting OS... Ubuntu 24.04 LTS', cls: 'text-[#7c7c86]', delay: 400 },
+          { text: `  Downloading dockpanel-api (${m.binary.api} MB)...`, cls: 'text-[#7c7c86]', delay: 600 },
+          { text: '  Downloading dockpanel-agent...', cls: 'text-[#7c7c86]', delay: 350 },
+          { text: '  Configuring nginx & PostgreSQL...', cls: 'text-[#7c7c86]', delay: 500 },
+          { text: '  Starting services...', cls: 'text-[#7c7c86]', delay: 400 },
           { text: '\u00A0', cls: '', delay: 250 },
           // No version number here. It said "v2.8.0" \u2014 thirty-six releases
           // stale \u2014 because a hardcoded version in a decorative animation is
@@ -128,14 +128,14 @@ function AnimatedTerminal() {
     // terminal and on all five product screenshots. What replaces it is the
     // thing a real session actually shows: who you are and where you are.
     <div ref={ref} className="w-full max-w-3xl border border-[#1e1e22] bg-[#0d0d0f]">
-      <div className="mono text-[11px] text-[#3f3f46] px-4 py-2.5 border-b border-[#1e1e22] flex items-center justify-between">
+      <div className="mono text-[11px] text-[#7c7c86] px-4 py-2.5 border-b border-[#1e1e22] flex items-center justify-between">
         <span>root@srv1:~</span>
         <span aria-hidden="true">{phase === 'done' ? 'exit 0' : 'ssh'}</span>
       </div>
       <div className="p-4 sm:p-5 font-mono text-[13px] leading-relaxed min-h-[220px]">
         {phase === 'typing' && (
           <div>
-            <span className="text-[#3f3f46]">$ </span>
+            <span className="text-[#7c7c86]">$ </span>
             <span className="text-[#e4e4e7]">{typing}</span>
             <span className="terminal-cursor">{'\u2588'}</span>
           </div>
@@ -165,7 +165,7 @@ function RamBar({ name, mb, max, highlight = false, delay = 0 }: {
   // they align, which is what makes a set of measurements comparable at all.
   return (
     <div ref={ref} className="flex items-center gap-3 sm:gap-4">
-      <span className={`w-20 sm:w-24 text-right text-sm shrink-0 ${highlight ? 'text-[#f4f4f5] font-medium' : 'text-[#6b6b74]'}`}>
+      <span className={`w-20 sm:w-24 text-right text-sm shrink-0 ${highlight ? 'text-[#f4f4f5] font-medium' : 'text-[#8d8d97]'}`}>
         {name}
       </span>
       <div className="flex-1 h-8 bg-[#101012] overflow-hidden border border-[#1e1e22]">
@@ -176,7 +176,7 @@ function RamBar({ name, mb, max, highlight = false, delay = 0 }: {
           className={`h-full ${highlight ? 'bg-[#f4f4f5]' : 'bg-[#2a2a30]'}`}
         />
       </div>
-      <span className={`mono tnum text-xs w-16 shrink-0 text-right ${highlight ? 'text-[#f4f4f5]' : 'text-[#6b6b74]'}`}>
+      <span className={`mono tnum text-xs w-16 shrink-0 text-right ${highlight ? 'text-[#f4f4f5]' : 'text-[#8d8d97]'}`}>
         {mb} MB
       </span>
     </div>
@@ -336,7 +336,7 @@ export default function Landing() {
               src={lightbox.src} alt={lightbox.alt}
               className="relative max-w-full max-h-full rounded-lg shadow-2xl"
             />
-            <button className="absolute top-6 right-6 p-2 text-zinc-500 hover:text-white transition-colors">
+            <button className="absolute top-6 right-6 p-2 text-[#8d8d97] hover:text-white transition-colors">
               <XIcon className="w-6 h-6" />
             </button>
           </motion.div>
@@ -350,7 +350,7 @@ export default function Landing() {
             <Logo className="h-6 w-6" />
             <span className="text-[17px] font-semibold text-[#f4f4f5] tracking-[-0.01em]">DockPanel</span>
           </Link>
-          <div className="hidden md:flex items-center gap-8 text-[13px] font-medium text-zinc-500">
+          <div className="hidden md:flex items-center gap-8 text-[13px] font-medium text-[#8d8d97]">
             <NavLink href="#features" label="Features" active={activeSection === 'features'} />
             <NavLink href="#compare" label="Compare" active={activeSection === 'compare'} />
             <Link to="/security" className="relative hover:text-white transition-colors pb-1">Security</Link>
@@ -358,7 +358,7 @@ export default function Landing() {
             <NavLink href="#faq" label="FAQ" active={activeSection === 'faq'} />
           </div>
           <div className="flex items-center gap-3">
-            <a href="https://github.com/ovexro/dockpanel" className="hidden sm:flex items-center gap-1.5 text-[13px] text-zinc-500 hover:text-white transition-colors">
+            <a href="https://github.com/ovexro/dockpanel" className="hidden sm:flex items-center gap-1.5 text-[13px] text-[#8d8d97] hover:text-white transition-colors">
               <Github className="w-4 h-4" />
               {stars !== null && (
                 <span className="flex items-center gap-1 text-xs">
@@ -390,7 +390,7 @@ export default function Landing() {
               transition={{ type: 'spring', damping: 30, stiffness: 300 }}
               className="fixed top-0 right-0 bottom-0 w-64 z-[70] bg-zinc-900 border-l border-zinc-800 p-6 md:hidden"
             >
-              <button onClick={() => setMobileMenu(false)} className="absolute top-4 right-4 p-1 text-zinc-500 hover:text-white transition-colors">
+              <button onClick={() => setMobileMenu(false)} className="absolute top-4 right-4 p-1 text-[#8d8d97] hover:text-white transition-colors">
                 <XIcon className="w-5 h-5" />
               </button>
               <div className="flex flex-col gap-6 mt-12 text-[15px] font-medium">
@@ -484,12 +484,12 @@ export default function Landing() {
                   transition={{ duration: 0.35, delay: 0.25 + i * 0.13 }}
                   className="flex items-baseline justify-between gap-4 py-3.5 border-b border-[#1e1e22]"
                 >
-                  <dt className="text-[#6b6b74] shrink-0">{label as string}</dt>
+                  <dt className="text-[#8d8d97] shrink-0">{label as string}</dt>
                   <dd className="flex items-baseline gap-3 min-w-0">
-                    <span className="hidden sm:block text-[11px] text-[#3f3f46] truncate">{note as string}</span>
+                    <span className="hidden sm:block text-[11px] text-[#7c7c86] truncate">{note as string}</span>
                     <span className="tnum text-[#f4f4f5] tabular-nums text-base">
                       <Counter value={n as number} delay={0.3 + i * 0.13} />
-                      <span className="text-[#6b6b74] ml-0.5">{unit as string}</span>
+                      <span className="text-[#8d8d97] ml-0.5">{unit as string}</span>
                     </span>
                   </dd>
                 </motion.div>
@@ -505,8 +505,8 @@ export default function Landing() {
             className="mt-14 max-w-3xl"
           >
             <div className="flex items-stretch border border-[#1e1e22] bg-[#101012] hover:border-[#2a2a30] transition-colors">
-              <span className="mono select-none px-4 sm:px-5 flex items-center text-[#3f3f46] border-r border-[#1e1e22]">$</span>
-              <code className="mono flex-1 min-w-0 overflow-x-auto whitespace-nowrap px-4 sm:px-5 py-4 text-[13px] sm:text-[15px] text-[#f4f4f5]">
+              <span className="mono select-none px-4 sm:px-5 flex items-center text-[#7c7c86] border-r border-[#1e1e22]">$</span>
+              <code className="mono flex-1 min-w-0 whitespace-normal sm:whitespace-nowrap sm:overflow-x-auto break-words px-4 sm:px-5 py-4 text-[13px] sm:text-[15px] text-[#f4f4f5]">
                 curl -sL dockpanel.dev/install.sh | sudo bash
               </code>
               <button
@@ -526,7 +526,7 @@ export default function Landing() {
               <a href="https://github.com/ovexro/dockpanel" className="text-sm font-medium text-[#a3a3ad] hover:text-[#f4f4f5] transition-colors inline-flex items-center gap-1.5">
                 <Github className="w-3.5 h-3.5" /> Source
               </a>
-              <p className="mono text-[11px] text-[#3f3f46] ml-auto">
+              <p className="mono text-[11px] text-[#7c7c86] ml-auto">
                 ubuntu · debian · rocky · alma · centos · fedora · arm64
               </p>
             </div>
@@ -547,7 +547,7 @@ export default function Landing() {
             />
             {/* Names no host. The demo box is private, and a landing page is
                 the wrong place to point traffic at it. */}
-            <figcaption className="mono text-[11px] text-[#3f3f46] mt-3">
+            <figcaption className="mono text-[11px] text-[#7c7c86] mt-3">
               the dashboard, unmodified — a real box, real numbers
             </figcaption>
           </motion.figure>
@@ -590,7 +590,7 @@ export default function Landing() {
                 {steps.map((step) => (
                   <div key={step.title}>
                     <dt className="mono text-[13px] text-[#f4f4f5] mb-1.5">{step.title}</dt>
-                    <dd className="text-[14px] text-[#6b6b74] leading-relaxed">{step.desc}</dd>
+                    <dd className="text-[14px] text-[#8d8d97] leading-relaxed">{step.desc}</dd>
                   </div>
                 ))}
               </dl>
@@ -609,7 +609,7 @@ export default function Landing() {
           One per row now, full measure, alternating which side the text sits
           on so the eye has somewhere to go. Nothing was added; the existing
           content was simply given the room to be legible.                  */}
-      <section id="features" className="rule py-24 lg:py-32">
+      <section id="features" className="rule py-20 lg:py-24">
         <div className="max-w-7xl mx-auto px-6">
           <div className="measure mb-16 lg:mb-20">
             <p className="eyebrow lg:pt-2">What you get</p>
@@ -618,7 +618,7 @@ export default function Landing() {
             </h2>
           </div>
 
-          <div className="space-y-20 lg:space-y-28">
+          <div className="space-y-16 lg:space-y-20">
             {showcase.map((feat, i) => (
               <motion.div key={i}
                 initial={{ opacity: 0, y: 16 }}
@@ -628,7 +628,7 @@ export default function Landing() {
                 className="grid lg:grid-cols-12 gap-y-6 lg:gap-x-12 items-start"
               >
                 <div className={`lg:col-span-4 ${i % 2 === 1 ? 'lg:order-2' : ''}`}>
-                  <p className="mono text-[11px] text-[#3f3f46] mb-3 tnum">
+                  <p className="mono text-[11px] text-[#7c7c86] mb-3 tnum">
                     {String(i + 1).padStart(2, '0')} / {String(showcase.length).padStart(2, '0')}
                   </p>
                   <h3 className="text-xl sm:text-2xl font-semibold text-[#f4f4f5] mb-3 leading-snug tracking-[-0.015em]">
@@ -675,9 +675,9 @@ export default function Landing() {
 
               <ul className="mt-10 border-t border-[#1e1e22] grid md:grid-cols-2 md:gap-x-12">
                 {allFeatures.map(({ name, desc }) => (
-                  <li key={name} className="border-b border-[#1e1e22] py-3.5 flex items-baseline gap-4">
+                  <li key={name} className="border-b border-[#1e1e22] py-3 flex items-baseline gap-4">
                     <span className="mono text-[13px] text-[#f4f4f5] shrink-0 w-[8.5rem] sm:w-[10rem]">{name}</span>
-                    <span className="text-[13px] text-[#6b6b74] leading-relaxed min-w-0">{desc}</span>
+                    <span className="text-[13px] text-[#8d8d97] leading-relaxed min-w-0">{desc}</span>
                   </li>
                 ))}
               </ul>
@@ -692,7 +692,7 @@ export default function Landing() {
           legible in one glance. They keep their prominence; only the framing
           changed, from a centred "The numbers." to a heading that says what
           the reader is looking at.                                         */}
-      <section id="compare" className="rule py-24 lg:py-32">
+      <section id="compare" className="rule py-20 lg:py-24">
         <div className="max-w-7xl mx-auto px-6">
           <div className="measure mb-14">
             <p className="eyebrow lg:pt-2">Compared</p>
@@ -712,7 +712,7 @@ export default function Landing() {
             <RamBar name="DockPanel" mb={m.idleInstall.dockpanel} max={m.idleInstall.hestiaCp} highlight delay={0} />
             <RamBar name="CloudPanel" mb={m.idleInstall.cloudPanel} max={m.idleInstall.hestiaCp} delay={0.1} />
             <RamBar name="HestiaCP" mb={m.idleInstall.hestiaCp} max={m.idleInstall.hestiaCp} delay={0.2} />
-            <p className="text-sm text-[#6b6b74] pt-2 leading-relaxed">
+            <p className="text-sm text-[#8d8d97] pt-2 leading-relaxed">
               cPanel and Plesk need a licence, so they are not measured here. Their documented
               minimums are {m.vendorMinimumGb.cPanel} GB and {m.vendorMinimumGb.plesk} GB of RAM.
               HestiaCP installs ClamAV by default, which alone holds about 980 MB.
@@ -725,8 +725,8 @@ export default function Landing() {
             <table className="w-full text-left min-w-[580px]">
               <thead>
                 <tr className="border-b border-[#1e1e22]">
-                  {['', 'Install', 'Price', 'Docker', 'Self-hosted'].map(h => (
-                    <th key={h} className={`px-5 py-4 mono text-[11px] font-normal text-[#3f3f46] uppercase tracking-[0.14em] ${h === 'Docker' || h === 'Self-hosted' ? 'text-center' : ''}`}>{h}</th>
+                  {['', 'Install', 'Price', 'Docker apps', 'Self-hosted'].map(h => (
+                    <th key={h} className={`px-5 py-4 mono text-[11px] font-normal text-[#7c7c86] uppercase tracking-[0.14em] ${h === 'Docker apps' || h === 'Self-hosted' ? 'text-center' : ''}`}>{h}</th>
                   ))}
                 </tr>
               </thead>
@@ -743,8 +743,8 @@ export default function Landing() {
                     <td className={`px-5 py-4 font-semibold text-sm ${row.hl ? 'text-white' : 'text-zinc-300'}`}>{row.n}</td>
                     <td className="px-5 py-4 text-sm">{row.t}</td>
                     <td className="px-5 py-4 text-sm">{row.p}</td>
-                    <td className="px-5 py-4 text-center">{row.d ? <CheckCircle2 className="w-4 h-4 text-white mx-auto" /> : <XIcon className="w-4 h-4 text-zinc-700 mx-auto" />}</td>
-                    <td className="px-5 py-4 text-center">{row.s ? <CheckCircle2 className="w-4 h-4 text-white mx-auto" /> : <XIcon className="w-4 h-4 text-zinc-700 mx-auto" />}</td>
+                    <td className="px-5 py-4 text-center">{row.d ? <><CheckCircle2 aria-hidden="true" className="w-4 h-4 text-white mx-auto" /><span className="sr-only">yes</span></> : <><XIcon aria-hidden="true" className="w-4 h-4 text-[#7c7c86] mx-auto" /><span className="sr-only">no</span></>}</td>
+                    <td className="px-5 py-4 text-center">{row.s ? <><CheckCircle2 aria-hidden="true" className="w-4 h-4 text-white mx-auto" /><span className="sr-only">yes</span></> : <><XIcon aria-hidden="true" className="w-4 h-4 text-[#7c7c86] mx-auto" /><span className="sr-only">no</span></>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -759,7 +759,7 @@ export default function Landing() {
           interesting claim is not the digit, it is the list of things that
           are not metered — so the terms are set as terms, and the figure
           sits in the margin column like every other measurement.          */}
-      <section id="pricing" className="rule py-24 lg:py-32">
+      <section id="pricing" className="rule py-20 lg:py-24">
         <div className="max-w-7xl mx-auto px-6">
           <div className="measure">
             <p className="eyebrow lg:pt-2">Price</p>
@@ -779,7 +779,7 @@ export default function Landing() {
                   ['licence', 'AGPL v3 — free software'],
                 ].map(([k, v]) => (
                   <div key={k} className="flex items-baseline justify-between gap-6 py-3 border-b border-[#1e1e22]">
-                    <dt className="text-[#6b6b74]">{k}</dt>
+                    <dt className="text-[#8d8d97]">{k}</dt>
                     <dd className="text-[#f4f4f5] tnum">{v}</dd>
                   </div>
                 ))}
@@ -792,8 +792,8 @@ export default function Landing() {
                 <a href="https://docs.dockpanel.dev" className="text-sm font-medium text-[#a3a3ad] hover:text-[#f4f4f5] transition-colors">
                   Read the docs
                 </a>
-                <p className="mono text-[11px] text-[#3f3f46] ml-auto">
-                  stuck? <a href="mailto:hello@dockpanel.dev" className="text-[#6b6b74] hover:text-[#f4f4f5] underline underline-offset-4 decoration-[#3f3f46] transition-colors">hello@dockpanel.dev</a>
+                <p className="mono text-[11px] text-[#7c7c86] ml-auto">
+                  stuck? <a href="mailto:hello@dockpanel.dev" className="text-[#8d8d97] hover:text-[#f4f4f5] underline underline-offset-4 decoration-[#3f3f46] transition-colors">hello@dockpanel.dev</a>
                 </p>
               </div>
 
@@ -829,7 +829,7 @@ export default function Landing() {
                   <a href="https://www.paypal.com/paypalme/ovexro" target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-[#a3a3ad] hover:text-[#f4f4f5] transition-colors">
                     PayPal
                   </a>
-                  <p className="mono text-[11px] text-[#3f3f46] ml-auto">entirely optional</p>
+                  <p className="mono text-[11px] text-[#7c7c86] ml-auto">entirely optional</p>
                 </div>
               </div>
             </div>
@@ -849,12 +849,12 @@ export default function Landing() {
                   className="w-full flex items-center justify-between gap-4 py-5 text-left group"
                 >
                   <span className="text-[15px] font-medium text-[#e4e4e7] group-hover:text-white transition-colors">{faq.q}</span>
-                  <ChevronDown className={`w-4 h-4 text-[#3f3f46] group-hover:text-[#a3a3ad] transition-all duration-200 shrink-0 ${openFaq === i ? 'rotate-180' : ''}`} />
+                  <ChevronDown className={`w-4 h-4 text-[#7c7c86] group-hover:text-[#a3a3ad] transition-all duration-200 shrink-0 ${openFaq === i ? 'rotate-180' : ''}`} />
                 </button>
                 <AnimatePresence>
                   {openFaq === i && (
                     <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.15 }} className="overflow-hidden">
-                      <p className="pb-5 text-[14px] text-[#6b6b74] leading-relaxed max-w-2xl">{faq.a}</p>
+                      <p className="pb-5 text-[14px] text-[#8d8d97] leading-relaxed max-w-2xl">{faq.a}</p>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -873,15 +873,15 @@ export default function Landing() {
                 <Logo className="h-6 w-6" />
                 <span className="text-[17px] font-semibold text-[#f4f4f5] tracking-[-0.01em]">DockPanel</span>
               </div>
-              <p className="text-[13px] text-zinc-600 max-w-xs leading-relaxed">
+              <p className="text-[13px] text-[#7c7c86] max-w-xs leading-relaxed">
                 Lightweight, Docker-native server management.<br />
                 Open source, self-hosted, zero cost.
               </p>
             </div>
             <div className="flex gap-16">
               <div>
-                <h4 className="text-[11px] font-bold text-zinc-500 uppercase tracking-widest mb-3">Product</h4>
-                <div className="flex flex-col gap-2.5 text-[13px] text-zinc-600">
+                <h4 className="text-[11px] font-bold text-[#8d8d97] uppercase tracking-widest mb-3">Product</h4>
+                <div className="flex flex-col gap-2.5 text-[13px] text-[#7c7c86]">
                   <a href="#features" className="hover:text-zinc-300 transition-colors">Features</a>
                   <Link to="/security" className="hover:text-zinc-300 transition-colors">Security</Link>
                   <a href="https://docs.dockpanel.dev" className="hover:text-zinc-300 transition-colors">Docs</a>
@@ -889,8 +889,8 @@ export default function Landing() {
                 </div>
               </div>
               <div>
-                <h4 className="text-[11px] font-bold text-zinc-500 uppercase tracking-widest mb-3">Legal</h4>
-                <div className="flex flex-col gap-2.5 text-[13px] text-zinc-600">
+                <h4 className="text-[11px] font-bold text-[#8d8d97] uppercase tracking-widest mb-3">Legal</h4>
+                <div className="flex flex-col gap-2.5 text-[13px] text-[#7c7c86]">
                   <Link to="/privacy" className="hover:text-zinc-300 transition-colors">Privacy</Link>
                   <Link to="/terms" className="hover:text-zinc-300 transition-colors">Terms</Link>
                 </div>
@@ -898,8 +898,8 @@ export default function Landing() {
             </div>
           </div>
           <div className="mt-10 pt-6 border-t border-zinc-800/40 flex flex-col sm:flex-row items-center justify-between gap-2">
-            <span className="text-[12px] text-zinc-700">&copy; 2026 DockPanel</span>
-            <span className="text-[11px] text-zinc-700">Solo-developed &middot; AGPL v3</span>
+            <span className="text-[12px] text-[#7c7c86]">&copy; 2026 DockPanel</span>
+            <span className="text-[11px] text-[#7c7c86]">Solo-developed &middot; AGPL v3</span>
           </div>
         </div>
       </footer>

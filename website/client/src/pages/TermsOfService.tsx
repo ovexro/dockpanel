@@ -70,7 +70,7 @@ const SECTIONS: LegalSection[] = [
             'Compliance with applicable laws and regulations in your jurisdiction',
             'Any content hosted on servers managed by DockPanel',
           ].map((item) => (
-            <li key={item} className="list-disc marker:text-[#3f3f46]">
+            <li key={item} className="list-disc marker:text-[#7c7c86]">
               {item}
             </li>
           ))}

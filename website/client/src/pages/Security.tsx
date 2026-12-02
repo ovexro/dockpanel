@@ -227,12 +227,12 @@ export default function Security() {
               key={k}
               className="flex items-baseline justify-between gap-6 border-b border-[#1e1e22] py-3"
             >
-              <dt className="text-[#6b6b74]">{k}</dt>
+              <dt className="text-[#8d8d97]">{k}</dt>
               <dd className="tnum text-[#f4f4f5]">{v}</dd>
             </div>
           ))}
         </dl>
-        <p className="mt-4 text-[12px] leading-relaxed text-[#6b6b74]">
+        <p className="mt-4 text-[12px] leading-relaxed text-[#8d8d97]">
           Latest audit: Round {POSTURE.latestAuditRound} ({POSTURE.latestAuditDate}). Counts
           cover all rounds combined.
         </p>
@@ -251,9 +251,9 @@ export default function Security() {
             <li key={row.title} className="border-b border-[#1e1e22] py-4">
               <div className="flex items-baseline justify-between gap-4">
                 <h3 className="text-[14px] font-semibold text-[#f4f4f5]">{row.title}</h3>
-                <span className="mono shrink-0 text-[11px] text-[#3f3f46]">{row.since}</span>
+                <span className="mono shrink-0 text-[11px] text-[#7c7c86]">{row.since}</span>
               </div>
-              <p className="mt-2 text-[13px] leading-relaxed text-[#6b6b74]">{row.text}</p>
+              <p className="mt-2 text-[13px] leading-relaxed text-[#8d8d97]">{row.text}</p>
             </li>
           ))}
         </ul>
@@ -265,7 +265,7 @@ export default function Security() {
             <span className="eyebrow">Verify a downloaded binary</span>
             <a
               href={`${SECURITY_MD}#verifying-release-signatures`}
-              className="mono text-[11px] text-[#6b6b74] transition-colors hover:text-[#f4f4f5]"
+              className="mono text-[11px] text-[#8d8d97] transition-colors hover:text-[#f4f4f5]"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -298,7 +298,7 @@ export default function Security() {
               <dt className="mono tnum shrink-0 text-[13px] text-[#f4f4f5] sm:w-[7rem]">
                 {row.window}
               </dt>
-              <dd className="min-w-0 text-[13px] leading-relaxed text-[#6b6b74]">{row.text}</dd>
+              <dd className="min-w-0 text-[13px] leading-relaxed text-[#8d8d97]">{row.text}</dd>
             </div>
           ))}
         </dl>
@@ -319,12 +319,12 @@ export default function Security() {
                   Round {r.round}
                 </span>
                 <h3 className="min-w-0 text-[14px] font-semibold text-[#f4f4f5]">{r.title}</h3>
-                <span className="mono ml-auto shrink-0 text-[11px] text-[#3f3f46]">{r.date}</span>
+                <span className="mono ml-auto shrink-0 text-[11px] text-[#7c7c86]">{r.date}</span>
               </div>
-              <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed text-[#6b6b74]">
+              <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed text-[#8d8d97]">
                 {r.bullets.map((b, i) => (
                   <li key={i} className="flex gap-3">
-                    <span aria-hidden="true" className="mono select-none text-[#3f3f46]">
+                    <span aria-hidden="true" className="mono select-none text-[#7c7c86]">
                       &mdash;
                     </span>
                     <span className="min-w-0">{b}</span>
@@ -335,7 +335,7 @@ export default function Security() {
           ))}
         </div>
 
-        <p className="mt-5 text-[12px] text-[#6b6b74]">
+        <p className="mt-5 text-[12px] text-[#8d8d97]">
           Full write-ups in{' '}
           <a
             href={`${SECURITY_MD}#past-security-work`}
@@ -369,10 +369,10 @@ export default function Security() {
               <span className="mono tnum shrink-0 text-[12px] text-[#f4f4f5] sm:w-[3.5rem]">
                 {a.ver}
               </span>
-              <span className="mono tnum shrink-0 text-[12px] text-[#3f3f46] sm:w-[5rem]">
+              <span className="mono tnum shrink-0 text-[12px] text-[#7c7c86] sm:w-[5rem]">
                 {a.date}
               </span>
-              <span className="min-w-0 text-[13px] leading-relaxed text-[#6b6b74]">{a.text}</span>
+              <span className="min-w-0 text-[13px] leading-relaxed text-[#8d8d97]">{a.text}</span>
             </div>
           ))}
         </div>
@@ -387,7 +387,7 @@ export default function Security() {
           {DEFAULTS.map(([t, d]) => (
             <div key={t} className="border-b border-[#1e1e22] py-3.5">
               <dt className="mono text-[13px] text-[#f4f4f5]">{t}</dt>
-              <dd className="mt-1 text-[13px] leading-relaxed text-[#6b6b74]">{d}</dd>
+              <dd className="mt-1 text-[13px] leading-relaxed text-[#8d8d97]">{d}</dd>
             </div>
           ))}
         </dl>
@@ -429,7 +429,7 @@ export default function Security() {
 
       {/* ── Sources ───────────────────────────────────────────────────── */}
       <DocSection id="sources" label="Sources" contentClassName="max-w-2xl">
-        <p className="text-[13px] leading-relaxed text-[#6b6b74]">
+        <p className="text-[13px] leading-relaxed text-[#8d8d97]">
           Audit and finding counts are tracked in{' '}
           <a href={SECURITY_MD} className={docLink} target="_blank" rel="noopener noreferrer">
             SECURITY.md
