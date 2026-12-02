@@ -859,6 +859,35 @@ pub async fn create(
                 let delays = [3u64, 30, 120, 300];
                 for (i, delay) in delays.iter().enumerate() {
                     tokio::time::sleep(Duration::from_secs(*delay)).await;
+                    // Early-exit if SSL was already enabled (e.g. manual provision or
+                    // custom cert upload) or the site was deleted while we slept.
+                    match sqlx::query_as::<_, (bool,)>(
+                        "SELECT ssl_enabled FROM sites WHERE id = $1",
+                    )
+                    .bind(site_id)
+                    .fetch_optional(&ssl_db)
+                    .await
+                    {
+                        Ok(Some((true,))) => {
+                            tracing::info!(
+                                "Auto-SSL skipped for {ssl_domain}: SSL already enabled"
+                            );
+                            if let Some(tx) = ssl_tx.take() {
+                                let _ = tx.send(true);
+                            }
+                            return;
+                        }
+                        Ok(None) => {
+                            tracing::info!(
+                                "Auto-SSL cancelled for {ssl_domain}: site no longer exists"
+                            );
+                            if let Some(tx) = ssl_tx.take() {
+                                let _ = tx.send(false);
+                            }
+                            return;
+                        }
+                        Ok(Some((false,))) | Err(_) => {}
+                    }
                     emit_step(&ssl_logs, site_id, "ssl", "Provisioning SSL certificate", "in_progress", None);
                     let mut ssl_body = serde_json::json!({
                         "email": ssl_email,
