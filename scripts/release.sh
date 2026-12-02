@@ -41,7 +41,7 @@ source /root/.cargo/env 2>/dev/null || true
 
 # ─── Build directory ───
 DIST="dist/release-${VERSION}"
-rm -rf "$DIST"
+rm -rf "${DIST:?}"
 mkdir -p "$DIST"
 
 # ─── Build x86_64 (native) ───
@@ -130,6 +130,9 @@ echo "  → Then verify per [[feedback_ship_verification_protocol]]: gh release 
 echo "    and fetch a published binary to confirm 0 DT_NEEDED."
 echo ""
 echo "Do NOT run 'gh release create' with $DIST/* — see the comment above this block."
+echo ""
+echo -e "${YELLOW}Before pushing: publish the docs and the website${NC} (Live Surfaces goes red if they lag):"
+echo "  scripts/deploy-sites.sh        # builds both, deploys via cf-pages-api"
 
 if [ "${1:-}" = "--publish" ]; then
   echo ""
