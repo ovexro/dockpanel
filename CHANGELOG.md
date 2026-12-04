@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.244.0]
+
+**If you run the WireGuard app:** redeploy it once after updating, so it gets the new privileges and port binding.
+
 ### Fixed: package queries failed inside the agent sandbox on the RHEL family
 
 The agent runs with `ProtectSystem=strict`, and `/var/cache/dnf` is not writable for it. dnf takes
