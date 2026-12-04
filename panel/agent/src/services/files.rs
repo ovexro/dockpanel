@@ -19,6 +19,18 @@ pub struct FileContent {
     pub modified: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkResult {
+    pub succeeded: Vec<String>,
+    pub failed: Vec<BulkFailure>,
+}
+
 /// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
 /// Prevents path traversal attacks.
 pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
@@ -297,6 +309,190 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy a file or directory recursively, skipping symlinks to avoid escaping
+/// the site root and refusing self-referential directory copies.
+pub async fn copy_entry(from: &Path, to: &Path) -> Result<(), String> {
+    if !from.exists() {
+        return Err("Source does not exist".into());
+    }
+    if to.exists() {
+        return Err("Destination already exists".into());
+    }
+    if from.is_dir() && (to == from || to.starts_with(from)) {
+        return Err("Cannot copy a directory into itself".into());
+    }
+    if let Some(parent) = to.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+        }
+    }
+
+    if from.is_dir() {
+        copy_dir_recursive(from, to).await
+    } else {
+        fs::copy(from, to)
+            .await
+            .map_err(|e| format!("Copy failed: {e}"))?;
+        Ok(())
+    }
+}
+
+async fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to)
+        .await
+        .map_err(|e| format!("Failed to create directory {}: {e}", to.display()))?;
+
+    let mut reader = fs::read_dir(from)
+        .await
+        .map_err(|e| format!("Failed to read directory {}: {e}", from.display()))?;
+
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|e| format!("Read entry error: {e}"))?
+    {
+        let src = entry.path();
+        let meta = match fs::symlink_metadata(&src).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        // Never follow or duplicate symlinks during recursive copy.
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst = to.join(entry.file_name());
+        if meta.is_dir() {
+            Box::pin(copy_dir_recursive(&src, &dst)).await?;
+        } else {
+            fs::copy(&src, &dst)
+                .await
+                .map_err(|e| format!("Failed to copy file {}: {e}", src.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Duplicate a file or directory within its parent directory.
+pub async fn duplicate_entry(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        return Err("Path does not exist".into());
+    }
+    let parent = path.parent().ok_or("Invalid path")?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_dir = path.is_dir();
+
+    let mut candidate_name = if is_dir || ext.is_none() {
+        format!("{stem} (copy)")
+    } else {
+        format!("{stem} (copy).{}", ext.unwrap())
+    };
+
+    let mut counter = 2;
+    while parent.join(&candidate_name).exists() {
+        candidate_name = if is_dir || ext.is_none() {
+            format!("{stem} (copy {counter})")
+        } else {
+            format!("{stem} (copy {counter}).{}", ext.unwrap())
+        };
+        counter += 1;
+    }
+
+    let target = parent.join(&candidate_name);
+    copy_entry(path, &target).await?;
+    Ok(candidate_name)
+}
+
+/// Copy multiple entries into `target_dir_rel` inside `/var/www/{domain}/`.
+pub async fn bulk_copy(
+    domain: &str,
+    sources: &[String],
+    target_dir_rel: &str,
+) -> Result<BulkResult, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    bulk_transfer_at(&base, sources, target_dir_rel, false).await
+}
+
+/// Move multiple entries into `target_dir_rel` inside `/var/www/{domain}/`.
+pub async fn bulk_move(
+    domain: &str,
+    sources: &[String],
+    target_dir_rel: &str,
+) -> Result<BulkResult, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    bulk_transfer_at(&base, sources, target_dir_rel, true).await
+}
+
+pub(crate) async fn bulk_transfer_at(
+    base: &Path,
+    sources: &[String],
+    target_dir_rel: &str,
+    is_move: bool,
+) -> Result<BulkResult, String> {
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let target_dir = resolve_within(base, target_dir_rel)?;
+    if !target_dir.is_dir() {
+        return Err("Target path is not a directory".into());
+    }
+
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+
+    for src_rel in sources {
+        let src_path = match resolve_within(base, src_rel) {
+            Ok(p) if p == canon_base => {
+                failed.push(BulkFailure {
+                    path: src_rel.clone(),
+                    error: "Refusing to operate on the site root itself".into(),
+                });
+                continue;
+            }
+            Ok(p) => p,
+            Err(e) => {
+                failed.push(BulkFailure {
+                    path: src_rel.clone(),
+                    error: e,
+                });
+                continue;
+            }
+        };
+
+        let Some(file_name) = src_path.file_name() else {
+            failed.push(BulkFailure {
+                path: src_rel.clone(),
+                error: "Invalid source path".into(),
+            });
+            continue;
+        };
+        let dst_path = target_dir.join(file_name);
+
+        let op_res = if is_move {
+            if src_path.is_dir() && (dst_path == src_path || dst_path.starts_with(&src_path)) {
+                Err("Cannot move a directory into itself".into())
+            } else {
+                rename_entry(&src_path, &dst_path).await
+            }
+        } else {
+            copy_entry(&src_path, &dst_path).await
+        };
+
+        match op_res {
+            Ok(()) => succeeded.push(src_rel.clone()),
+            Err(e) => failed.push(BulkFailure {
+                path: src_rel.clone(),
+                error: e,
+            }),
+        }
+    }
+
+    Ok(BulkResult { succeeded, failed })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +574,61 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn copy_and_duplicate_skip_symlinks_and_refuse_self_copy() {
+        let base = tmpbase();
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/file.txt"), "hello").unwrap();
+        symlink("/etc/passwd", base.join("src/secret-link")).unwrap();
+
+        copy_entry(&base.join("src"), &base.join("copied"))
+            .await
+            .expect("copy_entry should succeed");
+        assert_eq!(std::fs::read_to_string(base.join("copied/file.txt")).unwrap(), "hello");
+        assert!(!base.join("copied/secret-link").exists(), "symlinks must not be copied");
+
+        let dup_name = duplicate_entry(&base.join("src/file.txt"))
+            .await
+            .expect("duplicate_entry should succeed");
+        assert_eq!(dup_name, "file (copy).txt");
+        assert_eq!(std::fs::read_to_string(base.join("src/file (copy).txt")).unwrap(), "hello");
+
+        let self_copy = copy_entry(&base.join("src"), &base.join("src/nested")).await;
+        assert!(self_copy.is_err(), "copying a directory into itself must fail");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn bulk_transfer_at_handles_copy_move_and_root_refusal() {
+        let base = tmpbase();
+        std::fs::write(base.join("a.txt"), "alpha").unwrap();
+        std::fs::write(base.join("b.txt"), "beta").unwrap();
+        std::fs::create_dir_all(base.join("dest")).unwrap();
+
+        let copy_res = bulk_transfer_at(
+            &base,
+            &["a.txt".into(), ".".into()],
+            "dest",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(copy_res.succeeded, vec!["a.txt"]);
+        assert_eq!(copy_res.failed.len(), 1);
+        assert!(base.join("a.txt").exists());
+        assert_eq!(std::fs::read_to_string(base.join("dest/a.txt")).unwrap(), "alpha");
+
+        let move_res = bulk_transfer_at(&base, &["b.txt".into()], "dest", true)
+            .await
+            .unwrap();
+        assert_eq!(move_res.succeeded, vec!["b.txt"]);
+        assert!(!base.join("b.txt").exists());
+        assert_eq!(std::fs::read_to_string(base.join("dest/b.txt")).unwrap(), "beta");
+
         std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -53,6 +53,14 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Clipboard & bulk copy/move
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [clipboard, setClipboard] = useState<{
+    mode: "copy" | "cut";
+    items: string[];
+  } | null>(null);
+  const [pasting, setPasting] = useState(false);
+  const [actionMessage, setActionMessage] = useState("");
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -71,6 +79,7 @@ export default function Files() {
         );
         setEntries(data);
         setCurrentPath(path);
+        setSelected(new Set());
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to load directory");
       } finally {
@@ -181,6 +190,103 @@ export default function Files() {
     }
   };
 
+  const fullEntryPath = (name: string) =>
+    currentPath === "." ? name : `${currentPath}/${name}`;
+
+  const handleDuplicate = async (name: string) => {
+    setError("");
+    try {
+      const res = await api.post<{ success: boolean; name: string }>(
+        `/sites/${id}/files/duplicate`,
+        { path: fullEntryPath(name) }
+      );
+      setActionMessage(`Duplicated as ${res.name}`);
+      setTimeout(() => setActionMessage(""), 3000);
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to duplicate");
+    }
+  };
+
+  const handleCopyItems = useCallback(
+    (mode: "copy" | "cut", names: string[]) => {
+      if (names.length === 0) return;
+      const items = names.map((n) =>
+        currentPath === "." ? n : `${currentPath}/${n}`
+      );
+      setClipboard({ mode, items });
+      setActionMessage(
+        `${mode === "copy" ? "Copied" : "Cut"} ${items.length} item(s) to clipboard`
+      );
+      setTimeout(() => setActionMessage(""), 3000);
+    },
+    [currentPath]
+  );
+
+  const handlePaste = useCallback(async () => {
+    if (!clipboard || clipboard.items.length === 0 || pasting) return;
+    setPasting(true);
+    setError("");
+    try {
+      const endpoint =
+        clipboard.mode === "copy"
+          ? `/sites/${id}/files/bulk/copy`
+          : `/sites/${id}/files/bulk/move`;
+      const res = await api.post<{
+        succeeded: string[];
+        failed: { path: string; error: string }[];
+      }>(endpoint, {
+        sources: clipboard.items,
+        target_dir: currentPath,
+      });
+      if (res.failed.length > 0) {
+        const first = res.failed[0];
+        setError(
+          `${res.succeeded.length} succeeded, ${res.failed.length} failed — ${first.path}: ${first.error}`
+        );
+      } else {
+        setActionMessage(
+          `${clipboard.mode === "copy" ? "Copied" : "Moved"} ${res.succeeded.length} item(s)`
+        );
+        setTimeout(() => setActionMessage(""), 3000);
+      }
+      if (clipboard.mode === "cut" && res.succeeded.length > 0) {
+        setClipboard(null);
+      }
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Paste failed");
+    } finally {
+      setPasting(false);
+    }
+  }, [clipboard, pasting, id, currentPath, loadDir]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected.size > 0) {
+        e.preventDefault();
+        handleCopyItems("copy", Array.from(selected));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x" && selected.size > 0) {
+        e.preventDefault();
+        handleCopyItems("cut", Array.from(selected));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboard) {
+        e.preventDefault();
+        handlePaste();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected, clipboard, handleCopyItems, handlePaste]);
+
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
 
   return (
@@ -204,6 +310,17 @@ export default function Files() {
           <p className="text-sm text-dark-200 mt-1 font-mono">{site?.domain}</p>
         </div>
         <div className="flex items-center gap-2">
+          {clipboard && (
+            <button
+              onClick={handlePaste}
+              disabled={pasting}
+              className="px-3 py-2 bg-accent-500 text-white rounded-lg text-sm font-medium hover:bg-accent-600 disabled:opacity-50 transition-colors"
+            >
+              {pasting
+                ? "Pasting..."
+                : `Paste ${clipboard.items.length} (${clipboard.mode === "cut" ? "Move" : "Copy"})`}
+            </button>
+          )}
           <label className={`px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 cursor-pointer transition-colors ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
             {uploading ? "Uploading..." : "Upload"}
             <input
@@ -323,6 +440,39 @@ export default function Files() {
         </div>
       )}
 
+      {actionMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{actionMessage}</span>
+          <button onClick={() => setActionMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
+        </div>
+      )}
+
+      {clipboard && (
+        <div className="mb-4 px-4 py-2.5 rounded-lg text-xs border bg-dark-800 border-dark-500 text-dark-100 flex items-center justify-between gap-3">
+          <span className="font-mono">
+            Clipboard ({clipboard.mode === "cut" ? "Cut / Move" : "Copy"}):{" "}
+            {clipboard.items.length} item(s)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handlePaste}
+              disabled={pasting}
+              className="px-2.5 py-1 rounded bg-rust-500 text-white font-medium hover:bg-rust-600 disabled:opacity-50"
+            >
+              {pasting ? "Pasting..." : "Paste Here"}
+            </button>
+            <button
+              onClick={() => setClipboard(null)}
+              className="px-2.5 py-1 rounded bg-dark-700 text-dark-200 hover:bg-dark-600"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -334,6 +484,18 @@ export default function Files() {
             <table className="w-full">
               <thead>
                 <tr className="bg-dark-900 border-b border-dark-500">
+                  <th scope="col" className="px-4 py-3 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all for clipboard"
+                      checked={entries.length > 0 && selected.size === entries.length}
+                      onChange={() => {
+                        if (selected.size === entries.length) setSelected(new Set());
+                        else setSelected(new Set(entries.map((e) => e.name)));
+                      }}
+                      className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                    />
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3">
                     Name
                   </th>
@@ -343,7 +505,7 @@ export default function Files() {
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Modified
                   </th>
-                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
+                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-44">
                     Actions
                   </th>
                 </tr>
@@ -354,7 +516,7 @@ export default function Files() {
                     className="hover:bg-dark-700/30 transition-colors cursor-pointer"
                     onClick={goUp}
                   >
-                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={4}>
+                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={5}>
                       <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                       </svg>
@@ -364,7 +526,7 @@ export default function Files() {
                 )}
                 {entries.length === 0 && currentPath === "." && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
+                    <td colSpan={5} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
@@ -377,8 +539,24 @@ export default function Files() {
                   .map((entry) => (
                     <tr
                       key={entry.name}
-                      className="hover:bg-dark-700/30 transition-colors group"
+                      className={`hover:bg-dark-700/30 transition-colors group ${
+                        selected.has(entry.name) ? "bg-rust-500/10" : ""
+                      }`}
                     >
+                      <td className="px-4 py-3 w-10">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${entry.name}`}
+                          checked={selected.has(entry.name)}
+                          onChange={() => {
+                            const next = new Set(selected);
+                            if (next.has(entry.name)) next.delete(entry.name);
+                            else next.add(entry.name);
+                            setSelected(next);
+                          }}
+                          className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <button
                           onClick={() =>
@@ -408,6 +586,36 @@ export default function Files() {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={() => handleCopyItems("copy", [entry.name])}
+                            className="p-1 text-dark-300 hover:text-dark-50"
+                            title="Copy"
+                            aria-label="Copy"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 0 1 1.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 0 0-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 0 1-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 0 0-3.375-3.375h-1.5a1.125 1.125 0 0 1-1.125-1.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H9.75" />
+                            </svg>
+                          </button>
+                          <button
+                            onClick={() => handleCopyItems("cut", [entry.name])}
+                            className="p-1 text-dark-300 hover:text-warn-400"
+                            title="Cut"
+                            aria-label="Cut"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="m7.848 8.25 1.536.887M7.848 8.25a3 3 0 1 1-5.196-3 3 3 0 0 1 5.196 3Zm1.536.887a2.165 2.165 0 0 1 1.083 1.839c.005.351.054.695.14 1.024M9.384 9.137l2.077 1.199M7.848 15.75l1.536-.887m-1.536.887a3 3 0 1 1-5.196 3 3 3 0 0 1 5.196-3Zm1.536-.887a2.165 2.165 0 0 0 1.083-1.838c.005-.352.054-.695.14-1.025m-1.223 2.863 2.077-1.199m0-3.328a4.323 4.323 0 0 1 2.068-1.379l5.325-1.628a4.5 4.5 0 0 1 2.48-.044l.803.215-7.794 4.5m-2.882-1.664A4.33 4.33 0 0 0 10.607 12m3.736 0 7.794 4.5-.802.215a4.5 4.5 0 0 1-2.48-.043l-5.326-1.629a4.324 4.324 0 0 1-2.068-1.379M14.343 12l-2.882 1.664" />
+                            </svg>
+                          </button>
+                          <button
+                            onClick={() => handleDuplicate(entry.name)}
+                            className="p-1 text-dark-300 hover:text-rust-400"
+                            title="Duplicate"
+                            aria-label="Duplicate"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+                            </svg>
+                          </button>
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -615,6 +823,31 @@ export default function Files() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {selected.size > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-dark-800 border border-dark-500 rounded-xl shadow-2xl px-4 py-2.5 flex items-center gap-3">
+          <span className="text-xs font-mono font-medium text-dark-100">
+            {selected.size} selected
+          </span>
+          <button
+            onClick={() => handleCopyItems("copy", Array.from(selected))}
+            className="px-3 py-1 text-xs rounded-lg bg-dark-700 text-dark-100 hover:bg-dark-600 transition-colors"
+          >
+            Copy
+          </button>
+          <button
+            onClick={() => handleCopyItems("cut", Array.from(selected))}
+            className="px-3 py-1 text-xs rounded-lg bg-dark-700 text-warn-400 hover:bg-dark-600 transition-colors"
+          >
+            Cut
+          </button>
+          <button
+            onClick={() => setSelected(new Set())}
+            className="px-2.5 py-1 text-xs rounded-lg bg-dark-700 text-dark-200 hover:bg-dark-600 transition-colors"
+          >
+            Clear
+          </button>
         </div>
       )}
     </div>

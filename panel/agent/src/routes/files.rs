@@ -28,6 +28,17 @@ struct RenameBody {
 }
 
 #[derive(Deserialize)]
+struct DuplicateBody {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct BulkTransferBody {
+    sources: Vec<String>,
+    target_dir: String,
+}
+
+#[derive(Deserialize)]
 struct WriteBody {
     path: String,
     content: String,
@@ -85,6 +96,12 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text" {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e == "Cannot copy a directory into itself"
+        || e == "Cannot move a directory into itself"
+        || e == "Target path is not a directory"
+        || e.starts_with("Refusing to operate")
+    {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +203,72 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// POST /files/{domain}/copy
+async fn copy_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let from = files::resolve_safe_child(&domain, &body.from)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let to = files::resolve_safe_path(&domain, &body.to)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    files::copy_entry(&from, &to)
+        .await
+        .map_err(file_status)?;
+
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// POST /files/{domain}/duplicate
+async fn duplicate_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<DuplicateBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let safe = files::resolve_safe_child(&domain, &body.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    let new_name = files::duplicate_entry(&safe)
+        .await
+        .map_err(file_status)?;
+
+    Ok(Json(serde_json::json!({ "success": true, "name": new_name })))
+}
+
+/// POST /files/{domain}/bulk/copy
+async fn bulk_copy(
+    Path(domain): Path<String>,
+    Json(body): Json<BulkTransferBody>,
+) -> Result<Json<files::BulkResult>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let res = files::bulk_copy(&domain, &body.sources, &body.target_dir)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(res))
+}
+
+/// POST /files/{domain}/bulk/move
+async fn bulk_move(
+    Path(domain): Path<String>,
+    Json(body): Json<BulkTransferBody>,
+) -> Result<Json<files::BulkResult>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let res = files::bulk_move(&domain, &body.sources, &body.target_dir)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(res))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -253,5 +336,9 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/write", put(write_file))
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
+        .route("/files/{domain}/copy", post(copy_entry))
+        .route("/files/{domain}/duplicate", post(duplicate_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/bulk/copy", post(bulk_copy))
+        .route("/files/{domain}/bulk/move", post(bulk_move))
 }
