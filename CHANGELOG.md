@@ -47,6 +47,10 @@ when a different one is requested.
 - **Compose parser (`parse_compose` / `compose_validate`)**: unescapes `$$` to `$` in both map and list `environment:` forms (so hashes like Argon2 work verbatim), omits YAML null and bare `- KEY` entries without reading host environment variables or emitting literal `"Null"`, rejects non-scalar values with an explicit error, and surfaces omitted keys as warnings in `compose_validate`. Pin: `tests/compose-env-parsing-pin-e2e.sh`.
 - YAML merge keys inside `environment:` (`<<: *anchor`) are now expanded. Before, the anchored variables were silently lost.
 
+### Fixed: `firewalld` detection in diagnostics, telemetry, install status, and Settings
+
+- **Host firewall detection (`firewall.rs`, `diagnostics.rs`, `telemetry.rs`, `service_installer.rs`, `Settings.tsx`)**: added `firewall::is_firewalld_installed()` and `firewall::host_firewall_unit()` so `firewalld` hosts no longer emit false `service-inactive-ufw` diagnostics, report `firewall.backend` (`"firewalld"` / `"ufw"`) alongside an honest `ufw` field in `/services/install-status`, probe the real firewall unit in telemetry, and render `"Firewall (firewalld)"` with a non-destructive `"System"` badge in Settings. Pin: `tests/firewalld-status-detection-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately

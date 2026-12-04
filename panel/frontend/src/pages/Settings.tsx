@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; backend?: string }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -2817,10 +2817,24 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     }
   };
 
+  const isFirewalld = status?.firewall?.backend === "firewalld";
+
   const services = [
     { id: "php", label: "PHP", desc: "PHP-FPM for dynamic websites (WordPress, Laravel, etc.)", field: "php", checkInstalled: (s: ServiceStatus) => s?.php?.installed, checkRunning: (s: ServiceStatus) => s?.php?.running, extra: (s: ServiceStatus) => s?.php?.version ? `v${s.php.version}` : null },
     { id: "certbot", label: "Certbot", desc: "Let's Encrypt SSL certificates with auto-renewal", field: "certbot", checkInstalled: (s: ServiceStatus) => s?.certbot?.installed, checkRunning: () => true, extra: () => null },
-    { id: "ufw", label: "UFW Firewall", desc: "Firewall with default rules (SSH, HTTP, HTTPS, mail ports)", field: "ufw", checkInstalled: (s: ServiceStatus) => s?.ufw?.installed, checkRunning: (s: ServiceStatus) => s?.ufw?.active, extra: () => null },
+    {
+      id: "ufw",
+      label: isFirewalld ? "Firewall (firewalld)" : "UFW Firewall",
+      desc: isFirewalld
+        ? "System firewalld service managed by the OS (manage rules on the Security page)"
+        : "Firewall with default rules (SSH, HTTP, HTTPS, mail ports)",
+      field: "ufw",
+      checkInstalled: (s: ServiceStatus) =>
+        s?.firewall?.backend === "firewalld" ? s?.firewall?.installed : s?.ufw?.installed,
+      checkRunning: (s: ServiceStatus) =>
+        s?.firewall?.backend === "firewalld" ? s?.firewall?.active : s?.ufw?.active,
+      extra: () => null,
+    },
     { id: "fail2ban", label: "Fail2Ban", desc: "Intrusion prevention with SSH, Nginx, Postfix jails", field: "fail2ban", checkInstalled: (s: ServiceStatus) => s?.fail2ban?.installed, checkRunning: (s: ServiceStatus) => s?.fail2ban?.running, extra: () => null },
     { id: "powerdns", label: "PowerDNS", desc: "Self-hosted authoritative DNS server with HTTP API", field: "powerdns", checkInstalled: (s: ServiceStatus) => s?.powerdns?.installed, checkRunning: (s: ServiceStatus) => s?.powerdns?.running, extra: () => null },
     { id: "mail", label: "Mail Server", desc: "Postfix + Dovecot + OpenDKIM for email hosting", field: "mail", checkInstalled: () => mailStatus?.installed ?? null, checkRunning: () => mailStatus?.running ?? false, extra: () => null },
@@ -2930,7 +2944,13 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                     </div>
                   )}
                 </div>
-                {installed ? (
+                {svc.id === "ufw" && isFirewalld ? (
+                  <div className="flex items-center gap-2 shrink-0 ml-3">
+                    <span className="px-2.5 py-1 bg-dark-700 text-dark-200 border border-dark-500 rounded-lg text-[10px] font-medium uppercase tracking-wider">
+                      System
+                    </span>
+                  </div>
+                ) : installed ? (
                   <div className="flex items-center gap-2 shrink-0 ml-3">
                     <span className="text-[10px] text-dark-300 uppercase tracking-wider">Installed</span>
                     {(
