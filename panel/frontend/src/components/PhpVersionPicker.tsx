@@ -7,6 +7,7 @@ interface PhpVersion {
   installed: boolean;
   fpm_running: boolean;
   socket: string;
+  third_party_repo?: string;
 }
 
 interface Props {
@@ -210,6 +211,11 @@ export default function PhpVersionPicker({
               : `PHP ${value} is installed but its PHP-FPM service is not running.`}{" "}
             Sites cannot use it until that is fixed.
           </p>
+          {canInstall && selected && !selected.installed && selected.third_party_repo && (
+            <p className="text-xs text-dark-300 mt-1.5">
+              Installing PHP {value} adds {selected.third_party_repo} on this server.
+            </p>
+          )}
           {canInstall ? (
             <button
               type="button"
@@ -232,9 +238,12 @@ export default function PhpVersionPicker({
         <div className="mt-2">
           {installing && (
             <p className="text-xs text-dark-300 mb-2">
-              Installing PHP {installing}. This adds the packages and, on some distributions, a
-              PHP repository first — a few minutes is normal. It runs on the server, so leaving
-              this page will not stop it.
+              Installing PHP {installing}.{" "}
+              {selected?.third_party_repo
+                ? `This adds ${selected.third_party_repo} first, then installs the packages`
+                : "This adds the packages and, on some distributions, a PHP repository first"}{" "}
+              — a few minutes is normal. It runs on the server, so leaving this page will not stop
+              it.
             </p>
           )}
           <ProvisionLog

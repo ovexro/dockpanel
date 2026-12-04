@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; backend?: string }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -2820,7 +2820,18 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
   const isFirewalld = status?.firewall?.backend === "firewalld";
 
   const services = [
-    { id: "php", label: "PHP", desc: "PHP-FPM for dynamic websites (WordPress, Laravel, etc.)", field: "php", checkInstalled: (s: ServiceStatus) => s?.php?.installed, checkRunning: (s: ServiceStatus) => s?.php?.running, extra: (s: ServiceStatus) => s?.php?.version ? `v${s.php.version}` : null },
+    {
+      id: "php",
+      label: "PHP",
+      desc: "PHP-FPM for dynamic websites (WordPress, Laravel, etc.)",
+      field: "php",
+      checkInstalled: (s: ServiceStatus) => s?.php?.installed,
+      checkRunning: (s: ServiceStatus) => s?.php?.running,
+      extra: (s: ServiceStatus) =>
+        s?.php?.versions?.length
+          ? s.php.versions.map((v) => `v${v}`).join(", ")
+          : (s?.php?.version ? `v${s.php.version}` : null),
+    },
     { id: "certbot", label: "Certbot", desc: "Let's Encrypt SSL certificates with auto-renewal", field: "certbot", checkInstalled: (s: ServiceStatus) => s?.certbot?.installed, checkRunning: () => true, extra: () => null },
     {
       id: "ufw",

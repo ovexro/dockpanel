@@ -27,6 +27,12 @@ struct PhpVersion {
     installed: bool,
     fpm_running: bool,
     socket: String,
+    /// When installing this version requires configuring a third-party
+    /// repository that is not yet present on the server (e.g. Remi + EPEL/CRB
+    /// for non-native RPM versions), names that repository so the PHP picker
+    /// can disclose it before the admin clicks Install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    third_party_repo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -46,19 +52,17 @@ struct InstallResponse {
     version: String,
 }
 
-/// Check if a PHP-FPM version is installed.
-///
-/// On RPM boxes there is one `php-fpm` package rather than one per version, so
-/// `services::pkg::is_installed` collapses every `php{v}-fpm` onto it — a
-/// `true` there means "some PHP-FPM is installed", which is the wrong question
-/// for a page that lists five versions.
-///
-/// Asking it anyway reported **every** offered version as installed on a RHEL
-/// box. So on that family the real installed version is read from the package
-/// database and compared; on apt the per-version packages answer directly.
+/// Check if a PHP-FPM version is installed (Debian per-version package, Remi
+/// SCL parallel package on RPM, or system RPM `php-fpm` matching `version`).
 async fn is_installed(version: &str) -> bool {
-    if let Some(actual) = crate::services::pkg::installed_php_version().await {
-        return actual == version;
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        if crate::services::pkg::is_remi_php_installed(version).await {
+            return true;
+        }
+        return crate::services::pkg::installed_php_version()
+            .await
+            .as_deref()
+            == Some(version);
     }
     crate::services::pkg::is_installed(&format!("php{version}-fpm")).await
 }
@@ -74,7 +78,7 @@ async fn socket_exists(version: &str) -> bool {
 
 /// Check if PHP-FPM service is active.
 async fn is_fpm_running(version: &str) -> bool {
-    let unit = crate::services::pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = crate::services::pkg::php_fpm_unit_for(version).await;
     safe_command("systemctl")
         .args(["is-active", "--quiet", &unit])
         .output()
@@ -83,18 +87,75 @@ async fn is_fpm_running(version: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Pure decision: does installing `version` on an RPM host require configuring
+/// Remi SCL rather than using the distro's own repositories?
+///
+/// Returns `false` (native distro install, never touches Remi) when no system
+/// `php-fpm` is installed yet and the distro natively offers `version` (via an
+/// EL9 module stream or EL10/Fedora AppStream). Returns `true` otherwise.
+fn rpm_install_requires_remi(
+    version: &str,
+    system_php: Option<&str>,
+    streams: &[String],
+    available_native: Option<&str>,
+) -> bool {
+    if system_php.is_some() {
+        return true;
+    }
+    if !streams.is_empty() {
+        return !streams.iter().any(|s| s == version);
+    }
+    available_native != Some(version)
+}
+
 /// GET /php/versions — List all PHP versions with install/running status.
 async fn list_versions() -> Json<PhpListResponse> {
+    use crate::services::pkg;
+
+    let is_rpm = pkg::manager().await == pkg::PkgMgr::Rpm;
+    let (rpm_system_php, rpm_streams, rpm_avail_native, rpm_remi_installed, rpm_remi_notice) =
+        if is_rpm {
+            let sys = pkg::installed_php_version().await;
+            let streams = pkg::php_streams().await;
+            let avail = if sys.is_none() && streams.is_empty() {
+                pkg::available_rpm_php_version().await
+            } else {
+                None
+            };
+            let remi_installed = pkg::remi_repo_installed().await;
+            let notice = if remi_installed {
+                None
+            } else {
+                pkg::remi_repo_notice().await
+            };
+            (sys, streams, avail, remi_installed, notice)
+        } else {
+            (None, Vec::new(), None, false, None)
+        };
+
     let mut versions = Vec::new();
 
     for &v in ALLOWED_VERSIONS {
         let installed = is_installed(v).await;
         let real_socket = if installed {
-            crate::services::pkg::resolve_php_fpm_socket(v).await
+            pkg::resolve_php_fpm_socket(v).await
         } else {
             None
         };
         let fpm_running = installed && (is_fpm_running(v).await || real_socket.is_some());
+        let third_party_repo = if is_rpm
+            && !installed
+            && !rpm_remi_installed
+            && rpm_install_requires_remi(
+                v,
+                rpm_system_php.as_deref(),
+                &rpm_streams,
+                rpm_avail_native.as_deref(),
+            ) {
+            rpm_remi_notice.clone()
+        } else {
+            None
+        };
 
         versions.push(PhpVersion {
             version: v.to_string(),
@@ -103,18 +164,15 @@ async fn list_versions() -> Json<PhpListResponse> {
             // Falls back to the Debian-shaped guess when nothing real was found yet
             // (not installed, or FPM hasn't opened its socket) — same as before.
             socket: real_socket.unwrap_or_else(|| format!("/run/php/php{v}-fpm.sock")),
+            third_party_repo,
         });
     }
 
     Json(PhpListResponse { versions })
 }
 
-/// Install a PHP version on the RHEL family by selecting its module stream.
-///
-/// The version is chosen BEFORE the install, because `dnf install php-fpm` with
-/// no stream enabled resolves to the non-modular base package — PHP 8.0 on
-/// Rocky 9, older than every stream the box offers and long end-of-life, with
-/// nothing in the UI to say so.
+/// Install a PHP version from the distro's own RPM repositories (selecting a
+/// module stream on EL9, or installing directly on non-modular EL10/Fedora).
 async fn install_version_rpm(
     version: &str,
     use_module_stream: bool,
@@ -158,16 +216,115 @@ async fn install_version_rpm(
         tracing::info!("PHP {version}: no candidate for {}", skipped.join(" "));
     }
 
-    let unit = pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["enable", &unit]).output().await;
     let _ = safe_command("systemctl").args(["restart", &unit]).output().await;
 
     Ok(Json(settle(version, "was installed").await))
 }
 
+/// Install a parallel PHP version on RPM distributions (EL9, EL10, Fedora) via
+/// Remi's SCL packages (`php81-php-fpm`..`php85-php-fpm`), giving each version
+/// its own systemd unit and Unix socket without disturbing any other installed
+/// PHP version.
+async fn install_version_remi(
+    version: &str,
+) -> Result<Json<InstallResponse>, (StatusCode, Json<InstallResponse>)> {
+    use crate::services::pkg;
+
+    let fail = |msg: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(InstallResponse {
+                success: false,
+                message: msg,
+                version: version.to_string(),
+            }),
+        )
+    };
+
+    let prefix = pkg::remi_php_prefix(version)
+        .ok_or_else(|| fail(format!("Invalid PHP version: {version}")))?;
+    let unit = pkg::remi_php_fpm_unit(version)
+        .ok_or_else(|| fail(format!("Invalid PHP version: {version}")))?;
+
+    let added_remi = !pkg::remi_repo_installed().await;
+    if added_remi {
+        tracing::info!("Configuring Remi repository for parallel PHP {version}...");
+        pkg::add_repo(pkg::Repo::Remi).await.map_err(|e| {
+            fail(format!(
+                "Failed to configure Remi repository for PHP {version}: {e}"
+            ))
+        })?;
+    }
+
+    tracing::info!("Installing PHP {version} via Remi SCL ({prefix}-php-fpm)...");
+    let fpm_pkg = format!("{prefix}-php-fpm");
+    let cli_pkg = format!("{prefix}-php-cli");
+    if let Err(e) = pkg::install(&[fpm_pkg.as_str(), cli_pkg.as_str()]).await {
+        if added_remi {
+            pkg::remove_repo(pkg::Repo::Remi).await;
+        }
+        return Err(fail(format!("PHP {version} (Remi SCL) install failed: {e}")));
+    }
+
+    let exts: Vec<String> = COMMON_EXTENSIONS
+        .iter()
+        .filter_map(|e| pkg::remi_php_pkg_name(version, e))
+        .collect();
+    let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+    let skipped = pkg::install_available(&ext_refs)
+        .await
+        .map_err(|e| fail(format!("PHP {version} extension install failed: {e}")))?;
+    if !skipped.is_empty() {
+        tracing::info!(
+            "PHP {version} (Remi SCL): no candidate for {}",
+            skipped.join(" ")
+        );
+    }
+
+    // Remi SCL's default www.conf sets `listen.acl_users = apache`, which leaves
+    // nginx unable to connect to `/var/opt/remi/php{XY}/run/php-fpm/www.sock`
+    // (502 Permission denied). Grant nginx socket ACL access when the nginx user
+    // exists before starting the pool.
+    let acl_cmd = format!(
+        "set -e; if id nginx >/dev/null 2>&1 && [ -f /etc/opt/remi/{prefix}/php-fpm.d/www.conf ]; then \
+           sed -i -E 's/^(listen\\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\\1,nginx/' \
+             /etc/opt/remi/{prefix}/php-fpm.d/www.conf; \
+         fi"
+    );
+    let acl_out = safe_command_unsandboxed("bash", &[])
+        .args(["-c", &acl_cmd])
+        .output_with_timeout(std::time::Duration::from_secs(30))
+        .await
+        .map_err(|e| {
+            fail(format!(
+                "Failed to configure nginx socket ACL for PHP {version}: {e}"
+            ))
+        })?;
+    if !acl_out.status.success() {
+        let stderr = String::from_utf8_lossy(&acl_out.stderr);
+        return Err(fail(format!(
+            "Failed to configure nginx socket ACL for PHP {version}: {}",
+            stderr.trim()
+        )));
+    }
+
+    let _ = safe_command("systemctl")
+        .args(["enable", &unit])
+        .output()
+        .await;
+    let _ = safe_command("systemctl")
+        .args(["restart", &unit])
+        .output()
+        .await;
+
+    Ok(Json(settle(version, "was installed").await))
+}
+
 /// Enable and start this version's FPM unit, under whichever name the family uses.
 async fn start_fpm(version: &str) {
-    let unit = crate::services::pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = crate::services::pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl")
         .args(["enable", "--now", &unit])
         .output()
@@ -199,7 +356,7 @@ async fn settle(version: &str, what_happened: &str) -> InstallResponse {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 
-    let unit = crate::services::pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = crate::services::pkg::php_fpm_unit_for(version).await;
     InstallResponse {
         success: false,
         message: format!(
@@ -242,64 +399,30 @@ async fn install_version(
         return Ok(Json(settle(version, "was already installed").await));
     }
 
-    // The RHEL family installs a single unversioned `php-fpm` package rather
-    // than Debian's per-version `php{v}-fpm` packages — either by enabling a
-    // module stream (EL9: Rocky 9 / Alma 9 / CentOS 9) or directly from
-    // non-modular repositories (EL10: AlmaLinux 10 / Rocky 10 / CentOS 10,
-    // and Fedora 39+). Branch on the package family before reaching the apt
-    // machinery (apt-cache, deb.sury.org, ppa:ondrej/php).
+    // On RPM distributions (EL9, EL10, Fedora):
+    // - If no system `php-fpm` is installed yet and the distro's own repos offer
+    //   the requested version (EL9 module stream or EL10/Fedora non-modular
+    //   AppStream), install it natively without adding a third-party repo.
+    // - Otherwise (either the version isn't in distro repos, e.g. PHP 8.4/8.5 on
+    //   EL10, OR a different system PHP version is already installed and we need
+    //   this version in parallel), install via Remi SCL (`php{XY}-php-fpm`).
     if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
         let streams = crate::services::pkg::php_streams().await;
-        if !streams.is_empty() {
-            if !streams.iter().any(|s| s == version) {
-                return Err((
-                    StatusCode::NOT_IMPLEMENTED,
-                    Json(InstallResponse {
-                        success: false,
-                        message: format!(
-                            "PHP {version} is not offered by this system's package repositories. \
-                             Available versions here: {}. (Other versions would need the third-party \
-                             remi repository, which DockPanel does not configure.)",
-                            streams.join(", ")
-                        ),
-                        version: version.to_string(),
-                    }),
-                ));
-            }
-            return install_version_rpm(version, true).await;
+        let system_php = crate::services::pkg::installed_php_version().await;
+        let available_native = if system_php.is_none() && streams.is_empty() {
+            crate::services::pkg::available_rpm_php_version().await
+        } else {
+            None
+        };
+        if !rpm_install_requires_remi(
+            version,
+            system_php.as_deref(),
+            &streams,
+            available_native.as_deref(),
+        ) {
+            return install_version_rpm(version, !streams.is_empty()).await;
         }
-
-        match crate::services::pkg::available_rpm_php_version().await {
-            Some(avail) if avail == version => {
-                return install_version_rpm(version, false).await;
-            }
-            Some(avail) => {
-                return Err((
-                    StatusCode::NOT_IMPLEMENTED,
-                    Json(InstallResponse {
-                        success: false,
-                        message: format!(
-                            "PHP {version} is not offered by this system's package repositories. \
-                             Available version here: {avail}. (Other versions would need the \
-                             third-party remi repository, which DockPanel does not configure.)"
-                        ),
-                        version: version.to_string(),
-                    }),
-                ));
-            }
-            None => {
-                return Err((
-                    StatusCode::NOT_IMPLEMENTED,
-                    Json(InstallResponse {
-                        success: false,
-                        message: format!(
-                            "PHP {version} is not offered by this system's package repositories."
-                        ),
-                        version: version.to_string(),
-                    }),
-                ));
-            }
-        }
+        return install_version_remi(version).await;
     }
 
     // Ensure php{version}-fpm is available from some apt source. On Debian 13
@@ -483,15 +606,62 @@ fn php_api_err(status: StatusCode, msg: &str) -> PhpApiErr {
     (status, Json(serde_json::json!({ "error": msg })))
 }
 
+/// Parse one line of `dnf list --available` or `apt-cache search` output into a
+/// logical PHP extension name, excluding base/debug/devel packages.
+fn parse_available_extension(line: &str, prefix: &str, rpm: bool) -> Option<String> {
+    let pkg = line.split_whitespace().next()?;
+    // dnf prints `php-gd.x86_64` / `php85-php-pecl-imagick.x86_64`;
+    // apt-cache prints bare `php8.3-gd` whose dot belongs to the version, so
+    // only strip `.arch` on RPM.
+    let pkg = if rpm {
+        pkg.rsplit_once('.').map(|(n, _)| n).unwrap_or(pkg)
+    } else {
+        pkg
+    };
+    let ext = pkg.strip_prefix(prefix)?;
+    if ext.is_empty()
+        || [
+            "common",
+            "cli",
+            "fpm",
+            "dev",
+            "dbg",
+            "devel",
+            "phpdbg",
+            "embedded",
+            "litespeed",
+        ]
+        .contains(&ext)
+        || ext.ends_with("-devel")
+        || ext.ends_with("-debuginfo")
+        || ext.ends_with("-debugsource")
+    {
+        return None;
+    }
+    Some(ext.to_string())
+}
+
 /// GET /php/extensions/{version} — List installed PHP extensions.
 async fn list_extensions(Path(version): Path<String>) -> Result<Json<serde_json::Value>, PhpApiErr> {
     if !ALLOWED_VERSIONS.contains(&version.as_str()) {
         return Err(php_api_err(StatusCode::BAD_REQUEST, &format!("Invalid PHP version. Allowed: {}", ALLOWED_VERSIONS.join(", "))));
     }
 
+    let is_remi = crate::services::pkg::is_remi_php_installed(&version).await;
+    let php_bin = if is_remi {
+        crate::services::pkg::remi_php_cli_bin(&version).unwrap_or_else(|| "php".to_string())
+    } else {
+        let versioned = format!("/usr/bin/php{version}");
+        if std::path::Path::new(&versioned).exists() {
+            versioned
+        } else {
+            "php".to_string()
+        }
+    };
+
     // List all installed extensions
-    let output = safe_command("php")
-        .args([&format!("-d"), "error_reporting=0", "-m"])
+    let output = safe_command(&php_bin)
+        .args(["-d", "error_reporting=0", "-m"])
         .env("PATH", "/usr/bin:/usr/sbin:/bin")
         .output().await
         .map_err(|e| php_api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
@@ -503,48 +673,78 @@ async fn list_extensions(Path(version): Path<String>) -> Result<Json<serde_json:
         .collect();
 
     // List available (installable) extensions. The query differs per family and
-    // so does the prefix to strip: Debian's packages are `php8.3-gd`, the RHEL
-    // family's are `php-gd`. Asking apt-cache on a dnf box does not error
-    // loudly — `.ok()` swallows it and the operator simply sees an empty list
-    // of extensions they could install, with nothing saying why.
+    // so does the prefix to strip: Debian's packages are `php8.3-gd`, Remi SCL's
+    // are `php84-php-gd`, and system RHEL packages are `php-gd`.
     let rpm = crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm;
+    let query_timeout = std::time::Duration::from_secs(60);
     let (prefix, avail_output) = if rpm {
+        let pfx = if is_remi {
+            format!(
+                "{}-php-",
+                crate::services::pkg::remi_php_prefix(&version).unwrap_or_default()
+            )
+        } else {
+            "php-".to_string()
+        };
+        let glob = format!("{pfx}*");
         (
-            "php-".to_string(),
-            safe_command("dnf")
-                .args([
-                    crate::services::pkg::DNF_QUERY_CACHEDIR,
-                    "-q",
-                    "list",
-                    "--available",
-                    "php-*",
-                ])
-                .output()
-                .await,
+            pfx,
+            tokio::time::timeout(
+                query_timeout,
+                safe_command("dnf")
+                    .args([
+                        crate::services::pkg::DNF_QUERY_CACHEDIR,
+                        "--setopt=skip_if_unavailable=True",
+                        "-q",
+                        "list",
+                        "--available",
+                        &glob,
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await,
         )
     } else {
         (
             format!("php{version}-"),
-            safe_command("apt-cache")
-                .args(["search", &format!("php{version}-")])
-                .output()
-                .await,
+            tokio::time::timeout(
+                query_timeout,
+                safe_command("apt-cache")
+                    .args(["search", &format!("php{version}-")])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await,
         )
     };
 
-    let mut available: Vec<String> = avail_output.ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines()
-            .filter_map(|l| {
-                let pkg = l.split_whitespace().next()?;
-                // dnf prints `php-gd.x86_64`; apt-cache prints a bare name.
-                let pkg = pkg.split('.').next().unwrap_or(pkg);
-                let ext = pkg.strip_prefix(prefix.as_str())?;
-                if ext.is_empty() || ["common", "cli", "fpm", "dev", "dbg", "devel"].contains(&ext) {
-                    return None;
-                }
-                Some(ext.to_string())
-            })
-            .collect())
+    let avail_stdout = match avail_output {
+        Ok(Ok(o)) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(Ok(o)) => {
+            tracing::warn!(
+                status = ?o.status.code(),
+                stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+                "Available PHP extension query exited with non-zero status"
+            );
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("Available PHP extension query failed: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("Available PHP extension query timed out after 60s");
+            None
+        }
+    };
+
+    let mut available: Vec<String> = avail_stdout
+        .map(|out| {
+            out.lines()
+                .filter_map(|l| parse_available_extension(l, prefix.as_str(), rpm))
+                .collect()
+        })
         .unwrap_or_default();
     available.sort();
     available.dedup();
@@ -565,7 +765,14 @@ async fn install_extension(Json(body): Json<serde_json::Value>) -> Result<Json<s
         return Err(php_api_err(StatusCode::BAD_REQUEST, "Invalid extension name"));
     }
 
-    let package = format!("php{version}-{extension}");
+    let package = if crate::services::pkg::is_remi_php_installed(version).await {
+        crate::services::pkg::remi_php_pkg_name(version, extension)
+            .unwrap_or_else(|| format!("php{version}-{extension}"))
+    } else if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        format!("php-{extension}")
+    } else {
+        format!("php{version}-{extension}")
+    };
     tracing::info!("Installing PHP extension: {package}");
 
     crate::services::pkg::install(&[&package])
@@ -573,7 +780,7 @@ async fn install_extension(Json(body): Json<serde_json::Value>) -> Result<Json<s
         .map_err(|e| php_api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Install failed: {e}")))?;
 
     // Restart PHP-FPM under whichever unit name this family uses.
-    let unit = crate::services::pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = crate::services::pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["restart", &unit]).output().await;
 
     tracing::info!("PHP extension installed: {package}");
@@ -606,19 +813,24 @@ async fn uninstall_version(
         }));
     }
 
+    let is_remi = crate::services::pkg::is_remi_php_installed(version).await;
+
     // 1. Stop and disable FPM service
-    let unit = crate::services::pkg::service_name(&format!("php{version}-fpm")).await;
+    let unit = crate::services::pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["stop", &unit]).output().await;
     let _ = safe_command("systemctl").args(["disable", &unit]).output().await;
 
-    // 2. Purge all PHP packages for this version. The glob is family-specific
-    // and stays out of `pkg::remove`, which translates package NAMES — a glob
-    // is not a name, and putting one through the map yields a pattern matching
-    // nothing. Debian's packages are versioned; the RHEL family's are not, so
-    // removing "this version" there means removing PHP.
+    // 2. Purge all PHP packages for this version. Remi SCL installs are scoped
+    // per version (`php84-php-*`) so removing one never touches system PHP or
+    // other parallel Remi versions.
     tracing::info!("Uninstalling PHP {version}...");
     let purge_cmd = if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
-        "dnf remove -y 'php-*' 2>&1".to_string()
+        if is_remi {
+            let prefix = crate::services::pkg::remi_php_prefix(version).unwrap_or_default();
+            format!("dnf remove -y '{prefix}-php-*' 2>&1")
+        } else {
+            "dnf remove -y 'php-*' 2>&1".to_string()
+        }
     } else {
         format!("apt-get purge -y php{version}-* 2>&1")
     };
@@ -683,4 +895,118 @@ pub fn router() -> Router<AppState> {
         // PHP Extensions
         .route("/php/extensions/{version}", get(list_extensions))
         .route("/php/extensions/install", post(install_extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_available_extension, rpm_install_requires_remi};
+
+    #[test]
+    fn native_rpm_php_never_requires_remi_while_non_native_or_parallel_does() {
+        let el9_streams = vec!["8.1".to_string(), "8.2".to_string(), "8.3".to_string()];
+        // EL9 native streams with no system PHP -> native install, never Remi.
+        assert!(!rpm_install_requires_remi("8.3", None, &el9_streams, None));
+        assert!(!rpm_install_requires_remi("8.2", None, &el9_streams, None));
+        // EL9 non-native version -> Remi.
+        assert!(rpm_install_requires_remi("8.4", None, &el9_streams, None));
+        assert!(rpm_install_requires_remi("8.5", None, &el9_streams, None));
+        // EL9 second parallel version when system PHP 8.2 is already installed -> Remi.
+        assert!(rpm_install_requires_remi("8.3", Some("8.2"), &el9_streams, None));
+
+        // EL10 / Fedora non-modular AppStream -> native 8.3 never requires Remi.
+        assert!(!rpm_install_requires_remi("8.3", None, &[], Some("8.3")));
+        // EL10 non-native 8.4/8.5 -> Remi.
+        assert!(rpm_install_requires_remi("8.4", None, &[], Some("8.3")));
+        assert!(rpm_install_requires_remi("8.5", None, &[], Some("8.3")));
+        // Parallel version when system PHP 8.3 is already installed -> Remi.
+        assert!(rpm_install_requires_remi("8.4", Some("8.3"), &[], Some("8.3")));
+    }
+
+    #[test]
+    fn parse_debian_extension_keeps_dotted_version_prefix() {
+        assert_eq!(
+            parse_available_extension("php8.3-gd - GD module for PHP", "php8.3-", false),
+            Some("gd".to_string())
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php8.3-fpm - server-side, HTML-embedded scripting language",
+                "php8.3-",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension("php8.3-phpdbg - interactive debugger", "php8.3-", false),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_rpm_and_remi_extensions_strip_arch_and_filter_non_extensions() {
+        assert_eq!(
+            parse_available_extension(
+                "php85-php-pecl-imagick.x86_64    3.7.0-1.el10.remi    remi-safe",
+                "php85-php-",
+                true
+            ),
+            Some("pecl-imagick".to_string())
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php85-php-phpdbg.x86_64    8.5.0-1.el10.remi    remi-safe",
+                "php85-php-",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php-soap.x86_64    8.3.19-1.el10    appstream",
+                "php-",
+                true
+            ),
+            Some("soap".to_string())
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php85-php-pecl-imagick-devel.x86_64    3.7.0-1.el10.remi    remi-safe",
+                "php85-php-",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php-gd-debuginfo.x86_64    8.3.19-1.el10    appstream-debuginfo",
+                "php-",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php-gd-debugsource.x86_64    8.3.19-1.el10    appstream-debuginfo",
+                "php-",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php85-php-embedded.x86_64    8.5.0-1.el10.remi    remi-safe",
+                "php85-php-",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            parse_available_extension(
+                "php85-php-litespeed.x86_64    8.5.0-1.el10.remi    remi-safe",
+                "php85-php-",
+                true
+            ),
+            None
+        );
+    }
 }
