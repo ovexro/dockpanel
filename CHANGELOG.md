@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed: agent Docker read/inspect/image-list calls moved onto shared Bollard client
+
+- Replaced periodic `docker` CLI subprocesses in `GET /mail/webmail/status` (`webmail_status`),
+  `GET /apps/images` (`list_images`), `GET /apps/gpu-info` PID-to-container resolution
+  (`resolve_pid_to_container`), and `POST /git/prune` (`git_build::prune_images`) with direct
+  calls on the agent's shared `AppState.docker` Bollard client (`inspect_container`,
+  `list_images`, `remove_image`). This avoids spawning `docker` CLI processes and parsing
+  text output on polling/image-management paths, and sorts git-deploy image retention by
+  integer creation timestamps rather than locale/timezone strings. `docker exec`, `docker build`,
+  `docker login`/`logout`, `docker scout`, and backup/CLI-specific helpers remain CLI-based.
+
 ### Fixed — OAuth sign-in conflict message
 
 - A refused OAuth sign-in told the user to "link this one in Settings", but DockPanel has no account linking. The message now says what can be done, and a mismatched account at the same provider has its own message.

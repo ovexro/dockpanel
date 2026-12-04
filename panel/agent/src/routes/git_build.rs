@@ -587,15 +587,20 @@ async fn release_domain(
 
 /// POST /git/prune — Remove old Docker images, keeping the last N.
 async fn prune(
+    State(state): State<AppState>,
     Json(body): Json<PruneRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     if !super::is_valid_name(&body.name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid name"));
     }
 
-    let pruned = git_build::prune_images(&scope_of(&body.scope).scoped(&body.name), body.keep)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let pruned = git_build::prune_images(
+        &state.docker,
+        &scope_of(&body.scope).scoped(&body.name),
+        body.keep,
+    )
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     Ok(Json(serde_json::json!({ "pruned": pruned })))
 }
