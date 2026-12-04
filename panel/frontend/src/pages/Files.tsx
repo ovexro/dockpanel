@@ -10,6 +10,20 @@ interface FileEntry {
   modified: string;
 }
 
+interface StorageItem {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+interface StorageStats {
+  total_bytes: number;
+  file_count: number;
+  dir_count: number;
+  breakdown: StorageItem[];
+}
+
 interface Site {
   id: string;
   domain: string;
@@ -53,6 +67,10 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Storage usage modal
+  const [showStorage, setShowStorage] = useState(false);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -181,6 +199,24 @@ export default function Files() {
     }
   };
 
+  const handleOpenStorage = async (pathOverride?: string) => {
+    const targetPath = pathOverride ?? currentPath;
+    setShowStorage(true);
+    setLoadingStorage(true);
+    setError("");
+    try {
+      const data = await api.get<StorageStats>(
+        `/sites/${id}/files/storage?path=${encodeURIComponent(targetPath)}`
+      );
+      setStorageStats(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to analyze storage");
+      setShowStorage(false);
+    } finally {
+      setLoadingStorage(false);
+    }
+  };
+
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
 
   return (
@@ -204,6 +240,12 @@ export default function Files() {
           <p className="text-sm text-dark-200 mt-1 font-mono">{site?.domain}</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => handleOpenStorage()}
+            className="px-3 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors"
+          >
+            Storage
+          </button>
           <label className={`px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 cursor-pointer transition-colors ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
             {uploading ? "Uploading..." : "Upload"}
             <input
@@ -612,6 +654,107 @@ export default function Files() {
                 className="px-4 py-2 bg-danger-500 text-white rounded-lg text-sm font-medium hover:bg-danger-600"
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Storage usage breakdown modal */}
+      {showStorage && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-lg dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                  Directory Storage Usage
+                </h3>
+                <p className="text-xs font-mono text-dark-200 mt-1">
+                  {currentPath === "." ? "/" : `/${currentPath}`}
+                </p>
+              </div>
+              <button
+                onClick={() => setShowStorage(false)}
+                aria-label="Close storage breakdown"
+                className="p-1 text-dark-300 hover:text-dark-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            {loadingStorage ? (
+              <div className="flex items-center justify-center py-10">
+                <div className="w-6 h-6 border-2 border-dark-600 border-t-rust-500 rounded-full animate-spin" />
+              </div>
+            ) : storageStats ? (
+              <>
+                <div className="grid grid-cols-3 gap-2 mb-4 text-center bg-dark-900 border border-dark-600 rounded-lg p-3 font-mono">
+                  <div>
+                    <div className="text-xs text-dark-300">Total</div>
+                    <div className="text-sm font-medium text-dark-50 mt-0.5">
+                      {storageStats.total_bytes === 0 ? "0 B" : formatSize(storageStats.total_bytes)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-dark-300">Folders</div>
+                    <div className="text-sm font-medium text-dark-50 mt-0.5">{storageStats.dir_count}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-dark-300">Files</div>
+                    <div className="text-sm font-medium text-dark-50 mt-0.5">{storageStats.file_count}</div>
+                  </div>
+                </div>
+
+                <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
+                  {storageStats.breakdown.length === 0 ? (
+                    <p className="text-xs text-dark-300 py-6 text-center">Empty directory</p>
+                  ) : (
+                    storageStats.breakdown.map((item) => {
+                      const pct =
+                        storageStats.total_bytes > 0
+                          ? Math.round((item.size / storageStats.total_bytes) * 100)
+                          : 0;
+                      return (
+                        <div key={item.path} className="text-xs font-mono">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            {item.is_dir ? (
+                              <button
+                                onClick={() => {
+                                  loadDir(item.path);
+                                  handleOpenStorage(item.path);
+                                }}
+                                className="text-rust-400 hover:text-rust-300 truncate text-left"
+                              >
+                                📁 {item.name}
+                              </button>
+                            ) : (
+                              <span className="text-dark-100 truncate">📄 {item.name}</span>
+                            )}
+                            <span className="text-dark-200 shrink-0">
+                              {item.size === 0 ? "0 B" : formatSize(item.size)} ({pct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full bg-dark-900 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-rust-500 rounded-full"
+                              style={{ width: `${Math.max(pct, item.size > 0 ? 2 : 0)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : null}
+
+            <div className="flex justify-end mt-5">
+              <button
+                onClick={() => setShowStorage(false)}
+                className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600"
+              >
+                Close
               </button>
             </div>
           </div>

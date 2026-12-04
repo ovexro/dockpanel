@@ -289,6 +289,31 @@ pub async fn delete_entry(
     Ok(Json(result))
 }
 
+/// GET /api/sites/{id}/files/storage?path=
+pub async fn directory_storage(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rel_path = q.path.as_deref().unwrap_or(".");
+    if rel_path != "." && !is_safe_relative_path(rel_path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!(
+        "/files/{}/storage?path={}",
+        domain,
+        urlencoding::encode(rel_path)
+    );
+    let result = agent
+        .get(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
 /// GET /api/sites/{id}/files/download?path= — Download a file.
 pub async fn download_file(
     State(state): State<AppState>,
