@@ -32,6 +32,26 @@ function formatDate(iso: string): string {
   });
 }
 
+function isArchiveFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tgz")
+  );
+}
+
+function archiveBaseName(name: string): string {
+  const lower = name.toLowerCase();
+  for (const ext of [".tar.gz", ".tgz", ".zip", ".tar"]) {
+    if (lower.endsWith(ext) && name.length > ext.length) {
+      return name.slice(0, name.length - ext.length);
+    }
+  }
+  return `${name}-extracted`;
+}
+
 export default function Files() {
   const { id } = useParams<{ id: string }>();
   const [site, setSite] = useState<Site | null>(null);
@@ -53,6 +73,12 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Extract archive dialog
+  const [extractTarget, setExtractTarget] = useState<string | null>(null);
+  const [extractDest, setExtractDest] = useState(".");
+  const [extractOverwrite, setExtractOverwrite] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [extractMessage, setExtractMessage] = useState("");
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -178,6 +204,42 @@ export default function Files() {
       loadDir(currentPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete");
+    }
+  };
+
+  const openExtractDialog = (name: string) => {
+    setExtractTarget(name);
+    setExtractDest(currentPath);
+    setExtractOverwrite(false);
+    setError("");
+  };
+
+  const handleExtract = async () => {
+    if (!extractTarget || extracting) return;
+    const archivePath =
+      currentPath === "." ? extractTarget : `${currentPath}/${extractTarget}`;
+    const targetDir = extractDest.trim() || ".";
+    setExtracting(true);
+    setError("");
+    setExtractMessage("");
+    try {
+      const res = await api.post<{ success: boolean; destination: string }>(
+        `/sites/${id}/files/extract`,
+        {
+          archive: archivePath,
+          target_dir: targetDir,
+          overwrite: extractOverwrite,
+        }
+      );
+      const destLabel = res.destination === "." ? "/" : `/${res.destination}`;
+      setExtractMessage(`Extracted ${extractTarget} into ${destLabel}`);
+      setExtractTarget(null);
+      loadDir(currentPath);
+      setTimeout(() => setExtractMessage(""), 4000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to extract archive");
+    } finally {
+      setExtracting(false);
     }
   };
 
@@ -323,6 +385,15 @@ export default function Files() {
         </div>
       )}
 
+      {extractMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{extractMessage}</span>
+          <button onClick={() => setExtractMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -343,7 +414,7 @@ export default function Files() {
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Modified
                   </th>
-                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
+                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Actions
                   </th>
                 </tr>
@@ -408,6 +479,18 @@ export default function Files() {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {!entry.is_dir && isArchiveFile(entry.name) && (
+                            <button
+                              onClick={() => openExtractDialog(entry.name)}
+                              className="p-1 text-dark-300 hover:text-rust-400 transition-colors"
+                              title="Extract archive"
+                              aria-label="Extract archive"
+                            >
+                              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0l-3-3m3 3l3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" />
+                              </svg>
+                            </button>
+                          )}
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -612,6 +695,88 @@ export default function Files() {
                 className="px-4 py-2 bg-danger-500 text-white rounded-lg text-sm font-medium hover:bg-danger-600"
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Extract archive dialog */}
+      {extractTarget && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-md dp-modal">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-2">
+              Extract Archive
+            </h3>
+            <p className="text-sm text-dark-200 mb-4 font-mono truncate" title={extractTarget}>
+              {extractTarget}
+            </p>
+
+            <label
+              htmlFor="extract-dest"
+              className="block text-xs font-medium text-dark-200 mb-1.5"
+            >
+              Destination directory (relative to site root; <span className="font-mono">.</span> = site root)
+            </label>
+            <input
+              id="extract-dest"
+              type="text"
+              value={extractDest}
+              onChange={(e) => setExtractDest(e.target.value)}
+              placeholder="."
+              disabled={extracting}
+              className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500"
+              autoFocus
+              onKeyDown={(e) => e.key === "Enter" && handleExtract()}
+            />
+
+            <div className="flex gap-2 mt-2 mb-4">
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => setExtractDest(currentPath)}
+                className="px-2.5 py-1 text-xs rounded bg-dark-700 text-dark-200 hover:bg-dark-600 disabled:opacity-50"
+              >
+                Current folder
+              </button>
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => {
+                  const sub = archiveBaseName(extractTarget);
+                  setExtractDest(currentPath === "." ? sub : `${currentPath}/${sub}`);
+                }}
+                className="px-2.5 py-1 text-xs rounded bg-dark-700 text-dark-200 hover:bg-dark-600 disabled:opacity-50"
+              >
+                New subfolder
+              </button>
+            </div>
+
+            <label className="flex items-center gap-2 text-sm text-dark-100 mb-5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={extractOverwrite}
+                onChange={(e) => setExtractOverwrite(e.target.checked)}
+                disabled={extracting}
+                className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+              />
+              Overwrite existing files
+            </label>
+
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setExtractTarget(null)}
+                disabled={extracting}
+                className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleExtract}
+                disabled={extracting}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {extracting ? "Extracting..." : "Extract"}
               </button>
             </div>
           </div>

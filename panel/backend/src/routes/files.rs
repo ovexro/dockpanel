@@ -118,6 +118,14 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct ExtractBody {
+    pub archive: String,
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -283,6 +291,45 @@ pub async fn delete_entry(
     );
     let result = agent
         .delete(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/extract — { archive, target_dir?, overwrite? }
+pub async fn extract_archive(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExtractBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.archive.is_empty() || !is_safe_relative_path(&body.archive) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid archive path"));
+    }
+    let target_dir = body
+        .target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    if target_dir != "." && !is_safe_relative_path(target_dir) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid target directory"));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+
+    let agent_path = format!("/files/{}/extract", domain);
+    let result = agent
+        .post_long(
+            &agent_path,
+            Some(serde_json::json!({
+                "archive": body.archive,
+                "target_dir": target_dir,
+                "overwrite": body.overwrite,
+            })),
+            270,
+        )
         .await
         .map_err(|e| agent_error("File manager", e))?;
 
