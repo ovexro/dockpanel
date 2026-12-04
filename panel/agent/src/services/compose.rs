@@ -75,6 +75,12 @@ pub struct ComposeService {
     pub user_ignored: bool,
     pub healthcheck_ignored: bool,
     pub entrypoint_ignored: bool,
+    /// Environment variable keys declared without a value (`KEY:` YAML null in
+    /// map form, or bare `- KEY` without `=` in list form). This deployer never
+    /// inherits host environment variables, so these keys are omitted from
+    /// `environment` and listed here so `compose_validate` can warn.
+    #[serde(default)]
+    pub unvalued_env_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,14 +147,21 @@ struct ServiceDef {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum EnvironmentDef {
-    Map(HashMap<String, serde_yaml_ng::Value>),
-    List(Vec<String>),
+    Map(BTreeMap<String, serde_yaml_ng::Value>),
+    List(Vec<serde_yaml_ng::Value>),
 }
 
 impl Default for EnvironmentDef {
     fn default() -> Self {
-        EnvironmentDef::Map(HashMap::new())
+        EnvironmentDef::Map(BTreeMap::new())
     }
+}
+
+/// Unescape Compose `$$` sequences into literal `$` characters per the Compose
+/// interpolation spec (e.g. `$$argon2id$$` -> `$argon2id$`), leaving single `$`
+/// untouched.
+pub fn unescape_compose_dollar(s: &str) -> String {
+    s.replace("$$", "$")
 }
 
 /// `command:` accepts a shell string or an exec-form list.
@@ -280,28 +293,58 @@ pub fn parse_compose(yaml: &str, stack_id: Option<&str>) -> Result<Vec<ComposeSe
         let ports = parse_ports(&def.ports);
 
         // Parse environment
-        let environment = match &def.environment {
-            Some(EnvironmentDef::Map(map)) => map
-                .iter()
-                .map(|(k, v)| {
-                    let val = match v {
-                        serde_yaml_ng::Value::String(s) => s.clone(),
-                        serde_yaml_ng::Value::Number(n) => n.to_string(),
-                        serde_yaml_ng::Value::Bool(b) => b.to_string(),
-                        _ => format!("{v:?}"),
-                    };
-                    (k.clone(), val)
-                })
-                .collect(),
-            Some(EnvironmentDef::List(list)) => list
-                .iter()
-                .filter_map(|entry| {
-                    let (k, v) = entry.split_once('=')?;
-                    Some((k.to_string(), v.to_string()))
-                })
-                .collect(),
-            None => HashMap::new(),
-        };
+        let mut environment = HashMap::new();
+        let mut unvalued_env_vars = Vec::new();
+        match &def.environment {
+            Some(EnvironmentDef::Map(map)) => {
+                for (k, v) in map {
+                    match v {
+                        serde_yaml_ng::Value::String(s) => {
+                            environment.insert(k.clone(), unescape_compose_dollar(s));
+                        }
+                        serde_yaml_ng::Value::Number(n) => {
+                            environment.insert(k.clone(), n.to_string());
+                        }
+                        serde_yaml_ng::Value::Bool(b) => {
+                            environment.insert(k.clone(), b.to_string());
+                        }
+                        serde_yaml_ng::Value::Null => {
+                            unvalued_env_vars.push(k.clone());
+                        }
+                        serde_yaml_ng::Value::Mapping(_)
+                        | serde_yaml_ng::Value::Sequence(_)
+                        | serde_yaml_ng::Value::Tagged(_) => {
+                            return Err(format!(
+                                "Service '{name}': environment variable '{k}' must be a scalar value"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(EnvironmentDef::List(list)) => {
+                for entry in list {
+                    match entry {
+                        serde_yaml_ng::Value::String(s) => {
+                            if let Some((k, v)) = s.split_once('=') {
+                                environment.insert(k.to_string(), unescape_compose_dollar(v));
+                            } else {
+                                let key = s.trim();
+                                if !key.is_empty() {
+                                    unvalued_env_vars.push(key.to_string());
+                                }
+                            }
+                        }
+                        serde_yaml_ng::Value::Null => {}
+                        _ => {
+                            return Err(format!(
+                                "Service '{name}': environment list entries must be strings"
+                            ));
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
 
         let volumes = def.volumes.clone().unwrap_or_default();
         let restart = def.restart.clone().unwrap_or_else(|| "no".into());
@@ -375,6 +418,7 @@ pub fn parse_compose(yaml: &str, stack_id: Option<&str>) -> Result<Vec<ComposeSe
             user_ignored: def.user.is_some(),
             healthcheck_ignored: def.healthcheck.is_some(),
             entrypoint_ignored: def.entrypoint.is_some(),
+            unvalued_env_vars,
         });
     }
 
@@ -1312,5 +1356,109 @@ services:
         assert!(!svc.user_ignored);
         assert!(!svc.healthcheck_ignored);
         assert!(!svc.entrypoint_ignored);
+    }
+
+    #[test]
+    fn compose_dollar_escape_is_unescaped_in_map_and_list_forms() {
+        assert_eq!(
+            unescape_compose_dollar("$$argon2id$$v=19$$m=65536"),
+            "$argon2id$v=19$m=65536"
+        );
+        assert_eq!(unescape_compose_dollar("$SINGLE"), "$SINGLE");
+        assert_eq!(unescape_compose_dollar("$$$$"), "$$");
+
+        let map_yaml = r#"
+services:
+  vault:
+    image: vaultwarden/server:1.37.1
+    environment:
+      ADMIN_TOKEN: $$argon2id$$v=19$$m=65536
+      PORT: 8080
+      ENABLED: true
+"#;
+        let map_svcs = parse_compose(map_yaml, None).expect("map env parses");
+        assert_eq!(
+            map_svcs[0].environment.get("ADMIN_TOKEN").map(String::as_str),
+            Some("$argon2id$v=19$m=65536")
+        );
+        assert_eq!(map_svcs[0].environment.get("PORT").map(String::as_str), Some("8080"));
+        assert_eq!(map_svcs[0].environment.get("ENABLED").map(String::as_str), Some("true"));
+
+        let list_yaml = r#"
+services:
+  vault:
+    image: vaultwarden/server:1.37.1
+    environment:
+      - ADMIN_TOKEN=$$argon2id$$v=19$$m=65536
+"#;
+        let list_svcs = parse_compose(list_yaml, None).expect("list env parses");
+        assert_eq!(
+            list_svcs[0].environment.get("ADMIN_TOKEN").map(String::as_str),
+            Some("$argon2id$v=19$m=65536")
+        );
+    }
+
+    #[test]
+    fn null_and_bare_env_vars_are_omitted_and_recorded_without_host_inheritance() {
+        let map_yaml = r#"
+services:
+  app:
+    image: myapp:1
+    environment:
+      EXPLICIT: ok
+      EMPTY_NULL:
+"#;
+        let map_svcs = parse_compose(map_yaml, None).expect("null env parses");
+        assert_eq!(map_svcs[0].environment.get("EXPLICIT").map(String::as_str), Some("ok"));
+        assert!(
+            !map_svcs[0].environment.contains_key("EMPTY_NULL"),
+            "YAML null must not emit literal 'Null'"
+        );
+        assert_eq!(map_svcs[0].unvalued_env_vars, vec!["EMPTY_NULL".to_string()]);
+
+        let list_yaml = r#"
+services:
+  app:
+    image: myapp:1
+    environment:
+      - EXPLICIT=ok
+      - PATH
+"#;
+        let list_svcs = parse_compose(list_yaml, None).expect("bare list env parses");
+        assert_eq!(list_svcs[0].environment.get("EXPLICIT").map(String::as_str), Some("ok"));
+        assert!(
+            !list_svcs[0].environment.contains_key("PATH"),
+            "bare env var must never inherit host environment"
+        );
+        assert_eq!(list_svcs[0].unvalued_env_vars, vec!["PATH".to_string()]);
+    }
+
+    #[test]
+    fn non_scalar_env_values_are_rejected() {
+        let seq_map_yaml = r#"
+services:
+  app:
+    image: myapp:1
+    environment:
+      BAD_LIST:
+        - one
+        - two
+"#;
+        assert!(
+            parse_compose(seq_map_yaml, None).is_err(),
+            "sequence value in environment map must error instead of formatting Debug"
+        );
+
+        let seq_list_yaml = r#"
+services:
+  app:
+    image: myapp:1
+    environment:
+      - [nested, sequence]
+"#;
+        assert!(
+            parse_compose(seq_list_yaml, None).is_err(),
+            "non-string entry in environment list must error"
+        );
     }
 }

@@ -42,6 +42,10 @@ when a different one is requested.
 
 - **ACME provisioning concurrency & challenge hygiene**: `provision_cert` and `provision_cert_dns01` serialize concurrent orders per domain under the `acme:` lock namespace (preventing deadlocks with `lock_site(domain)`), `provision_cert` reuses an existing valid >=30-day non-self-signed Let's Encrypt certificate on non-renewal/non-forced calls (rejecting self-signed and non-ACME certs in `reusable_existing_cert_in` as defense in depth alongside `foreign_installed_issuer`), `ChallengeFileGuard` removes only the exact HTTP-01 token files written by the current order (on both success and error paths via `Drop`) instead of wiping `.well-known/acme-challenge/`, and the backend auto-SSL retry task exits early when a site already has SSL enabled or has been deleted. Pin: `tests/acme-concurrency-and-cleanup-pin-e2e.sh`.
 
+### Fixed: Compose `$$` unescaping and null/bare environment variables
+
+- **Compose parser (`parse_compose` / `compose_validate`)**: unescapes `$$` to `$` in both map and list `environment:` forms (so hashes like Argon2 work verbatim), omits YAML null and bare `- KEY` entries without reading host environment variables or emitting literal `"Null"`, rejects non-scalar values with an explicit error, and surfaces omitted keys as warnings in `compose_validate`. Pin: `tests/compose-env-parsing-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately

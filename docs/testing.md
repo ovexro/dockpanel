@@ -404,7 +404,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-forty-nine suites, **4687 assertions**, all green at the current commit:
+survivable. One-hundred-fifty suites, **4691 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -557,6 +557,7 @@ survivable. One-hundred-forty-nine suites, **4687 assertions**, all green at the
 | `wireguard-template-networking-pin-e2e.sh` | 5 |
 | `renew-ssl-proxy-upgrade-pin-e2e.sh` | 4 |
 | `acme-concurrency-and-cleanup-pin-e2e.sh` | 8 |
+| `compose-env-parsing-pin-e2e.sh` | 4 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
