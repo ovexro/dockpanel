@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — dependency updates
+
+- `marked` 18.4, React 19.3, Tailwind CSS 4.3.5, `tikv-jemallocator` 0.7 (agent and API), `clap` 4.6.10, `docker/setup-qemu-action` v4.
+
 ## [2.244.0]
 
 **If you run the WireGuard app:** redeploy it once after updating, so it gets the new privileges and port binding.
