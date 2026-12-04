@@ -1,7 +1,18 @@
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+use crate::safe_cmd::safe_command;
+
 const WEBROOT: &str = "/var/www";
+const ARCHIVE_TIMEOUT_SECS: u64 = 240;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified: Option<String>,
+}
 
 #[derive(serde::Serialize)]
 pub struct FileEntry {
@@ -297,6 +308,230 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+async fn run_archive_cmd(
+    mut cmd: tokio::process::Command,
+    tool: &str,
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| format!("Archive operation timed out after {timeout_secs}s"))?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("The '{tool}' utility is not installed on this server")
+        } else {
+            format!("Failed to run {tool}: {e}")
+        }
+    })
+}
+
+/// Compress selected files or directories into `.zip`, `.tar`, or `.tar.gz`/`.tgz`.
+pub async fn compress_entries(
+    domain: &str,
+    source_rels: &[String],
+    archive_name: &str,
+    target_dir_rel: &str,
+) -> Result<String, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    compress_entries_at(&base, source_rels, archive_name, target_dir_rel).await
+}
+
+pub(crate) async fn compress_entries_at(
+    base: &Path,
+    source_rels: &[String],
+    archive_name: &str,
+    target_dir_rel: &str,
+) -> Result<String, String> {
+    if source_rels.is_empty() {
+        return Err("No source files specified".into());
+    }
+
+    let clean_archive = archive_name.trim();
+    if clean_archive.is_empty()
+        || clean_archive.starts_with('-')
+        || clean_archive.contains('/')
+        || clean_archive.contains('\\')
+        || clean_archive.contains("..")
+        || clean_archive.contains('\0')
+    {
+        return Err("Invalid archive name".into());
+    }
+
+    let lower_archive = clean_archive.to_lowercase();
+    let is_zip = lower_archive.ends_with(".zip");
+    let is_tar_gz = lower_archive.ends_with(".tar.gz") || lower_archive.ends_with(".tgz");
+    let is_tar = !is_tar_gz && lower_archive.ends_with(".tar");
+
+    if !is_zip && !is_tar_gz && !is_tar {
+        return Err("Unsupported archive format. Use .zip, .tar.gz, .tgz, or .tar".into());
+    }
+
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let target_dir = resolve_within(base, target_dir_rel)?;
+    if !target_dir.is_dir() {
+        return Err("Target path is not a directory".into());
+    }
+
+    let archive_path = target_dir.join(clean_archive);
+    if archive_path.exists() {
+        return Err("Destination archive already exists".into());
+    }
+
+    let mut resolved_sources = Vec::with_capacity(source_rels.len());
+    for src in source_rels {
+        let p = resolve_within(base, src)?;
+        if !p.exists() {
+            return Err(format!("Source does not exist: {src}"));
+        }
+        let rel_from_site = p
+            .strip_prefix(&canon_base)
+            .map_err(|_| "Source outside site root".to_string())?;
+        let rel_str = if rel_from_site.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            rel_from_site.to_string_lossy().to_string()
+        };
+        resolved_sources.push(rel_str);
+    }
+
+    if is_zip {
+        let mut cmd = safe_command("zip");
+        cmd.current_dir(&canon_base)
+            .args(["-r", "-y"])
+            .arg(&archive_path)
+            .arg("--");
+        for src in &resolved_sources {
+            cmd.arg(src);
+        }
+        cmd.kill_on_drop(true);
+        let out = run_archive_cmd(cmd, "zip", ARCHIVE_TIMEOUT_SECS).await?;
+        if !out.status.success() {
+            let err_msg = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Compression failed: {}", err_msg.trim()));
+        }
+    } else {
+        let mut cmd = safe_command("tar");
+        cmd.current_dir(&canon_base)
+            .arg(if is_tar_gz { "czf" } else { "cf" })
+            .arg(&archive_path)
+            .arg("--");
+        for src in &resolved_sources {
+            cmd.arg(src);
+        }
+        cmd.kill_on_drop(true);
+        let out = run_archive_cmd(cmd, "tar", ARCHIVE_TIMEOUT_SECS).await?;
+        if !out.status.success() {
+            let err_msg = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Compression failed: {}", err_msg.trim()));
+        }
+    }
+
+    Ok(clean_archive.to_string())
+}
+
+/// Inspect `.zip`, `.tar`, `.tar.gz`, or `.tgz` archive contents without unpacking.
+pub async fn inspect_archive(domain: &str, archive_rel: &str) -> Result<Vec<ArchiveEntry>, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    inspect_archive_at(&base, archive_rel).await
+}
+
+pub(crate) async fn inspect_archive_at(
+    base: &Path,
+    archive_rel: &str,
+) -> Result<Vec<ArchiveEntry>, String> {
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let archive_path = resolve_within(base, archive_rel)?;
+    if archive_path == canon_base {
+        return Err("Refusing to operate on the site root itself".into());
+    }
+    if !archive_path.exists() {
+        return Err("Archive does not exist".into());
+    }
+    if archive_path.is_dir() {
+        return Err("Archive path is a directory".into());
+    }
+
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if name_lower.ends_with(".zip") {
+        let mut cmd = safe_command("unzip");
+        cmd.arg("-l").arg(&archive_path).kill_on_drop(true);
+        let out = run_archive_cmd(cmd, "unzip", ARCHIVE_TIMEOUT_SECS).await?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Failed to inspect ZIP archive: {}", stderr.trim()));
+        }
+        Ok(parse_unzip_list(&String::from_utf8_lossy(&out.stdout)))
+    } else if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") || name_lower.ends_with(".tar") {
+        let flag = if name_lower.ends_with(".tar") { "-tvf" } else { "-ztvf" };
+        let mut cmd = safe_command("tar");
+        cmd.arg(flag).arg(&archive_path).kill_on_drop(true);
+        let out = run_archive_cmd(cmd, "tar", ARCHIVE_TIMEOUT_SECS).await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Failed to inspect archive: {}", stderr.trim()));
+        }
+        Ok(parse_tar_list(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Err("Unsupported archive format. Use .zip, .tar.gz, .tgz, or .tar".into())
+    }
+}
+
+fn parse_unzip_list(stdout: &str) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::new();
+    for line in stdout.lines().skip(3) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4
+            && parts[0] != "Archive:"
+            && parts[0] != "Length"
+            && !parts[0].starts_with("---")
+        {
+            if let Ok(size) = parts[0].parse::<u64>() {
+                let file_name = parts[3..].join(" ");
+                let is_dir = file_name.ends_with('/');
+                entries.push(ArchiveEntry {
+                    name: file_name,
+                    size,
+                    is_dir,
+                    modified: Some(format!("{} {}", parts[1], parts[2])),
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn parse_tar_list(stdout: &str) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 6 {
+            let size = parts[2].parse::<u64>().unwrap_or(0);
+            let file_name = parts[5..].join(" ");
+            let is_dir = parts[0].starts_with('d') || file_name.ends_with('/');
+            entries.push(ArchiveEntry {
+                name: file_name,
+                size,
+                is_dir,
+                modified: Some(format!("{} {}", parts[3], parts[4])),
+            });
+        }
+    }
+    entries
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +613,37 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn compress_and_inspect_tar_gz_archive() {
+        let base = tmpbase();
+        std::fs::create_dir_all(base.join("site")).unwrap();
+        std::fs::write(base.join("site/index.html"), "<h1>Hi</h1>").unwrap();
+
+        let created = compress_entries_at(&base, &["site".into()], "bundle.tar.gz", ".")
+            .await
+            .expect("compress_entries_at should succeed");
+        assert_eq!(created, "bundle.tar.gz");
+        assert!(base.join("bundle.tar.gz").exists());
+
+        // Refusing duplicate destination archive
+        assert!(compress_entries_at(&base, &["site".into()], "bundle.tar.gz", ".")
+            .await
+            .is_err());
+
+        // Inspecting created archive returns index.html
+        let entries = inspect_archive_at(&base, "bundle.tar.gz")
+            .await
+            .expect("inspect_archive_at should succeed");
+        assert!(entries.iter().any(|e| e.name.contains("index.html")));
+
+        // Invalid archive names & formats rejected
+        assert!(compress_entries_at(&base, &["site".into()], "../evil.tar", ".").await.is_err());
+        assert!(compress_entries_at(&base, &["site".into()], "-flag.tar", ".").await.is_err());
+        assert!(compress_entries_at(&base, &["site".into()], "bad.rar", ".").await.is_err());
+
         std::fs::remove_dir_all(&base).ok();
     }
 }
