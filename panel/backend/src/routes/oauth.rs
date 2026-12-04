@@ -398,8 +398,8 @@ pub async fn callback(
                 u.oauth_provider = Some(provider_name.clone());
             } else if u.oauth_provider.as_deref() != Some(provider_name.as_str()) {
                 return Err(err(StatusCode::CONFLICT,
-                    "An account with this email exists, linked to a different sign-in method. \
-                     Log in with your existing method and link this one in Settings."));
+                    "An account with this email already exists and uses a different sign-in method. \
+                     Sign in with that method, or contact your administrator."));
             } else if u.oauth_id.as_deref() != Some(oauth_id.as_str()) {
                 // The provider NAME matches, but the provider's own permanent
                 // account id does not — `oauth_id` is only ever written
@@ -412,8 +412,8 @@ pub async fn callback(
                 // account) — without this, that new person would silently
                 // inherit the departed employee's dockpanel account and role.
                 return Err(err(StatusCode::CONFLICT,
-                    "An account with this email exists, linked to a different sign-in method. \
-                     Log in with your existing method and link this one in Settings."));
+                    "An account with this email is linked to a different account at this provider. \
+                     Contact your administrator."));
             }
             u
         }

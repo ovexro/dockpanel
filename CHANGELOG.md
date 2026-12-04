@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — OAuth sign-in conflict message
+
+- A refused OAuth sign-in told the user to "link this one in Settings", but DockPanel has no account linking. The message now says what can be done, and a mismatched account at the same provider has its own message.
+
 ### Changed — dependency updates
 
 - `marked` 18.4, React 19.3, Tailwind CSS 4.3.5, `tikv-jemallocator` 0.7 (agent and API), `clap` 4.6.10, `docker/setup-qemu-action` v4.
