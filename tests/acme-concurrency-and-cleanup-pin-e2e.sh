@@ -69,6 +69,7 @@ check_acme_agent() {
     && hasF "$reuse_fn" 'o.profile' \
     && hasF "$reusable_fn" 'is_self_signed_leaf(&pem)' \
     && hasF "$reusable_fn" 'is_reusable_acme_issuer(domain, &meta.issuer)' \
+    && hasF "$reusable_fn" 'key_matches_cert(&pem, &key_pem)' \
     && hasF "$prov_fn" 'may_reuse_existing_cert(opts)' \
     && hasF "$prov_fn" 'reusable_existing_cert_in(' \
     && hasF "$prov_fn" 'ChallengeFileGuard::new()' \
@@ -133,12 +134,20 @@ else
   bad "1.7 negative control failed: detector accepted unguarded cert reuse"
 fi
 
+MUT_SS_KEY="$TMP/services_ssl_nokeymatch.rs"
+sed 's/if key_matches_cert(&pem, &key_pem).is_err()/if false/' "$SSL_SVC" > "$MUT_SS_KEY"
+if ! check_acme_agent "$(code_of "$MUT_SS_KEY")"; then
+  ok "1.8 negative control: removing key_matches_cert check from reusable_existing_cert_in fails detector"
+else
+  bad "1.8 negative control failed: detector accepted reuse without key_matches_cert"
+fi
+
 MUT_SB="$TMP/sites_no_early_exit.rs"
 sed 's/SELECT ssl_enabled FROM sites WHERE id = \$1/SELECT 1/' "$SITES_BE" > "$MUT_SB"
 if ! check_acme_backend "$(code_of "$MUT_SB")"; then
-  ok "1.8 negative control: removing backend ssl_enabled early-exit fails detector"
+  ok "1.9 negative control: removing backend ssl_enabled early-exit fails detector"
 else
-  bad "1.8 negative control failed: detector accepted missing backend early-exit"
+  bad "1.9 negative control failed: detector accepted missing backend early-exit"
 fi
 
 echo

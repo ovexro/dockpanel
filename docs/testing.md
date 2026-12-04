@@ -404,7 +404,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-fifty-two suites, **4729 assertions**, all green at the current commit:
+survivable. One-hundred-fifty-two suites, **4730 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -556,7 +556,7 @@ survivable. One-hundred-fifty-two suites, **4729 assertions**, all green at the 
 | `el10-valkey-php-pin-e2e.sh` | 15 |
 | `wireguard-template-networking-pin-e2e.sh` | 5 |
 | `renew-ssl-proxy-upgrade-pin-e2e.sh` | 4 |
-| `acme-concurrency-and-cleanup-pin-e2e.sh` | 8 |
+| `acme-concurrency-and-cleanup-pin-e2e.sh` | 9 |
 | `compose-env-parsing-pin-e2e.sh` | 4 |
 | `firewalld-status-detection-pin-e2e.sh` | 10 |
 | `security-scanner-fp-pin-e2e.sh` | 28 |

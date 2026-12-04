@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — ACME certificate reuse verifies private key match
+
+- **`reusable_existing_cert_in` (`panel/agent/src/services/ssl.rs`)**: verifies `key_matches_cert(&pem, &key_pem)` before reusing an existing certificate on disk so a mismatched cert/key pair (e.g. from an interrupted write) is never reused as valid. Follow-up to #167. Pin: `tests/acme-concurrency-and-cleanup-pin-e2e.sh`.
+
 ### Fixed — OAuth sign-in conflict message
 
 - A refused OAuth sign-in told the user to "link this one in Settings", but DockPanel has no account linking. The message now says what can be done, and a mismatched account at the same provider has its own message.
