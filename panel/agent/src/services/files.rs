@@ -632,7 +632,10 @@ fn extract_zip_stream(
         }
 
         let is_dir = entry.is_dir();
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?
+            .to_string();
         let parts = parse_archive_entry_components(&raw_name)?;
         if parts.is_empty() {
             continue;
