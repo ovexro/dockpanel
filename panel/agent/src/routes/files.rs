@@ -110,6 +110,11 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     } else if e.starts_with("Invalid permission mode")
         || e == "Invalid owner or group format"
+        || e.starts_with("Refusing to ")
+        || e.starts_with("Invalid ")
+        || e.starts_with("Path traversal")
+        || e.starts_with("Unknown user:")
+        || e.starts_with("Unknown group:")
     {
         StatusCode::BAD_REQUEST
     } else {
@@ -221,10 +226,8 @@ async fn chmod_entry(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let safe = files::resolve_safe_child(&domain, &body.path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    files::chmod_entry(&safe, body.mode, body.recursive)
+    files::chmod_entry(&domain, &body.path, body.mode, body.recursive)
         .await
         .map_err(file_status)?;
 
@@ -239,10 +242,8 @@ async fn chown_entry(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let safe = files::resolve_safe_child(&domain, &body.path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    files::chown_entry(&safe, &body.owner, &body.group, body.recursive)
+    files::chown_entry(&domain, &body.path, &body.owner, &body.group, body.recursive)
         .await
         .map_err(file_status)?;
 
@@ -258,10 +259,8 @@ async fn stat_entry(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
     let rel = q.path.as_deref().unwrap_or(".");
-    let safe = files::resolve_safe_path(&domain, rel)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    let stat = files::stat_entry(&safe, rel, q.checksum.unwrap_or(false))
+    let stat = files::stat_entry(&domain, rel, q.checksum.unwrap_or(false))
         .await
         .map_err(file_status)?;
 
