@@ -517,11 +517,12 @@ async fn reusable_existing_cert_in(
 ) -> Option<CertInfo> {
     let cert_path = cert_dir.join("fullchain.pem");
     let key_path = cert_dir.join("privkey.pem");
-    if !key_path.exists() {
-        return None;
-    }
+    let key_pem = tokio::fs::read_to_string(&key_path).await.ok()?;
     let pem = tokio::fs::read_to_string(&cert_path).await.ok()?;
     if cert_covers_domain(&pem, domain).is_err() {
+        return None;
+    }
+    if key_matches_cert(&pem, &key_pem).is_err() {
         return None;
     }
     let meta = cert_metadata(&pem).ok()?;
@@ -2018,7 +2019,18 @@ mod foreign_issuer_tests {
             "cert for another domain must not be reused"
         );
 
-        // 7. Missing private key -> not reused.
+        // 7. Valid LE cert paired with a mismatched private key (e.g. interrupted write) -> NEVER reused.
+        let wrong_key = KeyPair::generate().unwrap().serialize_pem();
+        tokio::fs::write(dir.join("fullchain.pem"), &cert_pem).await.unwrap();
+        tokio::fs::write(dir.join("privkey.pem"), &wrong_key).await.unwrap();
+        assert!(
+            reusable_existing_cert_in(&dir, "reuse.example.com", None)
+                .await
+                .is_none(),
+            "cert paired with a mismatched privkey.pem must not be reused"
+        );
+
+        // 8. Missing private key -> not reused.
         tokio::fs::write(dir.join("fullchain.pem"), &cert_pem).await.unwrap();
         tokio::fs::remove_file(dir.join("privkey.pem")).await.unwrap();
         assert!(
