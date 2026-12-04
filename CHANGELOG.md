@@ -45,6 +45,7 @@ when a different one is requested.
 ### Fixed: Compose `$$` unescaping and null/bare environment variables
 
 - **Compose parser (`parse_compose` / `compose_validate`)**: unescapes `$$` to `$` in both map and list `environment:` forms (so hashes like Argon2 work verbatim), omits YAML null and bare `- KEY` entries without reading host environment variables or emitting literal `"Null"`, rejects non-scalar values with an explicit error, and surfaces omitted keys as warnings in `compose_validate`. Pin: `tests/compose-env-parsing-pin-e2e.sh`.
+- YAML merge keys inside `environment:` (`<<: *anchor`) are now expanded. Before, the anchored variables were silently lost.
 
 ## [2.243.0]
 

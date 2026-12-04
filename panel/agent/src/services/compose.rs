@@ -164,6 +164,54 @@ pub fn unescape_compose_dollar(s: &str) -> String {
     s.replace("$$", "$")
 }
 
+/// Copy the entries of a YAML merge source (`<<: *anchor`, or a list of
+/// anchors) into `out`. A mapping's own keys beat the ones it merges in, and in
+/// a list the earlier source wins.
+fn merge_env_source(
+    source: &serde_yaml_ng::Value,
+    out: &mut BTreeMap<String, serde_yaml_ng::Value>,
+) -> Result<(), &'static str> {
+    const BAD: &str = "'<<' in environment must reference a mapping with string keys";
+    match source {
+        serde_yaml_ng::Value::Mapping(map) => {
+            if let Some(nested) = map.get("<<") {
+                merge_env_source(nested, out)?;
+            }
+            for (k, v) in map {
+                let key = k.as_str().ok_or(BAD)?;
+                if key != "<<" {
+                    out.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        serde_yaml_ng::Value::Sequence(items) => {
+            for item in items.iter().rev() {
+                merge_env_source(item, out)?;
+            }
+        }
+        _ => return Err(BAD),
+    }
+    Ok(())
+}
+
+/// Expand merge keys inside one `environment:` map. Deliberately NOT done for
+/// the whole document: the backend's `validate_compose_yaml` does not resolve
+/// merges, so a merged service key would slip past it.
+fn expand_env_merge(
+    map: &BTreeMap<String, serde_yaml_ng::Value>,
+) -> Result<BTreeMap<String, serde_yaml_ng::Value>, &'static str> {
+    let mut out = BTreeMap::new();
+    if let Some(source) = map.get("<<") {
+        merge_env_source(source, &mut out)?;
+    }
+    for (k, v) in map {
+        if k != "<<" {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// `command:` accepts a shell string or an exec-form list.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -297,7 +345,8 @@ pub fn parse_compose(yaml: &str, stack_id: Option<&str>) -> Result<Vec<ComposeSe
         let mut unvalued_env_vars = Vec::new();
         match &def.environment {
             Some(EnvironmentDef::Map(map)) => {
-                for (k, v) in map {
+                let map = expand_env_merge(map).map_err(|e| format!("Service '{name}': {e}"))?;
+                for (k, v) in &map {
                     match v {
                         serde_yaml_ng::Value::String(s) => {
                             environment.insert(k.clone(), unescape_compose_dollar(s));
@@ -1460,5 +1509,42 @@ services:
             parse_compose(seq_list_yaml, None).is_err(),
             "non-string entry in environment list must error"
         );
+    }
+
+    #[test]
+    fn environment_merge_keys_are_expanded_with_yaml_precedence() {
+        let yaml = r#"
+x-base: &base
+  A: base
+  B: base
+  HASH: $$x
+x-extra: &extra
+  B: extra
+  C: extra
+services:
+  one:
+    image: myapp:1
+    environment:
+      <<: *base
+      A: own
+  many:
+    image: myapp:1
+    environment:
+      <<: [*base, *extra]
+"#;
+        let svcs = parse_compose(yaml, None).expect("merge keys parse");
+        let env = |name: &str, key: &str| {
+            let svc = svcs.iter().find(|s| s.key == name).unwrap();
+            svc.environment.get(key).cloned()
+        };
+        assert_eq!(env("one", "A").as_deref(), Some("own"));
+        assert_eq!(env("one", "B").as_deref(), Some("base"));
+        assert_eq!(env("one", "HASH").as_deref(), Some("$x"));
+        assert_eq!(env("one", "<<"), None);
+        assert_eq!(env("many", "B").as_deref(), Some("base"), "earlier source wins");
+        assert_eq!(env("many", "C").as_deref(), Some("extra"));
+
+        let bad = "services:\n  a:\n    image: x:1\n    environment:\n      <<: nope\n";
+        assert!(parse_compose(bad, None).is_err());
     }
 }
