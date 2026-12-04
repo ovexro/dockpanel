@@ -33,6 +33,15 @@ struct WriteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct SearchQuery {
+    path: Option<String>,
+    q: Option<String>,
+    content: Option<bool>,
+    case_sensitive: Option<bool>,
+    limit: Option<usize>,
+}
+
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err(status: StatusCode, msg: &str) -> ApiErr {
@@ -85,6 +94,8 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text" {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e == "Search path is not a directory" {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +197,30 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// GET /files/{domain}/search?path=&q=&content=&case_sensitive=&limit=
+async fn search_files(
+    Path(domain): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<files::SearchResult>>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let rel = q.path.as_deref().unwrap_or(".");
+    let query = q.q.as_deref().unwrap_or("");
+    let results = files::search_files(
+        &domain,
+        rel,
+        query,
+        q.content.unwrap_or(false),
+        q.case_sensitive.unwrap_or(false),
+        q.limit.unwrap_or(100),
+    )
+    .await
+    .map_err(file_status)?;
+
+    Ok(Json(results))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +289,5 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/search", get(search_files))
 }

@@ -19,6 +19,22 @@ pub struct FileContent {
     pub modified: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LineMatch {
+    pub line_number: usize,
+    pub line_content: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SearchResult {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+    pub line_matches: Vec<LineMatch>,
+}
+
 /// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
 /// Prevents path traversal attacks.
 pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
@@ -297,6 +313,171 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn matches_name_query(name: &str, query: &str, case_sensitive: bool) -> bool {
+    let (haystack, needle) = if case_sensitive {
+        (name.to_string(), query.to_string())
+    } else {
+        (name.to_lowercase(), query.to_lowercase())
+    };
+    if needle.contains('*') {
+        let parts: Vec<&str> = needle.split('*').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return true;
+        }
+        let mut rest = haystack.as_str();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx == 0 && !needle.starts_with('*') {
+                if let Some(after) = rest.strip_prefix(part) {
+                    rest = after;
+                } else {
+                    return false;
+                }
+            } else if let Some(pos) = rest.find(part) {
+                rest = &rest[pos + part.len()..];
+            } else {
+                return false;
+            }
+        }
+        if !needle.ends_with('*') {
+            return haystack.ends_with(parts[parts.len() - 1]);
+        }
+        true
+    } else {
+        haystack.contains(&needle)
+    }
+}
+
+/// Search files by filename (supporting `*` wildcards) or content inside `/var/www/{domain}/`.
+pub async fn search_files(
+    domain: &str,
+    base_rel: &str,
+    query: &str,
+    in_content: bool,
+    case_sensitive: bool,
+    max_results: usize,
+) -> Result<Vec<SearchResult>, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    search_files_at(&base, base_rel, query, in_content, case_sensitive, max_results).await
+}
+
+pub(crate) async fn search_files_at(
+    base: &Path,
+    base_rel: &str,
+    query: &str,
+    in_content: bool,
+    case_sensitive: bool,
+    max_results: usize,
+) -> Result<Vec<SearchResult>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let base_dir = resolve_within(base, base_rel)?;
+    if !base_dir.is_dir() {
+        return Err("Search path is not a directory".into());
+    }
+
+    let needle = if case_sensitive {
+        trimmed.to_string()
+    } else {
+        trimmed.to_lowercase()
+    };
+    let limit = max_results.clamp(1, 200);
+    const MAX_VISITED: usize = 10_000;
+
+    let mut results = Vec::new();
+    let mut visited = 0usize;
+    let mut queue = vec![base_dir];
+
+    while let Some(dir) = queue.pop() {
+        if results.len() >= limit || visited >= MAX_VISITED {
+            break;
+        }
+        let mut reader = match fs::read_dir(&dir).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        while let Ok(Some(entry)) = reader.next_entry().await {
+            if results.len() >= limit || visited >= MAX_VISITED {
+                break;
+            }
+            visited += 1;
+
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            // Never traverse symlinks during recursive search.
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let is_dir = meta.is_dir();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel_path = match path.strip_prefix(&canon_base) {
+                Ok(rel) => rel.to_string_lossy().to_string(),
+                Err(_) => name.clone(),
+            };
+
+            if is_dir {
+                queue.push(path.clone());
+            }
+
+            let name_matched = !in_content && matches_name_query(&name, trimmed, case_sensitive);
+            let mut line_matches = Vec::new();
+
+            if in_content && !is_dir && meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(content) = fs::read_to_string(&path).await {
+                    for (idx, line) in content.lines().enumerate() {
+                        let matched = if case_sensitive {
+                            line.contains(&needle)
+                        } else {
+                            line.to_lowercase().contains(&needle)
+                        };
+                        if matched {
+                            line_matches.push(LineMatch {
+                                line_number: idx + 1,
+                                line_content: line.trim().chars().take(120).collect(),
+                            });
+                            if line_matches.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if name_matched || !line_matches.is_empty() {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| {
+                        let dt: chrono::DateTime<chrono::Utc> = t.into();
+                        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                    })
+                    .unwrap_or_default();
+
+                results.push(SearchResult {
+                    name,
+                    path: rel_path,
+                    is_dir,
+                    size: meta.len(),
+                    modified,
+                    line_matches,
+                });
+            }
+        }
+    }
+
+    Ok(results)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +559,34 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn search_files_at_finds_globs_content_and_skips_symlinks() {
+        let base = tmpbase();
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        std::fs::write(base.join("app/index.php"), "<?php echo 'HelloDockPanel'; ?>").unwrap();
+        std::fs::write(base.join("app/style.css"), "body { color: red; }").unwrap();
+        symlink("/etc", base.join("app/etclink")).unwrap();
+
+        let by_glob = search_files_at(&base, ".", "*.php", false, false, 50)
+            .await
+            .unwrap();
+        assert_eq!(by_glob.len(), 1);
+        assert_eq!(by_glob[0].path, "app/index.php");
+
+        let by_content = search_files_at(&base, ".", "hellodockpanel", true, false, 50)
+            .await
+            .unwrap();
+        assert_eq!(by_content.len(), 1);
+        assert_eq!(by_content[0].line_matches[0].line_number, 1);
+
+        let case_miss = search_files_at(&base, ".", "hellodockpanel", true, true, 50)
+            .await
+            .unwrap();
+        assert!(case_miss.is_empty());
+
         std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -10,6 +10,20 @@ interface FileEntry {
   modified: string;
 }
 
+interface LineMatch {
+  line_number: number;
+  line_content: string;
+}
+
+interface SearchResult {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified: string;
+  line_matches: LineMatch[];
+}
+
 interface Site {
   id: string;
   domain: string;
@@ -53,6 +67,15 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Search modal
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchInContent, setSearchInContent] = useState(false);
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchScope, setSearchScope] = useState<"current" | "root">("current");
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchRan, setSearchRan] = useState(false);
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -181,6 +204,47 @@ export default function Files() {
     }
   };
 
+  const handleSearch = async () => {
+    const q = searchQuery.trim();
+    if (!q || searching) return;
+    setSearching(true);
+    setSearchRan(true);
+    setError("");
+    try {
+      const base = searchScope === "root" ? "." : currentPath;
+      const results = await api.get<SearchResult[]>(
+        `/sites/${id}/files/search?path=${encodeURIComponent(base)}&q=${encodeURIComponent(q)}&content=${searchInContent}&case_sensitive=${searchCaseSensitive}`
+      );
+      setSearchResults(results);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Search failed");
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleOpenSearchResult = async (res: SearchResult) => {
+    setShowSearch(false);
+    if (res.is_dir) {
+      loadDir(res.path || ".");
+      setEditing(null);
+      return;
+    }
+    const parts = res.path.split("/");
+    parts.pop();
+    const parent = parts.length === 0 ? "." : parts.join("/");
+    loadDir(parent);
+    try {
+      const data = await api.get<{ content: string }>(
+        `/sites/${id}/files/read?path=${encodeURIComponent(res.path)}`
+      );
+      setEditorContent(data.content);
+      setEditing(res.path);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to read file");
+    }
+  };
+
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
 
   return (
@@ -204,6 +268,15 @@ export default function Files() {
           <p className="text-sm text-dark-200 mt-1 font-mono">{site?.domain}</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              setShowSearch(true);
+              setSearchRan(false);
+            }}
+            className="px-3 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors"
+          >
+            Search
+          </button>
           <label className={`px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 cursor-pointer transition-colors ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
             {uploading ? "Uploading..." : "Upload"}
             <input
@@ -613,6 +686,130 @@ export default function Files() {
               >
                 Delete
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Search modal */}
+      {showSearch && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-2xl dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                Search Files
+              </h3>
+              <button
+                onClick={() => setShowSearch(false)}
+                aria-label="Close search"
+                className="p-1 text-dark-300 hover:text-dark-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            <div className="flex gap-2 mb-3">
+              <input
+                type="text"
+                aria-label="Search query"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={searchInContent ? "Text inside files..." : "Filename or glob (e.g. *.php)..."}
+                className="flex-1 px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500"
+                autoFocus
+                onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+              />
+              <button
+                onClick={handleSearch}
+                disabled={searching || !searchQuery.trim()}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {searching ? "Searching..." : "Search"}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs text-dark-200 mb-4">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={searchInContent}
+                  onChange={(e) => setSearchInContent(e.target.checked)}
+                  className="rounded border-dark-500 bg-dark-900 text-rust-500"
+                />
+                Search inside file contents
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={searchCaseSensitive}
+                  onChange={(e) => setSearchCaseSensitive(e.target.checked)}
+                  className="rounded border-dark-500 bg-dark-900 text-rust-500"
+                />
+                Case sensitive
+              </label>
+              <div className="flex items-center gap-2 ml-auto font-mono">
+                <button
+                  type="button"
+                  onClick={() => setSearchScope("current")}
+                  className={`px-2 py-1 rounded ${
+                    searchScope === "current"
+                      ? "bg-rust-500 text-white"
+                      : "bg-dark-700 text-dark-200 hover:bg-dark-600"
+                  }`}
+                >
+                  Current dir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchScope("root")}
+                  className={`px-2 py-1 rounded ${
+                    searchScope === "root"
+                      ? "bg-rust-500 text-white"
+                      : "bg-dark-700 text-dark-200 hover:bg-dark-600"
+                  }`}
+                >
+                  Entire site
+                </button>
+              </div>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto border border-dark-600 rounded-lg divide-y divide-dark-600">
+              {!searchRan ? (
+                <p className="text-xs text-dark-300 py-8 text-center">
+                  Enter a filename, wildcard (e.g. *.html), or enable content search to grep files.
+                </p>
+              ) : searchResults.length === 0 ? (
+                <p className="text-xs text-dark-300 py-8 text-center">No matches found</p>
+              ) : (
+                searchResults.map((res) => (
+                  <button
+                    key={res.path}
+                    onClick={() => handleOpenSearchResult(res)}
+                    className="w-full text-left px-3 py-2.5 hover:bg-dark-700/40 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                      <span className="text-dark-50 font-medium truncate">
+                        {res.is_dir ? "📁 " : "📄 "}
+                        {res.path}
+                      </span>
+                      <span className="text-dark-300 shrink-0">
+                        {res.is_dir ? "dir" : formatSize(res.size)}
+                      </span>
+                    </div>
+                    {res.line_matches.length > 0 && (
+                      <div className="mt-1.5 space-y-1 pl-4">
+                        {res.line_matches.map((lm, i) => (
+                          <div key={i} className="text-xs font-mono text-dark-300 truncate">
+                            <span className="text-rust-400">L{lm.line_number}:</span>{" "}
+                            {lm.line_content}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </button>
+                ))
+              )}
             </div>
           </div>
         </div>
