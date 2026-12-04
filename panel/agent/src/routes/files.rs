@@ -33,6 +33,29 @@ struct WriteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct ChmodBody {
+    path: String,
+    mode: u32,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize)]
+struct ChownBody {
+    path: String,
+    owner: String,
+    group: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize)]
+struct StatQuery {
+    path: Option<String>,
+    checksum: Option<bool>,
+}
+
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err(status: StatusCode, msg: &str) -> ApiErr {
@@ -85,6 +108,10 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text" {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e.starts_with("Invalid permission mode")
+        || e == "Invalid owner or group format"
+    {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +213,61 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// POST /files/{domain}/chmod
+async fn chmod_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<ChmodBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let safe = files::resolve_safe_child(&domain, &body.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    files::chmod_entry(&safe, body.mode, body.recursive)
+        .await
+        .map_err(file_status)?;
+
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// POST /files/{domain}/chown
+async fn chown_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<ChownBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let safe = files::resolve_safe_child(&domain, &body.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    files::chown_entry(&safe, &body.owner, &body.group, body.recursive)
+        .await
+        .map_err(file_status)?;
+
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// GET /files/{domain}/stat?path=&checksum=true
+async fn stat_entry(
+    Path(domain): Path<String>,
+    Query(q): Query<StatQuery>,
+) -> Result<Json<files::FileStat>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let rel = q.path.as_deref().unwrap_or(".");
+    let safe = files::resolve_safe_path(&domain, rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    let stat = files::stat_entry(&safe, rel, q.checksum.unwrap_or(false))
+        .await
+        .map_err(file_status)?;
+
+    Ok(Json(stat))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +336,7 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/chmod", post(chmod_entry))
+        .route("/files/{domain}/chown", post(chown_entry))
+        .route("/files/{domain}/stat", get(stat_entry))
 }

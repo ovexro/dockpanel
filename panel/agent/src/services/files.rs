@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
+
+use crate::safe_cmd::safe_command;
 
 const WEBROOT: &str = "/var/www";
+const CHOWN_TIMEOUT_SECS: u64 = 120;
 
 #[derive(serde::Serialize)]
 pub struct FileEntry {
@@ -10,6 +14,30 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: String,
+    pub permissions: Option<String>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct FileStat {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size: u64,
+    pub mime_type: String,
+    pub permissions_octal: String,
+    pub permissions_symbolic: String,
+    pub owner: String,
+    pub group: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub created: String,
+    pub modified: String,
+    pub accessed: String,
+    pub sha256: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -152,6 +180,27 @@ pub async fn list_directory(path: &Path, site_root: Option<&Path>) -> Result<Vec
             })
             .unwrap_or_default();
 
+        #[cfg(unix)]
+        let (permissions, owner, group) = {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(ref m) = meta {
+                (
+                    Some(format!("{:04o}", m.mode() & 0o777)),
+                    Some(m.uid().to_string()),
+                    Some(m.gid().to_string()),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+
+        #[cfg(not(unix))]
+        let (permissions, owner, group) = (
+            Some("0644".to_string()),
+            Some("www-data".to_string()),
+            Some("www-data".to_string()),
+        );
+
         let name = entry.file_name().to_string_lossy().to_string();
         let abs_path = format!("{}/{}", path.display(), &name);
 
@@ -175,6 +224,9 @@ pub async fn list_directory(path: &Path, site_root: Option<&Path>) -> Result<Vec
             is_dir,
             size,
             modified,
+            permissions,
+            owner,
+            group,
         });
     }
 
@@ -297,6 +349,278 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn format_symbolic_permissions(mode: u32, is_dir: bool, is_symlink: bool) -> String {
+    let prefix = if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    };
+    let rwx = |shift: u32| -> (char, char, char) {
+        let r = if (mode >> (shift + 2)) & 1 == 1 { 'r' } else { '-' };
+        let w = if (mode >> (shift + 1)) & 1 == 1 { 'w' } else { '-' };
+        let x = if (mode >> shift) & 1 == 1 { 'x' } else { '-' };
+        (r, w, x)
+    };
+    let (ur, uw, ux) = rwx(6);
+    let (gr, gw, gx) = rwx(3);
+    let (or, ow, ox) = rwx(0);
+    format!("{prefix}{ur}{uw}{ux}{gr}{gw}{gx}{or}{ow}{ox}")
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" | "env" | "conf" | "ini" => "text/plain",
+        "php" => "application/x-httpd-php",
+        "sh" => "application/x-sh",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Inspect detailed metadata and optional streaming SHA-256 checksum for an entry.
+pub async fn stat_entry(
+    path: &Path,
+    rel_path: &str,
+    calculate_checksum: bool,
+) -> Result<FileStat, String> {
+    let symlink_meta = fs::symlink_metadata(path)
+        .await
+        .map_err(|e| format!("File not found: {e}"))?;
+    let is_symlink = symlink_meta.file_type().is_symlink();
+    let meta = fs::metadata(path)
+        .await
+        .map_err(|e| format!("File not found: {e}"))?;
+
+    let is_dir = meta.is_dir();
+    let size = meta.len();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mime_type = if is_dir {
+        "inode/directory".to_string()
+    } else {
+        mime_type_for_path(path).to_string()
+    };
+
+    let symlink_target = if is_symlink {
+        fs::read_link(path)
+            .await
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let (permissions_octal, permissions_symbolic, uid, gid, owner, group) = {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode();
+        let octal = format!("{:04o}", mode & 0o777);
+        let symbolic = format_symbolic_permissions(mode, is_dir, is_symlink);
+        let uid = meta.uid();
+        let gid = meta.gid();
+        (octal, symbolic, uid, gid, uid.to_string(), gid.to_string())
+    };
+
+    #[cfg(not(unix))]
+    let (permissions_octal, permissions_symbolic, uid, gid, owner, group) = (
+        "0644".to_string(),
+        format_symbolic_permissions(0o644, is_dir, is_symlink),
+        1000,
+        1000,
+        "www-data".to_string(),
+        "www-data".to_string(),
+    );
+
+    let fmt_time = |t: std::time::SystemTime| -> String {
+        let dt: chrono::DateTime<chrono::Utc> = t.into();
+        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    };
+    let modified = meta.modified().ok().map(fmt_time).unwrap_or_default();
+    let created = meta.created().ok().map(fmt_time).unwrap_or_else(|| modified.clone());
+    let accessed = meta.accessed().ok().map(fmt_time).unwrap_or_else(|| modified.clone());
+
+    let sha256 = if !is_dir && calculate_checksum && size <= 50 * 1024 * 1024 {
+        compute_sha256_streaming(path).await.ok()
+    } else {
+        None
+    };
+
+    Ok(FileStat {
+        name,
+        path: rel_path.to_string(),
+        is_dir,
+        is_symlink,
+        symlink_target,
+        size,
+        mime_type,
+        permissions_octal,
+        permissions_symbolic,
+        owner,
+        group,
+        uid,
+        gid,
+        created,
+        modified,
+        accessed,
+        sha256,
+    })
+}
+
+async fn compute_sha256_streaming(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)
+        .await
+        .map_err(|e| format!("Failed to open file for checksum: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("Checksum read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Change permissions (chmod) on a file or directory without following symlinks.
+pub async fn chmod_entry(path: &Path, mode: u32, recursive: bool) -> Result<(), String> {
+    if !path.exists() {
+        return Err("Path does not exist".into());
+    }
+    if mode > 0o777 {
+        return Err("Invalid permission mode (expected 0000-0777)".into());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(mode);
+        fs::set_permissions(path, perms.clone())
+            .await
+            .map_err(|e| format!("chmod failed: {e}"))?;
+
+        if recursive && path.is_dir() {
+            let mut stack = vec![path.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let mut reader = fs::read_dir(&dir)
+                    .await
+                    .map_err(|e| format!("Failed to read directory during chmod: {e}"))?;
+                while let Some(entry) = reader
+                    .next_entry()
+                    .await
+                    .map_err(|e| format!("Read entry error during chmod: {e}"))?
+                {
+                    let p = entry.path();
+                    let meta = match fs::symlink_metadata(&p).await {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    fs::set_permissions(&p, perms.clone())
+                        .await
+                        .map_err(|e| format!("chmod failed on {}: {e}", p.display()))?;
+                    if meta.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, recursive);
+    }
+
+    Ok(())
+}
+
+fn is_valid_posix_owner_or_group(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Change owner and group (chown) on a file or directory without dereferencing symlinks.
+pub async fn chown_entry(
+    path: &Path,
+    owner: &str,
+    group: &str,
+    recursive: bool,
+) -> Result<(), String> {
+    if !path.exists() {
+        return Err("Path does not exist".into());
+    }
+    if !is_valid_posix_owner_or_group(owner) || !is_valid_posix_owner_or_group(group) {
+        return Err("Invalid owner or group format".into());
+    }
+
+    let owner_group = format!("{owner}:{group}");
+    let mut cmd = safe_command("chown");
+    if recursive && path.is_dir() {
+        cmd.args(["-R", "-P", "-h"]);
+    } else {
+        cmd.arg("-h");
+    }
+    cmd.arg(&owner_group)
+        .arg("--")
+        .arg(path.as_os_str())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(CHOWN_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| format!("chown timed out after {CHOWN_TIMEOUT_SECS}s"))?
+    .map_err(|e| format!("chown failed: {e}"))?;
+
+    if !out.status.success() {
+        let err_msg = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("chown failed: {}", err_msg.trim()));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +702,42 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn stat_and_chmod_work_and_skip_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmpbase();
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("hello.txt");
+        std::fs::write(&file, "abc").unwrap();
+
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, sub.join("link.txt")).unwrap();
+
+        chmod_entry(&sub, 0o750, true).await.expect("chmod should succeed");
+        let sub_mode = std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let outside_mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sub_mode, 0o750);
+        assert_eq!(file_mode, 0o750);
+        assert_eq!(outside_mode, 0o600, "recursive chmod must not follow symlinks");
+
+        assert!(chmod_entry(&file, 0o9999, false).await.is_err());
+        assert!(!is_valid_posix_owner_or_group("-rf"));
+        assert!(is_valid_posix_owner_or_group("www-data"));
+
+        let st = stat_entry(&file, "sub/hello.txt", true).await.unwrap();
+        assert_eq!(st.permissions_octal, "0750");
+        assert_eq!(
+            st.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
         std::fs::remove_dir_all(&base).ok();
     }
 }
