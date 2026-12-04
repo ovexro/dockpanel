@@ -99,7 +99,9 @@ fn file_status(e: String) -> ApiErr {
     } else if e == "Cannot copy a directory into itself"
         || e == "Cannot move a directory into itself"
         || e == "Target path is not a directory"
-        || e.starts_with("Refusing to operate")
+        || e.starts_with("Refusing to ")
+        || e.starts_with("Invalid ")
+        || e.starts_with("Path traversal")
     {
         StatusCode::BAD_REQUEST
     } else {
@@ -211,12 +213,7 @@ async fn copy_entry(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let from = files::resolve_safe_child(&domain, &body.from)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
-    let to = files::resolve_safe_path(&domain, &body.to)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
-
-    files::copy_entry(&from, &to)
+    files::copy_entry(&domain, &body.from, &body.to)
         .await
         .map_err(file_status)?;
 
@@ -231,10 +228,7 @@ async fn duplicate_entry(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let safe = files::resolve_safe_child(&domain, &body.path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
-
-    let new_name = files::duplicate_entry(&safe)
+    let new_name = files::duplicate_entry(&domain, &body.path)
         .await
         .map_err(file_status)?;
 
