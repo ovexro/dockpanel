@@ -46,6 +46,30 @@ pub fn is_firewalld_installed() -> bool {
         || std::path::Path::new("/usr/sbin/firewalld").exists()
 }
 
+/// True when `ufw status` reports a loaded, enforcing ruleset.
+fn ufw_status_is_active(status: &str) -> bool {
+    status.lines().any(|l| l.trim() == "Status: active")
+}
+
+/// True when the named host firewall (`"firewalld"` or `"ufw"`) is enforcing.
+///
+/// ufw is asked itself, not systemd: `ufw enable` loads the rules without
+/// starting `ufw.service`, so on a fresh Debian install the unit stays
+/// `inactive` until the first reboot while the firewall is already up.
+pub async fn is_enforcing(unit: &str) -> bool {
+    if unit == "ufw" {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            safe_command("ufw").arg("status").output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|o| ufw_status_is_active(&String::from_utf8_lossy(&o.stdout)));
+    }
+    run("systemctl", &["is-active", "--quiet", unit]).await
+}
+
 /// Return the systemd unit name of the firewall this host uses (`"firewalld"`
 /// or `"ufw"`).
 ///
@@ -66,7 +90,7 @@ pub async fn host_firewall_unit() -> &'static str {
     }
     let ufw_installed = std::path::Path::new("/usr/sbin/ufw").exists()
         || std::path::Path::new("/sbin/ufw").exists();
-    if ufw_installed && run("systemctl", &["is-active", "--quiet", "ufw"]).await {
+    if ufw_installed && is_enforcing("ufw").await {
         return "ufw";
     }
     if firewalld_installed {
@@ -236,4 +260,14 @@ async fn run(bin: &str, args: &[&str]) -> bool {
     .and_then(|r| r.ok())
     .map(|o| o.status.success())
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ufw_status_decides_whether_ufw_is_enforcing() {
+        assert!(super::ufw_status_is_active("Status: active\n\nTo  Action  From\n"));
+        assert!(!super::ufw_status_is_active("Status: inactive\n"));
+        assert!(!super::ufw_status_is_active(""));
+    }
 }

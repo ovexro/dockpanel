@@ -51,6 +51,12 @@ when a different one is requested.
 
 - **Host firewall detection (`firewall.rs`, `diagnostics.rs`, `telemetry.rs`, `service_installer.rs`, `Settings.tsx`)**: added `firewall::is_firewalld_installed()` and `firewall::host_firewall_unit()` so `firewalld` hosts no longer emit false `service-inactive-ufw` diagnostics, report `firewall.backend` (`"firewalld"` / `"ufw"`) alongside an honest `ufw` field in `/services/install-status`, probe the real firewall unit in telemetry, and render `"Firewall (firewalld)"` with a non-destructive `"System"` badge in Settings. Pin: `tests/firewalld-status-detection-pin-e2e.sh`.
 
+### Fixed: a running `ufw` reported as inactive on a fresh Debian install
+
+`ufw enable` loads the rules without starting `ufw.service`, so until the first reboot Diagnostics said
+"Firewall (ufw) is not active" while `ufw status` said active. The agent now asks `ufw status`. The finding
+for a disabled ufw no longer offers a one-click restart, which could not enable it; it says what to run.
+
 ### Fixed: security scanner false positives across malware, secrets, open ports, and security headers
 
 - **Malware scan (`scan_malware`)**: replaced the greedy `preg_replace .*/e` signature with a

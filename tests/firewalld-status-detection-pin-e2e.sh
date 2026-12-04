@@ -95,6 +95,14 @@ check_install_status_fw() {
     && hasF "$body" '"firewall": { "backend": fw_backend, "installed": fw_installed, "active": fw_active }'
 }
 
+check_ufw_enforcing() {
+  local fw="$1" diag="$2" telem="$3"
+  hasF "$(fnbody "$fw" 'pub async fn is_enforcing(')" 'safe_command("ufw").arg("status")' \
+    && hasF "$(fnbody "$fw" 'pub async fn host_firewall_unit()')" 'is_enforcing("ufw").await' \
+    && hasF "$(fnbody "$diag" 'async fn check_services()')" 'firewall::is_enforcing(service).await' \
+    && hasF "$(fnbody "$telem" 'async fn system_info()')" 'firewall::is_enforcing(&unit).await'
+}
+
 if check_fw_helpers "$C_FW"; then
   ok "1.1 firewall.rs exports is_firewalld_installed() and host_firewall_unit() resolving firewalld vs ufw"
 else
@@ -150,6 +158,20 @@ if ! check_install_status_fw "$(code_of "$MUT_INST")"; then
   ok "1.8 negative control: dropping firewall key from install_status fails detector"
 else
   bad "1.8 negative control failed: detector accepted missing firewall key in install_status"
+fi
+
+if check_ufw_enforcing "$C_FW" "$C_DIAG" "$C_TELEM"; then
+  ok "1.9 ufw state comes from 'ufw status', not from the ufw.service unit"
+else
+  bad "1.9 ufw state is read from systemd again (fresh Debian reports a running ufw as inactive)"
+fi
+
+MUT_FW="$TMP/fw_unit.rs"
+sed 's/is_enforcing("ufw").await/run("systemctl", \&["is-active", "--quiet", "ufw"]).await/' "$FW" > "$MUT_FW"
+if ! check_ufw_enforcing "$(code_of "$MUT_FW")" "$C_DIAG" "$C_TELEM"; then
+  ok "1.10 negative control: asking systemd about ufw again fails detector"
+else
+  bad "1.10 negative control failed: detector accepted a systemd probe for ufw"
 fi
 
 echo

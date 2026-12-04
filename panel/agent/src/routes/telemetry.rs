@@ -158,16 +158,20 @@ async fn system_info() -> Json<SystemInfo> {
         } else {
             ((*name).to_string(), (*name).to_string())
         };
-        let active = tokio::time::timeout(
-            timeout,
-            safe_command("systemctl")
-                .args(["is-active", "--quiet", &unit])
-                .status(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .is_some_and(|s| s.success());
+        let active = if unit == "ufw" {
+            crate::services::firewall::is_enforcing(&unit).await
+        } else {
+            tokio::time::timeout(
+                timeout,
+                safe_command("systemctl")
+                    .args(["is-active", "--quiet", &unit])
+                    .status(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|s| s.success())
+        };
 
         services.push(ServiceStatus {
             name: display_name,

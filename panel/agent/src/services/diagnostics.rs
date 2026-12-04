@@ -383,16 +383,20 @@ async fn check_services() -> Vec<DiagnosticFinding> {
     ];
 
     for (service, label) in &optional_services {
-        let active = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            safe_command("systemctl")
-                .args(["is-active", "--quiet", service])
-                .status(),
-        )
-        .await
-        {
-            Ok(Ok(status)) => status.success(),
-            _ => false,
+        let active = if *service == "ufw" {
+            crate::services::firewall::is_enforcing(service).await
+        } else {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                safe_command("systemctl")
+                    .args(["is-active", "--quiet", service])
+                    .status(),
+            )
+            .await
+            {
+                Ok(Ok(status)) => status.success(),
+                _ => false,
+            }
         };
 
         if !active {
@@ -401,9 +405,15 @@ async fn check_services() -> Vec<DiagnosticFinding> {
                 category: "services".into(),
                 severity: "info".into(),
                 title: format!("{label} ({service}) is not active"),
-                description: format!("{service} is not running — recommended for security"),
-                fix_available: true,
-                fix_id: Some(format!("restart-service:{service}")),
+                description: if *service == "ufw" {
+                    "ufw is not enforcing. Allow your SSH port first (ufw allow <port>/tcp), then run: ufw enable".into()
+                } else {
+                    format!("{service} is not running — recommended for security")
+                },
+                // Restarting ufw.service does not enable a disabled ufw, so
+                // there is no one-click fix to offer for it.
+                fix_available: *service != "ufw",
+                fix_id: (*service != "ufw").then(|| format!("restart-service:{service}")),
             });
         }
     }
