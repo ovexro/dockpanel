@@ -1,4 +1,5 @@
 use axum::{
+    extract::State,
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -1818,20 +1819,56 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     Ok(Json(serde_json::json!({ "ok": true, "port": port })))
 }
 
+/// Extract `(installed, running, port)` from a Roundcube container inspect response.
+fn parse_webmail_inspect(info: &bollard::models::ContainerInspectResponse) -> (bool, bool, u16) {
+    let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
+
+    let port_from_bindings = |bindings: &std::collections::HashMap<
+        String,
+        Option<Vec<bollard::service::PortBinding>>,
+    >| {
+        bindings
+            .values()
+            .flatten()
+            .flatten()
+            .find_map(|b| b.host_port.as_deref()?.parse::<u16>().ok())
+    };
+
+    let port = info
+        .network_settings
+        .as_ref()
+        .and_then(|ns| ns.ports.as_ref())
+        .and_then(port_from_bindings)
+        .or_else(|| {
+            info.host_config
+                .as_ref()
+                .and_then(|hc| hc.port_bindings.as_ref())
+                .and_then(port_from_bindings)
+        })
+        .unwrap_or(0);
+
+    (true, running, port)
+}
+
 /// GET /mail/webmail/status — Check if Roundcube is running.
-async fn webmail_status() -> Json<serde_json::Value> {
-    let output = safe_command("docker")
-        .args(["inspect", "--format", "{{.State.Running}}", "dockpanel-roundcube"])
-        .output().await;
-    let running = output.map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true").unwrap_or(false);
+async fn webmail_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let (installed, running, port) = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state
+            .docker
+            .inspect_container("dockpanel-roundcube", None),
+    )
+    .await
+    {
+        Ok(Ok(info)) => parse_webmail_inspect(&info),
+        _ => (false, false, 0),
+    };
 
-    // Get port
-    let port_output = safe_command("docker")
-        .args(["inspect", "--format", "{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}}{{end}}{{end}}", "dockpanel-roundcube"])
-        .output().await;
-    let port = port_output.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().ok()).unwrap_or(0);
-
-    Json(serde_json::json!({ "installed": running || port > 0, "running": running, "port": port }))
+    Json(serde_json::json!({
+        "installed": installed,
+        "running": running,
+        "port": port,
+    }))
 }
 
 /// POST /mail/webmail/remove — Remove Roundcube container + panel-vhost fragment.
@@ -2774,5 +2811,71 @@ mod tests {
             assert!(!cols[1].contains(",,"), "empty owner in list: {line:?}");
         }
         assert!(!t.contains("@disabled.com"), "a disabled domain must get no row");
+    }
+}
+
+#[cfg(test)]
+mod webmail_status_tests {
+    use super::parse_webmail_inspect;
+    use bollard::models::{ContainerInspectResponse, ContainerState, NetworkSettings};
+    use bollard::service::{HostConfig, PortBinding};
+    use std::collections::HashMap;
+
+    #[test]
+    fn running_container_reports_installed_running_and_live_port() {
+        let mut ports = HashMap::new();
+        ports.insert(
+            "80/tcp".to_string(),
+            Some(vec![PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                host_port: Some("8888".to_string()),
+            }]),
+        );
+        let info = ContainerInspectResponse {
+            state: Some(ContainerState {
+                running: Some(true),
+                ..Default::default()
+            }),
+            network_settings: Some(NetworkSettings {
+                ports: Some(ports),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(parse_webmail_inspect(&info), (true, true, 8888));
+    }
+
+    #[test]
+    fn stopped_container_falls_back_to_host_config_port_binding() {
+        let mut port_bindings = HashMap::new();
+        port_bindings.insert(
+            "80/tcp".to_string(),
+            Some(vec![PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                host_port: Some("8899".to_string()),
+            }]),
+        );
+        let info = ContainerInspectResponse {
+            state: Some(ContainerState {
+                running: Some(false),
+                ..Default::default()
+            }),
+            network_settings: Some(NetworkSettings {
+                ports: Some(HashMap::new()),
+                ..Default::default()
+            }),
+            host_config: Some(HostConfig {
+                port_bindings: Some(port_bindings),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(parse_webmail_inspect(&info), (true, false, 8899));
+    }
+
+    #[test]
+    fn container_without_ports_reports_zero_port() {
+        let info = ContainerInspectResponse::default();
+        assert_eq!(parse_webmail_inspect(&info), (true, false, 0));
     }
 }

@@ -1778,28 +1778,159 @@ async fn stack_action(
     Ok(Json(response))
 }
 
-/// GET /apps/images — List Docker images.
-async fn list_images() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        safe_command("docker")
-            .args(["images", "--format", "{{.Repository}}|{{.Tag}}|{{.ID}}|{{.Size}}|{{.CreatedSince}}", "--no-trunc"])
-            .output(),
-    ).await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, Json(serde_json::json!({"error": "Timeout listing images"}))))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+/// Split a Docker `repo:tag` string into `(repository, tag)`.
+/// Handles registry ports such as `localhost:5000/org/app:v1` by splitting only
+/// at the last `:` that appears after the last `/`.
+fn split_repo_tag(repo_tag: &str) -> (&str, &str) {
+    if repo_tag.is_empty() {
+        return ("<none>", "<none>");
+    }
+    let last_slash = repo_tag.rfind('/');
+    if let Some(colon) = repo_tag.rfind(':')
+        && last_slash.is_none_or(|slash| colon > slash)
+    {
+        let repo = &repo_tag[..colon];
+        let tag = &repo_tag[colon + 1..];
+        return (
+            if repo.is_empty() { "<none>" } else { repo },
+            if tag.is_empty() { "<none>" } else { tag },
+        );
+    }
+    (repo_tag, "<none>")
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let images: Vec<serde_json::Value> = stdout.lines().filter(|l| !l.is_empty()).map(|l| {
-        let parts: Vec<&str> = l.split('|').collect();
-        serde_json::json!({
-            "repository": parts.first().unwrap_or(&""),
-            "tag": parts.get(1).unwrap_or(&""),
-            "id": parts.get(2).unwrap_or(&""),
-            "size": parts.get(3).unwrap_or(&""),
-            "created": parts.get(4).unwrap_or(&""),
-        })
-    }).collect();
+/// Format a Docker image byte size in human-readable SI units (`B`, `KB`, `MB`, `GB`),
+/// matching the format parsed by the dashboard's Docker disk usage summary.
+fn format_image_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0 B".to_string();
+    }
+    let b = bytes as f64;
+    if bytes < 1_000 {
+        format!("{bytes} B")
+    } else if bytes < 1_000_000 {
+        format!("{:.1} KB", b / 1_000.0)
+    } else if bytes < 1_000_000_000 {
+        format!("{:.1} MB", b / 1_000_000.0)
+    } else {
+        format!("{:.2} GB", b / 1_000_000_000.0)
+    }
+}
+
+/// Format an image creation Unix timestamp as a relative age string (e.g. `"3 days ago"`).
+fn format_created_since(created_unix: i64, now_unix: i64) -> String {
+    if created_unix <= 0 {
+        return "N/A".to_string();
+    }
+    let diff = now_unix.saturating_sub(created_unix);
+    if diff <= 1 {
+        "Less than a second ago".to_string()
+    } else if diff < 60 {
+        format!("{diff} seconds ago")
+    } else if diff < 3_600 {
+        let mins = diff / 60;
+        if mins == 1 {
+            "1 minute ago".to_string()
+        } else {
+            format!("{mins} minutes ago")
+        }
+    } else if diff < 86_400 {
+        let hours = diff / 3_600;
+        if hours == 1 {
+            "1 hour ago".to_string()
+        } else {
+            format!("{hours} hours ago")
+        }
+    } else if diff < 86_400 * 14 {
+        let days = diff / 86_400;
+        if days == 1 {
+            "1 day ago".to_string()
+        } else {
+            format!("{days} days ago")
+        }
+    } else if diff < 86_400 * 60 {
+        let weeks = diff / (86_400 * 7);
+        if weeks == 1 {
+            "1 week ago".to_string()
+        } else {
+            format!("{weeks} weeks ago")
+        }
+    } else if diff < 86_400 * 365 {
+        let months = diff / (86_400 * 30);
+        if months == 1 {
+            "1 month ago".to_string()
+        } else {
+            format!("{months} months ago")
+        }
+    } else {
+        let years = diff / (86_400 * 365);
+        if years == 1 {
+            "1 year ago".to_string()
+        } else {
+            format!("{years} years ago")
+        }
+    }
+}
+
+/// Convert Bollard `ImageSummary` records into the JSON row shape expected by the panel UI.
+fn format_image_summaries(
+    summaries: &[bollard::models::ImageSummary],
+    now_unix: i64,
+) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for img in summaries {
+        let size = format_image_size(img.size);
+        let created = format_created_since(img.created, now_unix);
+        if img.repo_tags.is_empty() {
+            rows.push(serde_json::json!({
+                "repository": "<none>",
+                "tag": "<none>",
+                "id": img.id,
+                "size": size,
+                "created": created,
+            }));
+        } else {
+            for repo_tag in &img.repo_tags {
+                let (repository, tag) = split_repo_tag(repo_tag);
+                rows.push(serde_json::json!({
+                    "repository": repository,
+                    "tag": tag,
+                    "id": img.id,
+                    "size": size,
+                    "created": created,
+                }));
+            }
+        }
+    }
+    rows
+}
+
+/// GET /apps/images — List Docker images.
+async fn list_images(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let summaries = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state
+            .docker
+            .list_images(Some(bollard::image::ListImagesOptions::<String>::default())),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({"error": "Timeout listing images"})),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+    })?;
+
+    let now = chrono::Utc::now().timestamp();
+    let images = format_image_summaries(&summaries, now);
 
     Ok(Json(serde_json::json!({ "images": images })))
 }
@@ -2190,7 +2321,7 @@ async fn ollama_delete_model(
 }
 
 /// GET /apps/gpu-info — Full GPU monitoring: utilization, VRAM, temperature, power, per-process usage.
-async fn gpu_info() -> Json<serde_json::Value> {
+async fn gpu_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     // Query comprehensive GPU metrics in one call
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -2279,7 +2410,7 @@ async fn gpu_info() -> Json<serde_json::Value> {
                 let pid = p.first().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
 
                 // Try to resolve PID to a Docker container name
-                let container_name = resolve_pid_to_container(pid).await;
+                let container_name = resolve_pid_to_container(&state.docker, pid).await;
 
                 processes.push(serde_json::json!({
                     "pid": pid,
@@ -2313,31 +2444,45 @@ async fn gpu_info() -> Json<serde_json::Value> {
     }))
 }
 
-/// Resolve a host PID to a Docker container name (if it belongs to one).
-async fn resolve_pid_to_container(pid: u64) -> Option<String> {
-    // Read the cgroup of the process to find its container ID
-    let cgroup = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup")).await.ok()?;
-    // Docker cgroup paths contain the container ID (64-char hex)
-    let container_id = cgroup.lines()
+/// Extract a 12-char Docker container ID prefix from `/proc/<pid>/cgroup` text.
+fn extract_container_id_from_cgroup(cgroup: &str) -> Option<String> {
+    cgroup
+        .lines()
         .filter_map(|line| {
             // Format: "0::/docker/<container_id>" or "0::/system.slice/docker-<id>.scope"
-            let after_docker = line.split("/docker/").nth(1)
+            let after_docker = line
+                .split("/docker/")
+                .nth(1)
                 .or_else(|| line.split("/docker-").nth(1));
-            after_docker.map(|s| s.trim_end_matches(".scope").chars().take(12).collect::<String>())
+            after_docker.map(|s| {
+                s.trim_end_matches(".scope")
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            })
         })
-        .find(|id| id.len() >= 12)?;
+        .find(|id| id.len() >= 12)
+}
 
-    // Use docker inspect to get the container name
-    let output = tokio::time::timeout(
+/// Resolve a host PID to a Docker container name (if it belongs to one).
+async fn resolve_pid_to_container(docker: &bollard::Docker, pid: u64) -> Option<String> {
+    // Read the cgroup of the process to find its container ID
+    let cgroup = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .await
+        .ok()?;
+    let container_id = extract_container_id_from_cgroup(&cgroup)?;
+
+    let info = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::safe_cmd::safe_command("docker")
-            .args(["inspect", "--format", "{{.Name}}", &container_id])
-            .output()
-    ).await.ok()?.ok()?;
+        docker.inspect_container(&container_id, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
 
-    if output.status.success() {
-        let name = String::from_utf8_lossy(&output.stdout).trim().trim_start_matches('/').to_string();
-        if !name.is_empty() { Some(name) } else { None }
+    let name = info.name?.trim().trim_start_matches('/').to_string();
+    if !name.is_empty() {
+        Some(name)
     } else {
         None
     }
@@ -2424,5 +2569,126 @@ mod tls_intent_tests {
         assert_eq!(TlsIntent::None.mode(), "none");
         assert_eq!(TlsIntent::Acme { email: "x@y.z" }.mode(), "acme");
         assert_eq!(TlsIntent::Provided { alias: "a" }.mode(), "provided");
+    }
+}
+
+#[cfg(test)]
+mod bollard_image_format_tests {
+    use super::{
+        extract_container_id_from_cgroup, format_created_since, format_image_size,
+        format_image_summaries, split_repo_tag,
+    };
+    use bollard::models::ImageSummary;
+    use std::collections::HashMap;
+
+    #[test]
+    fn split_repo_tag_handles_registry_ports_and_dangling() {
+        assert_eq!(split_repo_tag("nginx:latest"), ("nginx", "latest"));
+        assert_eq!(
+            split_repo_tag("localhost:5000/org/app:v1.2.3"),
+            ("localhost:5000/org/app", "v1.2.3")
+        );
+        assert_eq!(
+            split_repo_tag("localhost:5000/org/app"),
+            ("localhost:5000/org/app", "<none>")
+        );
+        assert_eq!(split_repo_tag("<none>:<none>"), ("<none>", "<none>"));
+        assert_eq!(split_repo_tag(""), ("<none>", "<none>"));
+    }
+
+    #[test]
+    fn format_image_size_matches_dashboard_units() {
+        assert_eq!(format_image_size(0), "0 B");
+        assert_eq!(format_image_size(-5), "0 B");
+        assert_eq!(format_image_size(512), "512 B");
+        assert_eq!(format_image_size(12_300), "12.3 KB");
+        assert_eq!(format_image_size(187_400_000), "187.4 MB");
+        assert_eq!(format_image_size(1_420_000_000), "1.42 GB");
+    }
+
+    #[test]
+    fn format_created_since_formats_all_buckets() {
+        let now = 1_700_000_000;
+        assert_eq!(format_created_since(0, now), "N/A");
+        assert_eq!(format_created_since(now, now), "Less than a second ago");
+        assert_eq!(format_created_since(now - 30, now), "30 seconds ago");
+        assert_eq!(format_created_since(now - 60, now), "1 minute ago");
+        assert_eq!(format_created_since(now - 300, now), "5 minutes ago");
+        assert_eq!(format_created_since(now - 3_600, now), "1 hour ago");
+        assert_eq!(format_created_since(now - 10_800, now), "3 hours ago");
+        assert_eq!(format_created_since(now - 86_400, now), "1 day ago");
+        assert_eq!(format_created_since(now - 86_400 * 5, now), "5 days ago");
+        assert_eq!(format_created_since(now - 86_400 * 21, now), "3 weeks ago");
+        assert_eq!(format_created_since(now - 86_400 * 90, now), "3 months ago");
+        assert_eq!(format_created_since(now - 86_400 * 400, now), "1 year ago");
+    }
+
+    #[test]
+    fn format_image_summaries_expands_multi_tag_and_dangling_images() {
+        let now = 1_700_000_000;
+        let summaries = vec![
+            ImageSummary {
+                id: "sha256:aaaa1111".to_string(),
+                parent_id: String::new(),
+                repo_tags: vec!["nginx:latest".to_string(), "nginx:1.25".to_string()],
+                repo_digests: vec![],
+                created: now - 7_200,
+                size: 187_000_000,
+                shared_size: 0,
+                virtual_size: None,
+                labels: HashMap::new(),
+                containers: 0,
+                manifests: None,
+            },
+            ImageSummary {
+                id: "sha256:bbbb2222".to_string(),
+                parent_id: String::new(),
+                repo_tags: vec![],
+                repo_digests: vec![],
+                created: now - 86_400 * 2,
+                size: 25_000,
+                shared_size: 0,
+                virtual_size: None,
+                labels: HashMap::new(),
+                containers: 0,
+                manifests: None,
+            },
+        ];
+
+        let rows = format_image_summaries(&summaries, now);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["repository"], "nginx");
+        assert_eq!(rows[0]["tag"], "latest");
+        assert_eq!(rows[0]["id"], "sha256:aaaa1111");
+        assert_eq!(rows[0]["size"], "187.0 MB");
+        assert_eq!(rows[0]["created"], "2 hours ago");
+
+        assert_eq!(rows[1]["repository"], "nginx");
+        assert_eq!(rows[1]["tag"], "1.25");
+        assert_eq!(rows[1]["id"], "sha256:aaaa1111");
+
+        assert_eq!(rows[2]["repository"], "<none>");
+        assert_eq!(rows[2]["tag"], "<none>");
+        assert_eq!(rows[2]["id"], "sha256:bbbb2222");
+        assert_eq!(rows[2]["size"], "25.0 KB");
+        assert_eq!(rows[2]["created"], "2 days ago");
+    }
+
+    #[test]
+    fn extract_container_id_from_cgroup_handles_v1_v2_and_non_docker() {
+        assert_eq!(
+            extract_container_id_from_cgroup("0::/docker/abcdef0123456789abcdef0123456789\n"),
+            Some("abcdef012345".to_string())
+        );
+        assert_eq!(
+            extract_container_id_from_cgroup(
+                "0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope\n"
+            ),
+            Some("0123456789ab".to_string())
+        );
+        assert_eq!(
+            extract_container_id_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            None
+        );
     }
 }

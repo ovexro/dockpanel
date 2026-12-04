@@ -2,6 +2,7 @@ use bollard::container::{
     Config, CreateContainerOptions, ListContainersOptions, RemoveContainerOptions,
     RenameContainerOptions, StartContainerOptions, StopContainerOptions,
 };
+use bollard::image::ListImagesOptions;
 use bollard::Docker;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -1189,78 +1190,71 @@ fn owned_git_data_dir(name: &str, binds: &[String]) -> Option<String> {
     })
 }
 
+/// Choose which image `repo:tag` references to prune from a Bollard image listing:
+/// only tags belonging to `{image_prefix}:*`, never `:latest`, sorted by integer
+/// Unix creation time descending (newest first), returning every entry beyond `keep`.
+fn select_images_to_prune(
+    summaries: &[bollard::models::ImageSummary],
+    image_prefix: &str,
+    keep: usize,
+) -> Vec<String> {
+    let tag_prefix = format!("{image_prefix}:");
+    let mut candidates: Vec<(String, i64)> = Vec::new();
+
+    for img in summaries {
+        for repo_tag in &img.repo_tags {
+            if repo_tag.ends_with(":latest") {
+                continue;
+            }
+            if repo_tag.starts_with(&tag_prefix) {
+                candidates.push((repo_tag.clone(), img.created));
+            }
+        }
+    }
+
+    // Sort by creation time descending (newest first), tie-breaking deterministically.
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    if candidates.len() > keep {
+        candidates
+            .into_iter()
+            .skip(keep)
+            .map(|(image_ref, _)| image_ref)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Prune old images for a git app, keeping the last `keep` images (by creation time).
 /// The `:latest` tag is always excluded from pruning.
-pub async fn prune_images(name: &str, keep: usize) -> Result<Vec<String>, String> {
+pub async fn prune_images(
+    docker: &Docker,
+    name: &str,
+    keep: usize,
+) -> Result<Vec<String>, String> {
     let image_prefix = format!("dockpanel-git-{name}");
 
-    // List all images via CLI to get tags and creation times
-    let output = safe_command("docker")
-        .args([
-            "images",
-            "--format", "{{.Repository}}:{{.Tag}} {{.CreatedAt}}",
-            &image_prefix,
-        ])
-        .output()
+    let filters = HashMap::from([("reference".to_string(), vec![image_prefix.clone()])]);
+    let summaries = docker
+        .list_images(Some(ListImagesOptions {
+            filters,
+            ..Default::default()
+        }))
         .await
         .map_err(|e| format!("Failed to list images: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("docker images failed: {stderr}"));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut images: Vec<(&str, &str)> = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        // Format: "repo:tag YYYY-MM-DD HH:MM:SS ..."
-        if let Some(space_idx) = line.find(' ') {
-            let image_ref = &line[..space_idx];
-            let created_at = &line[space_idx + 1..];
-
-            // Skip :latest tag
-            if image_ref.ends_with(":latest") {
-                continue;
-            }
-
-            // Only include images matching our prefix
-            if image_ref.starts_with(&image_prefix) {
-                images.push((image_ref, created_at));
-            }
-        }
-    }
-
-    // Sort by creation time descending (newest first)
-    images.sort_by(|a, b| b.1.cmp(a.1));
-
-    // Skip the first `keep` images, remove the rest
+    let to_remove = select_images_to_prune(&summaries, &image_prefix, keep);
     let mut removed = Vec::new();
 
-    if images.len() > keep {
-        for (image_ref, _) in &images[keep..] {
-            let rm = safe_command("docker")
-                .args(["rmi", image_ref])
-                .output()
-                .await;
-
-            match rm {
-                Ok(o) if o.status.success() => {
-                    tracing::info!("Pruned image: {image_ref}");
-                    removed.push(image_ref.to_string());
-                }
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    tracing::warn!("Failed to prune image {image_ref}: {stderr}");
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to prune image {image_ref}: {e}");
-                }
+    for image_ref in to_remove {
+        match docker.remove_image(&image_ref, None, None).await {
+            Ok(_) => {
+                tracing::info!("Pruned image: {image_ref}");
+                removed.push(image_ref);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to prune image {image_ref}: {e}");
             }
         }
     }
@@ -2120,5 +2114,60 @@ mod volume_tests {
         // A bind that happens to share the name substring but not the path boundary.
         let substring = vec![format!("{GIT_DATA_DIR}/myapp2/data:/data")];
         assert_eq!(owned_git_data_dir("myapp", &substring), None);
+    }
+}
+
+#[cfg(test)]
+mod prune_image_tests {
+    use super::select_images_to_prune;
+    use bollard::models::ImageSummary;
+    use std::collections::HashMap;
+
+    fn img(tags: &[&str], created: i64) -> ImageSummary {
+        ImageSummary {
+            id: format!("sha256:{created:064x}"),
+            parent_id: String::new(),
+            repo_tags: tags.iter().map(|s| s.to_string()).collect(),
+            repo_digests: vec![],
+            created,
+            size: 1000,
+            shared_size: 0,
+            virtual_size: None,
+            labels: HashMap::new(),
+            containers: 0,
+            manifests: None,
+        }
+    }
+
+    #[test]
+    fn keeps_newest_excludes_latest_and_ignores_neighbor_repos() {
+        let summaries = vec![
+            img(&["dockpanel-git-app:old1"], 100),
+            img(&["dockpanel-git-app:newest", "dockpanel-git-app:latest"], 300),
+            img(&["dockpanel-git-app:mid"], 200),
+            // Neighbor repo sharing the prefix must never be selected.
+            img(&["dockpanel-git-app-staging:old0"], 50),
+        ];
+
+        assert_eq!(
+            select_images_to_prune(&summaries, "dockpanel-git-app", 2),
+            vec!["dockpanel-git-app:old1".to_string()]
+        );
+        assert_eq!(
+            select_images_to_prune(&summaries, "dockpanel-git-app", 1),
+            vec![
+                "dockpanel-git-app:mid".to_string(),
+                "dockpanel-git-app:old1".to_string(),
+            ]
+        );
+        assert!(select_images_to_prune(&summaries, "dockpanel-git-app", 3).is_empty());
+        assert_eq!(
+            select_images_to_prune(&summaries, "dockpanel-git-app", 0),
+            vec![
+                "dockpanel-git-app:newest".to_string(),
+                "dockpanel-git-app:mid".to_string(),
+                "dockpanel-git-app:old1".to_string(),
+            ]
+        );
     }
 }
