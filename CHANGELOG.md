@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Changed — dependency updates
 
 - `marked` 18.4, React 19.3, Tailwind CSS 4.3.5, `tikv-jemallocator` 0.7 (agent and API), `clap` 4.6.10, `docker/setup-qemu-action` v4.
+- `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13 (agent and API), moved together because they share the `digest` traits. Derived encryption keys and backup integrity tags are unchanged, checked against reference values computed outside the code.
 
 ## [2.244.0]
 

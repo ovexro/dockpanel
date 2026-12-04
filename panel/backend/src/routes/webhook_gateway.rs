@@ -717,7 +717,7 @@ pub(crate) fn classify_signature(
 }
 
 fn verify_hmac_sha256(secret: &str, body: &[u8], signature_header: &str) -> bool {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     let sig = signature_header
@@ -738,7 +738,7 @@ fn verify_hmac_sha256(secret: &str, body: &[u8], signature_header: &str) -> bool
 }
 
 fn verify_hmac_sha1(secret: &str, body: &[u8], signature_header: &str) -> bool {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha1::Sha1;
 
     let sig = signature_header
@@ -910,7 +910,7 @@ async fn forward_to_route(db: &sqlx::PgPool, route: &WebhookRoute, body: &str, d
 #[cfg(test)]
 mod signature_verdict_tests {
     use super::*;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
 
     const BODY: &[u8] = br#"{"action":"opened","number":7}"#;
     const HEADER: &str = "x-hub-signature-256";

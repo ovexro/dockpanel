@@ -66,7 +66,7 @@ pub async fn emit_event(pool: &PgPool, event_type: &str, data: serde_json::Value
             let started = Instant::now();
 
             // Compute HMAC-SHA256 signature
-            use hmac::{Hmac, Mac};
+            use hmac::{Hmac, KeyInit, Mac};
             use sha2::Sha256;
             type HmacSha256 = Hmac<Sha256>;
             let signature = match HmacSha256::new_from_slice(webhook_secret.as_bytes()) {

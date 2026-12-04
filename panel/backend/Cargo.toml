@@ -35,9 +35,9 @@ urlencoding = "2"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport", "tokio1", "hostname"] }
 rand = "0.9"
-sha1 = "0.10"
-sha2 = "0.10"
-hmac = "0.12"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
 aes-gcm = "0.10"
 base64 = "0.22"
@@ -54,7 +54,7 @@ ciborium = "0.2"
 p256 = { version = "0.14", features = ["ecdsa"] }
 url = "2"
 serde_yaml_ng = "0.10"
-hkdf = "0.12"
+hkdf = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 # Phase 4 W2: render runbook markdown into HTML for email payloads.
 pulldown-cmark = { version = "0.10", default-features = false, features = ["html"] }

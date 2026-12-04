@@ -1,5 +1,5 @@
 use std::path::Path;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use crate::safe_cmd::safe_command;
@@ -272,6 +272,17 @@ impl Drop for ScratchFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reference value computed outside this crate (Python hmac): backups already
+    /// on disk carry this tag, so a hash crate change must not move it.
+    #[test]
+    fn tag_matches_reference_value() {
+        let tag = compute_tag("correct horse battery staple", b"some ciphertext bytes");
+        assert_eq!(
+            hex::encode(tag),
+            "8c36f490aea3ff03b226e81d68be1856f46663e3e0ce341e0db9138b7039036e"
+        );
+    }
 
     #[test]
     fn tag_round_trips() {

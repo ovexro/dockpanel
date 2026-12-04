@@ -461,7 +461,7 @@ pub async fn test_webhook(
     let payload_str = serde_json::to_string(&payload).unwrap_or_default();
 
     // Compute HMAC-SHA256 signature
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     type HmacSha256 = Hmac<sha2::Sha256>;
     let signature = match HmacSha256::new_from_slice(webhook_secret.as_bytes()) {
         Ok(mut mac) => {

@@ -426,6 +426,22 @@ pub fn decrypt_credential_from_env(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Reference values computed outside this crate (Python hashlib/hmac). Stored
+    /// ciphertexts depend on these exact bytes, so a change in the hash crates
+    /// must not move them.
+    #[test]
+    fn key_derivations_match_reference_values() {
+        const SECRET: &str = "test-jwt-secret-at-least-32-bytes-long";
+        assert_eq!(
+            hex::encode(super::derive_key_with_salt(SECRET, b"dockpanel-secrets-v1:")),
+            "eb02dfaa927f7b768ff772bcf2c95d5c522e52e8188706099e53ab7aa660afcd"
+        );
+        assert_eq!(
+            hex::encode(super::derive_key_legacy(SECRET, b"dockpanel-secrets-v1:")),
+            "cb1b614ff2b88520ba2642d1c5b2a0fab51e7e2b89366d810da9dca75651acd9"
+        );
+    }
+
     use super::*;
 
     #[test]
