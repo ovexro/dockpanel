@@ -1166,6 +1166,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/files/upload", post(files::upload_file))
         .route("/api/sites/{id}/files/create", post(files::create_entry))
         .route("/api/sites/{id}/files/rename", post(files::rename_entry))
+        .route("/api/sites/{id}/files/bulk/delete", post(files::bulk_delete))
         // Backups
         .route("/api/sites/{id}/backups", get(backups::list).post(backups::create))
         .route("/api/sites/{id}/backups/{backup_id}/restore", post(backups::restore))

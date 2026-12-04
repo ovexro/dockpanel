@@ -118,6 +118,11 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct BulkPathsBody {
+    pub paths: Vec<String>,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -283,6 +288,35 @@ pub async fn delete_entry(
     );
     let result = agent
         .delete(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/bulk/delete — { paths }
+pub async fn bulk_delete(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<BulkPathsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.paths.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "No paths selected"));
+    }
+    if body.paths.len() > 500 {
+        return Err(err(StatusCode::BAD_REQUEST, "Cannot bulk delete more than 500 items at once"));
+    }
+    for p in &body.paths {
+        if !is_safe_relative_path(p) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+        }
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!("/files/{}/bulk/delete", domain);
+    let result = agent
+        .post(&agent_path, Some(serde_json::json!({ "paths": body.paths })))
         .await
         .map_err(|e| agent_error("File manager", e))?;
 

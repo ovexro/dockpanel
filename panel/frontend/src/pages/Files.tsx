@@ -53,6 +53,12 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Multi-select & bulk delete
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [lastSelected, setLastSelected] = useState<string | null>(null);
+  const [showBulkDelete, setShowBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkMessage, setBulkMessage] = useState("");
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -71,6 +77,8 @@ export default function Files() {
         );
         setEntries(data);
         setCurrentPath(path);
+        setSelected(new Set());
+        setLastSelected(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to load directory");
       } finally {
@@ -178,6 +186,110 @@ export default function Files() {
       loadDir(currentPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete");
+    }
+  };
+
+  const sortedEntries = [...entries].sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const handleToggleSelect = (name: string, shiftKey: boolean) => {
+    if (shiftKey && lastSelected) {
+      const names = sortedEntries.map((e) => e.name);
+      const start = names.indexOf(lastSelected);
+      const end = names.indexOf(name);
+      if (start !== -1 && end !== -1) {
+        const [lo, hi] = start < end ? [start, end] : [end, start];
+        const next = new Set(selected);
+        for (let i = lo; i <= hi; i++) {
+          next.add(names[i]);
+        }
+        setSelected(next);
+        return;
+      }
+    }
+    const next = new Set(selected);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    setSelected(next);
+    setLastSelected(name);
+  };
+
+  const handleSelectAll = () => {
+    if (selected.size === sortedEntries.length && sortedEntries.length > 0) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(sortedEntries.map((e) => e.name)));
+    }
+  };
+
+  const handleInvertSelection = () => {
+    const next = new Set<string>();
+    for (const e of sortedEntries) {
+      if (!selected.has(e.name)) next.add(e.name);
+    }
+    setSelected(next);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setSelected(new Set(sortedEntries.map((entry) => entry.name)));
+      } else if (e.key === "Delete" && selected.size > 0) {
+        e.preventDefault();
+        setShowBulkDelete(true);
+      } else if (e.key === "Escape") {
+        if (showBulkDelete) {
+          setShowBulkDelete(false);
+        } else if (selected.size > 0) {
+          setSelected(new Set());
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sortedEntries, selected, showBulkDelete]);
+
+  const handleBulkDelete = async () => {
+    if (selected.size === 0 || bulkDeleting) return;
+    const paths = Array.from(selected).map((name) =>
+      currentPath === "." ? name : `${currentPath}/${name}`
+    );
+    setBulkDeleting(true);
+    setError("");
+    setBulkMessage("");
+    try {
+      const res = await api.post<{
+        succeeded: string[];
+        failed: { path: string; error: string }[];
+      }>(`/sites/${id}/files/bulk/delete`, { paths });
+      setShowBulkDelete(false);
+      setSelected(new Set());
+      if (res.failed.length > 0) {
+        const firstErr = res.failed[0];
+        setError(
+          `Deleted ${res.succeeded.length} item(s), ${res.failed.length} failed — ${firstErr.path}: ${firstErr.error}`
+        );
+      } else {
+        setBulkMessage(`Deleted ${res.succeeded.length} item(s)`);
+        setTimeout(() => setBulkMessage(""), 4000);
+      }
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Bulk delete failed");
+    } finally {
+      setBulkDeleting(false);
     }
   };
 
@@ -323,6 +435,15 @@ export default function Files() {
         </div>
       )}
 
+      {bulkMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{bulkMessage}</span>
+          <button onClick={() => setBulkMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -334,6 +455,15 @@ export default function Files() {
             <table className="w-full">
               <thead>
                 <tr className="bg-dark-900 border-b border-dark-500">
+                  <th scope="col" className="px-4 py-3 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all"
+                      checked={sortedEntries.length > 0 && selected.size === sortedEntries.length}
+                      onChange={handleSelectAll}
+                      className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                    />
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3">
                     Name
                   </th>
@@ -354,7 +484,7 @@ export default function Files() {
                     className="hover:bg-dark-700/30 transition-colors cursor-pointer"
                     onClick={goUp}
                   >
-                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={4}>
+                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={5}>
                       <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                       </svg>
@@ -364,21 +494,39 @@ export default function Files() {
                 )}
                 {entries.length === 0 && currentPath === "." && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
+                    <td colSpan={5} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
                 )}
-                {entries
-                  .sort((a, b) => {
-                    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-                    return a.name.localeCompare(b.name);
-                  })
-                  .map((entry) => (
+                {sortedEntries.map((entry) => {
+                  const isSelected = selected.has(entry.name);
+                  return (
                     <tr
                       key={entry.name}
-                      className="hover:bg-dark-700/30 transition-colors group"
+                      onClick={(e) => {
+                        if ((e.ctrlKey || e.metaKey || e.shiftKey) && !(e.target as HTMLElement).closest("a,button,input")) {
+                          e.preventDefault();
+                          handleToggleSelect(entry.name, e.shiftKey);
+                        }
+                      }}
+                      className={`hover:bg-dark-700/30 transition-colors group ${
+                        isSelected ? "bg-rust-500/10" : ""
+                      }`}
                     >
+                      <td className="px-4 py-3 w-10">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${entry.name}`}
+                          checked={isSelected}
+                          onChange={() => {}}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleSelect(entry.name, e.shiftKey);
+                          }}
+                          className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <button
                           onClick={() =>
@@ -448,7 +596,8 @@ export default function Files() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -612,6 +761,70 @@ export default function Files() {
                 className="px-4 py-2 bg-danger-500 text-white rounded-lg text-sm font-medium hover:bg-danger-600"
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Floating multi-select bulk action bar */}
+      {selected.size > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-dark-800 border border-dark-500 rounded-xl shadow-2xl px-4 py-2.5 flex items-center gap-3">
+          <span className="text-xs font-mono font-medium text-dark-100">
+            {selected.size} selected
+          </span>
+          <button
+            onClick={handleInvertSelection}
+            className="px-2.5 py-1 text-xs rounded-lg bg-dark-700 text-dark-200 hover:bg-dark-600 transition-colors"
+          >
+            Invert
+          </button>
+          <button
+            onClick={() => setSelected(new Set())}
+            className="px-2.5 py-1 text-xs rounded-lg bg-dark-700 text-dark-200 hover:bg-dark-600 transition-colors"
+          >
+            Clear
+          </button>
+          <button
+            onClick={() => setShowBulkDelete(true)}
+            className="px-3 py-1.5 text-xs rounded-lg bg-danger-500 text-white font-medium hover:bg-danger-600 transition-colors"
+          >
+            Delete Selected
+          </button>
+        </div>
+      )}
+
+      {/* Bulk delete confirm */}
+      {showBulkDelete && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-md dp-modal">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-2">
+              Delete {selected.size} Selected Item{selected.size === 1 ? "" : "s"}?
+            </h3>
+            <p className="text-sm text-dark-200 mb-3">
+              This action cannot be undone.
+            </p>
+            <div className="max-h-32 overflow-y-auto bg-dark-900 border border-dark-600 rounded-lg p-2.5 mb-4 text-xs font-mono text-dark-200 space-y-1">
+              {Array.from(selected).slice(0, 10).map((name) => (
+                <div key={name} className="truncate">{name}</div>
+              ))}
+              {selected.size > 10 && (
+                <div className="text-dark-300">...and {selected.size - 10} more</div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setShowBulkDelete(false)}
+                disabled={bulkDeleting}
+                className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleBulkDelete}
+                disabled={bulkDeleting}
+                className="px-4 py-2 bg-danger-500 text-white rounded-lg text-sm font-medium hover:bg-danger-600 disabled:opacity-50"
+              >
+                {bulkDeleting ? "Deleting..." : "Delete All"}
               </button>
             </div>
           </div>

@@ -19,6 +19,18 @@ pub struct FileContent {
     pub modified: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkResult {
+    pub succeeded: Vec<String>,
+    pub failed: Vec<BulkFailure>,
+}
+
 /// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
 /// Prevents path traversal attacks.
 pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
@@ -297,6 +309,44 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete multiple files or directories inside `/var/www/{domain}/`.
+/// Each target is resolved individually so the site root itself can never be deleted.
+pub async fn bulk_delete(domain: &str, paths: &[String]) -> Result<BulkResult, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    bulk_delete_at(&base, paths).await
+}
+
+/// Core of [`bulk_delete`], parameterized on the site root for unit testing.
+pub(crate) async fn bulk_delete_at(base: &Path, paths: &[String]) -> Result<BulkResult, String> {
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+
+    for rel in paths {
+        match resolve_within(base, rel) {
+            Ok(resolved) if resolved == canon_base => failed.push(BulkFailure {
+                path: rel.clone(),
+                error: "Refusing to operate on the site root itself".into(),
+            }),
+            Ok(resolved) => match delete_entry(&resolved).await {
+                Ok(()) => succeeded.push(rel.clone()),
+                Err(e) => failed.push(BulkFailure {
+                    path: rel.clone(),
+                    error: e,
+                }),
+            },
+            Err(e) => failed.push(BulkFailure {
+                path: rel.clone(),
+                error: e,
+            }),
+        }
+    }
+
+    Ok(BulkResult { succeeded, failed })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +428,30 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_at_deletes_children_and_refuses_root_and_traversal() {
+        let base = tmpbase();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/b.txt"), "b").unwrap();
+
+        let paths = vec![
+            "a.txt".to_string(),
+            "sub".to_string(),
+            "missing.txt".to_string(),
+            ".".to_string(),
+            "../etc/passwd".to_string(),
+        ];
+        let res = bulk_delete_at(&base, &paths).await.unwrap();
+        assert_eq!(res.succeeded, vec!["a.txt", "sub"]);
+        assert_eq!(res.failed.len(), 3);
+        assert!(!base.join("a.txt").exists());
+        assert!(!base.join("sub").exists());
+        assert!(base.exists(), "site root must never be deleted");
+
         std::fs::remove_dir_all(&base).ok();
     }
 }
