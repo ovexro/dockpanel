@@ -1,10 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 
-use crate::safe_cmd::safe_command;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 
 const WEBROOT: &str = "/var/www";
 const EXTRACT_TIMEOUT_SECS: u64 = 240;
+const MAX_EXTRACT_ENTRIES: usize = 50_000;
+const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(serde::Serialize)]
 pub struct ExtractResult {
@@ -306,92 +310,346 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject archive member paths that could escape the extraction directory.
-fn validate_archive_member_path(member: &str) -> Result<(), String> {
-    if member.is_empty() || member.contains('\0') {
+/// Parse a user-supplied relative path (e.g., `"sub/dir"` or `"."`) into safe
+/// single-segment components, rejecting traversal, leading slashes, backslashes,
+/// and NUL bytes.
+fn parse_safe_components(rel: &str, allow_root: bool) -> Result<Vec<String>, String> {
+    if rel.contains('\0') || rel.contains('\\') {
+        return Err("Invalid path".into());
+    }
+    let trimmed = rel.trim();
+    if !allow_root && (trimmed.is_empty() || trimmed == ".") {
+        return Err("Refusing to operate on the site root itself".into());
+    }
+    if trimmed == "." || trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('/') {
+        return Err("Invalid path".into());
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("Path traversal denied".into());
+        }
+        parts.push(seg.to_string());
+    }
+    if !allow_root && parts.is_empty() {
+        return Err("Refusing to operate on the site root itself".into());
+    }
+    Ok(parts)
+}
+
+/// Validate and normalize an entry path read from inside a `.zip` or `.tar`
+/// archive into safe normal path components.
+fn parse_archive_entry_components(raw: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() || raw.contains('\0') {
         return Err("Refusing to extract archive with invalid entry path".into());
     }
-    if member.starts_with('/') || member.contains('\\') {
-        return Err(format!("Refusing to extract unsafe archive path: {member}"));
+    if raw.starts_with('/') || raw.contains('\\') {
+        return Err(format!("Refusing to extract unsafe archive path: {raw}"));
     }
-    if member.split('/').any(|part| part == "..") {
-        return Err(format!("Refusing to extract path-traversal entry: {member}"));
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                let s_str = s
+                    .to_str()
+                    .ok_or_else(|| format!("Refusing to extract non-UTF-8 entry path: {raw}"))?;
+                if s_str.contains('\\') || s_str.contains('\0') {
+                    return Err(format!("Refusing to extract unsafe archive path: {raw}"));
+                }
+                parts.push(s_str.to_string());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Refusing to extract path-traversal entry: {raw}"));
+            }
+        }
     }
-    Ok(())
+    Ok(parts)
 }
 
-/// Inspect `unzip -Z` mode listing and `unzip -Z -1` raw entry names before
-/// extracting so symlinks and traversal entries are rejected upfront.
-fn validate_zip_listing(zipinfo_stdout: &str, names_stdout: &str) -> Result<(), String> {
-    for line in zipinfo_stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(mode) = trimmed.split_whitespace().next() {
-            if mode.starts_with('l')
-                && mode.len() >= 4
-                && mode
-                    .chars()
-                    .skip(1)
-                    .all(|c| matches!(c, 'r' | 'w' | 'x' | 's' | 'S' | 't' | 'T' | '-'))
-            {
-                return Err("Refusing to extract archive containing symbolic links".into());
+fn open_dir_nofollow_parts(root: &Dir, parts: &[String]) -> Result<Dir, String> {
+    let mut cur = root
+        .try_clone()
+        .map_err(|e| format!("Failed to clone site root handle: {e}"))?;
+    for part in parts {
+        cur = cur.open_dir_nofollow(part).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "Path does not exist".to_string()
+            } else {
+                format!("Refusing to traverse symbolic link or invalid directory '{part}': {e}")
             }
-        }
+        })?;
     }
-    for name in names_stdout.lines() {
-        let trimmed = name.trim_end_matches('\r');
-        if !trimmed.is_empty() {
-            validate_archive_member_path(trimmed)?;
-        }
-    }
-    Ok(())
+    Ok(cur)
 }
 
-/// Inspect `tar -tvf` mode listing and `tar -tf` raw entry names before
-/// extracting so symlinks, hardlinks, device nodes, and traversal entries are
-/// rejected upfront.
-fn validate_tar_listing(verbose_stdout: &str, names_stdout: &str) -> Result<(), String> {
-    for line in verbose_stdout.lines() {
-        match line.chars().next() {
-            Some('l') => {
-                return Err("Refusing to extract archive containing symbolic links".into());
+fn ensure_dir_nofollow_parts(root: &Dir, parts: &[String]) -> Result<Dir, String> {
+    let mut cur = root
+        .try_clone()
+        .map_err(|e| format!("Failed to clone site root handle: {e}"))?;
+    for part in parts {
+        match cur.open_dir_nofollow(part) {
+            Ok(sub) => {
+                cur = sub;
             }
-            Some('h') => {
-                return Err("Refusing to extract archive containing hard links".into());
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if cur.symlink_metadata(part).is_ok() {
+                    return Err(format!(
+                        "Refusing to traverse symbolic link or non-directory '{part}'"
+                    ));
+                }
+                match cur.create_dir(part) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => {
+                        return Err(format!("Failed to create directory '{part}': {ce}"));
+                    }
+                }
+                cur = cur.open_dir_nofollow(part).map_err(|oe| {
+                    format!("Refusing to traverse symbolic link or invalid directory '{part}': {oe}")
+                })?;
             }
-            Some('c' | 'b' | 'p' | 's') => {
-                return Err("Refusing to extract archive containing special device files".into());
+            Err(e) => {
+                return Err(format!(
+                    "Refusing to traverse symbolic link or invalid directory '{part}': {e}"
+                ));
             }
-            _ => {}
         }
     }
-    for name in names_stdout.lines() {
-        let trimmed = name.trim_end_matches('\r');
-        if !trimmed.is_empty() {
-            validate_archive_member_path(trimmed)?;
-        }
-    }
-    Ok(())
+    Ok(cur)
 }
 
-async fn run_archive_cmd(
-    mut cmd: tokio::process::Command,
-    tool: &str,
-    timeout_secs: u64,
-) -> Result<std::process::Output, String> {
-    cmd.kill_on_drop(true);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| format!("Archive operation timed out after {timeout_secs}s"))?
-    .map_err(|e| {
+fn open_archive_file_nofollow(root: &Dir, parts: &[String]) -> Result<std::fs::File, String> {
+    let (leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| "Refusing to operate on the site root itself".to_string())?;
+    let parent = match open_dir_nofollow_parts(root, parents) {
+        Ok(d) => d,
+        Err(e) if e == "Path does not exist" => return Err("Archive file does not exist".into()),
+        Err(e) => return Err(e),
+    };
+
+    if let Ok(meta) = parent.symlink_metadata(leaf) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to follow symbolic link for archive file".into());
+        }
+        if meta.is_dir() {
+            return Err("Archive path is a directory".into());
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let file = parent.open_with(leaf, &opts).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!("The '{tool}' utility is not installed on this server")
+            "Archive file does not exist".to_string()
         } else {
-            format!("Failed to run {tool}: {e}")
+            format!("Refusing to open archive file '{leaf}': {e}")
         }
-    })
+    })?;
+    Ok(file.into_std())
+}
+
+fn write_extracted_file_nofollow<R: Read>(
+    parent: &Dir,
+    leaf: &str,
+    reader: &mut R,
+    overwrite: bool,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    if let Ok(meta) = parent.symlink_metadata(leaf) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing to write through symbolic link '{leaf}'"));
+        }
+        if meta.is_dir() {
+            return Err(format!("Destination '{leaf}' is a directory"));
+        }
+        if !overwrite {
+            return Ok(());
+        }
+    }
+
+    let remaining = MAX_EXTRACT_BYTES.saturating_sub(*total_bytes);
+    let mut opts = OpenOptions::new();
+    opts.write(true).follow(FollowSymlinks::No);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+
+    let out_file = match parent.open_with(leaf, &opts) {
+        Ok(f) => f,
+        Err(e) if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Ok(meta) = parent.symlink_metadata(leaf) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing to write through symbolic link '{leaf}'"));
+                }
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!("Refusing to write destination file '{leaf}': {e}"));
+        }
+    };
+
+    let mut std_out = out_file.into_std();
+    let mut limited = reader.take(remaining + 1);
+    let copied = match std::io::copy(&mut limited, &mut std_out) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(std_out);
+            let _ = parent.remove_file(leaf);
+            return Err(format!("Failed to write extracted file '{leaf}': {e}"));
+        }
+    };
+
+    if copied > remaining {
+        drop(std_out);
+        let _ = parent.remove_file(leaf);
+        return Err(format!(
+            "Refusing to extract archive exceeding {} MB uncompressed size limit",
+            MAX_EXTRACT_BYTES / (1024 * 1024)
+        ));
+    }
+
+    *total_bytes += copied;
+    Ok(())
+}
+
+fn check_extract_budget(
+    deadline: std::time::Instant,
+    entry_count: &mut usize,
+) -> Result<(), String> {
+    if std::time::Instant::now() >= deadline {
+        return Err(format!(
+            "Archive extraction timed out after {EXTRACT_TIMEOUT_SECS}s"
+        ));
+    }
+    *entry_count += 1;
+    if *entry_count > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "Refusing to extract archive with more than {MAX_EXTRACT_ENTRIES} entries"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_tar_stream<R: Read>(
+    mut archive: tar::Archive<R>,
+    target_dir: &Dir,
+    overwrite: bool,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Failed to read tar archive: {e}"))?;
+
+    for entry_res in entries {
+        check_extract_budget(deadline, &mut entry_count)?;
+
+        let mut entry = entry_res.map_err(|e| format!("Failed to read tar entry: {e}"))?;
+        let entry_type = entry.header().entry_type();
+        let is_dir = match entry_type {
+            tar::EntryType::Directory => true,
+            tar::EntryType::Regular | tar::EntryType::GNUSparse => false,
+            tar::EntryType::Symlink | tar::EntryType::Link => {
+                return Err("Refusing to extract archive containing symbolic or hard links".into());
+            }
+            other => {
+                return Err(format!(
+                    "Refusing to extract unsupported tar entry type: {other:?}"
+                ));
+            }
+        };
+
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("Invalid tar entry path: {e}"))?;
+        let raw_str = raw_path
+            .to_str()
+            .ok_or_else(|| "Refusing to extract non-UTF-8 archive path".to_string())?
+            .to_string();
+        let parts = parse_archive_entry_components(&raw_str)?;
+        if parts.is_empty() {
+            continue;
+        }
+
+        if is_dir {
+            ensure_dir_nofollow_parts(target_dir, &parts)?;
+        } else {
+            let (leaf, parents) = parts
+                .split_last()
+                .ok_or_else(|| "Invalid archive entry path".to_string())?;
+            let parent_dir = ensure_dir_nofollow_parts(target_dir, parents)?;
+            write_extracted_file_nofollow(&parent_dir, leaf, &mut entry, overwrite, &mut total_bytes)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_zip_stream(
+    file: std::fs::File,
+    target_dir: &Dir,
+    overwrite: bool,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP archive: {e}"))?;
+
+    if archive.len() > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "Refusing to extract archive with more than {MAX_EXTRACT_ENTRIES} entries"
+        ));
+    }
+
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        check_extract_budget(deadline, &mut entry_count)?;
+
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read ZIP entry: {e}"))?;
+
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            return Err("Refusing to extract archive containing symbolic links".into());
+        }
+
+        let is_dir = entry.is_dir();
+        let raw_name = entry.name().to_string();
+        let parts = parse_archive_entry_components(&raw_name)?;
+        if parts.is_empty() {
+            continue;
+        }
+
+        if is_dir {
+            ensure_dir_nofollow_parts(target_dir, &parts)?;
+        } else {
+            let (leaf, parents) = parts
+                .split_last()
+                .ok_or_else(|| "Invalid archive entry path".to_string())?;
+            let parent_dir = ensure_dir_nofollow_parts(target_dir, parents)?;
+            write_extracted_file_nofollow(&parent_dir, leaf, &mut entry, overwrite, &mut total_bytes)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Extract a `.zip`, `.tar`, `.tar.gz`, or `.tgz` archive inside `/var/www/{domain}/`.
@@ -413,133 +671,58 @@ pub(crate) async fn extract_archive_at(
     target_dir_rel: &str,
     overwrite: bool,
 ) -> Result<ExtractResult, String> {
-    let archive_path = resolve_within(base, archive_rel)?;
     let canon_base = base
         .canonicalize()
         .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
-    if archive_path == canon_base {
-        return Err("Refusing to operate on the site root itself".into());
-    }
-    if !archive_path.exists() {
-        return Err("Archive file does not exist".into());
-    }
-    if archive_path.is_dir() {
-        return Err("Archive path is a directory".into());
-    }
+    let archive_parts = parse_safe_components(archive_rel, false)?;
+    let target_parts = parse_safe_components(target_dir_rel, true)?;
 
-    let name_lower = archive_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let is_zip = name_lower.ends_with(".zip");
-    let is_tar_gz = name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz");
-    let is_tar = !is_tar_gz && name_lower.ends_with(".tar");
+    let archive_name_lower = archive_parts
+        .last()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let is_zip = archive_name_lower.ends_with(".zip");
+    let is_tar_gz =
+        archive_name_lower.ends_with(".tar.gz") || archive_name_lower.ends_with(".tgz");
+    let is_tar = !is_tar_gz && archive_name_lower.ends_with(".tar");
 
     if !is_zip && !is_tar_gz && !is_tar {
         return Err("Unsupported archive format. Use .zip, .tar, .tar.gz, or .tgz".into());
     }
 
-    let target_dir = resolve_within(base, target_dir_rel)?;
-    if target_dir.exists() && !target_dir.is_dir() {
-        return Err("Destination path is not a directory".into());
-    }
-
-    // Pre-scan archive members before creating target_dir or writing anything.
-    if is_zip {
-        let mut info_cmd = safe_command("unzip");
-        info_cmd.arg("-Z").arg(&archive_path).kill_on_drop(true);
-        let info_out = run_archive_cmd(info_cmd, "unzip", EXTRACT_TIMEOUT_SECS).await?;
-        if !info_out.status.success() && info_out.status.code() != Some(1) {
-            let stderr = String::from_utf8_lossy(&info_out.stderr);
-            return Err(format!("Failed to inspect ZIP archive: {}", stderr.trim()));
-        }
-
-        let mut names_cmd = safe_command("unzip");
-        names_cmd.args(["-Z", "-1"]).arg(&archive_path).kill_on_drop(true);
-        let names_out = run_archive_cmd(names_cmd, "unzip", EXTRACT_TIMEOUT_SECS).await?;
-        if !names_out.status.success() && names_out.status.code() != Some(1) {
-            let stderr = String::from_utf8_lossy(&names_out.stderr);
-            return Err(format!("Failed to list ZIP archive entries: {}", stderr.trim()));
-        }
-
-        validate_zip_listing(
-            &String::from_utf8_lossy(&info_out.stdout),
-            &String::from_utf8_lossy(&names_out.stdout),
-        )?;
+    let destination = if target_parts.is_empty() {
+        ".".to_string()
     } else {
-        let list_verbose_flag = if is_tar_gz { "-tzvf" } else { "-tvf" };
-        let list_names_flag = if is_tar_gz { "-tzf" } else { "-tf" };
-
-        let mut verbose_cmd = safe_command("tar");
-        verbose_cmd
-            .arg(list_verbose_flag)
-            .arg(&archive_path)
-            .kill_on_drop(true);
-        let verbose_out = run_archive_cmd(verbose_cmd, "tar", EXTRACT_TIMEOUT_SECS).await?;
-        if !verbose_out.status.success() {
-            let stderr = String::from_utf8_lossy(&verbose_out.stderr);
-            return Err(format!("Failed to inspect archive: {}", stderr.trim()));
-        }
-
-        let mut names_cmd = safe_command("tar");
-        names_cmd
-            .arg(list_names_flag)
-            .arg(&archive_path)
-            .kill_on_drop(true);
-        let names_out = run_archive_cmd(names_cmd, "tar", EXTRACT_TIMEOUT_SECS).await?;
-        if !names_out.status.success() {
-            let stderr = String::from_utf8_lossy(&names_out.stderr);
-            return Err(format!("Failed to list archive entries: {}", stderr.trim()));
-        }
-
-        validate_tar_listing(
-            &String::from_utf8_lossy(&verbose_out.stdout),
-            &String::from_utf8_lossy(&names_out.stdout),
-        )?;
-    }
-
-    if !target_dir.exists() {
-        fs::create_dir_all(&target_dir)
-            .await
-            .map_err(|e| format!("Failed to create destination directory: {e}"))?;
-    }
-
-    if is_zip {
-        let mut cmd = safe_command("unzip");
-        cmd.arg(if overwrite { "-o" } else { "-n" })
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&target_dir)
-            .kill_on_drop(true);
-        let out = run_archive_cmd(cmd, "unzip", EXTRACT_TIMEOUT_SECS).await?;
-        // unzip returns 1 for minor warnings (such as skipped existing files).
-        if !out.status.success() && out.status.code() != Some(1) {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Extraction failed: {}", stderr.trim()));
-        }
-    } else {
-        let mut cmd = safe_command("tar");
-        cmd.arg(if is_tar_gz { "xzf" } else { "xf" })
-            .arg(&archive_path)
-            .args(["--no-same-owner", "--no-same-permissions"]);
-        if !overwrite {
-            cmd.arg("--skip-old-files");
-        }
-        cmd.arg("-C").arg(&target_dir).kill_on_drop(true);
-
-        let out = run_archive_cmd(cmd, "tar", EXTRACT_TIMEOUT_SECS).await?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Extraction failed: {}", stderr.trim()));
-        }
-    }
-
-    let destination = match target_dir.strip_prefix(&canon_base) {
-        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.to_string_lossy().to_string(),
-        Err(_) => ".".to_string(),
+        target_parts.join("/")
     };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(EXTRACT_TIMEOUT_SECS);
+    let task = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let root_dir = Dir::open_ambient_dir(&canon_base, cap_std::ambient_authority())
+            .map_err(|e| format!("Failed to open site root: {e}"))?;
+
+        // Open the archive handle ONCE via nofollow traversal and extract from
+        // that same open file handle (no check-then-extract race, no shell wildcards).
+        let archive_file = open_archive_file_nofollow(&root_dir, &archive_parts)?;
+        let target_dir = ensure_dir_nofollow_parts(&root_dir, &target_parts)?;
+
+        if is_zip {
+            extract_zip_stream(archive_file, &target_dir, overwrite, deadline)
+        } else if is_tar_gz {
+            let decoder = flate2::read::GzDecoder::new(archive_file);
+            extract_tar_stream(tar::Archive::new(decoder), &target_dir, overwrite, deadline)
+        } else {
+            extract_tar_stream(tar::Archive::new(archive_file), &target_dir, overwrite, deadline)
+        }
+    });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(EXTRACT_TIMEOUT_SECS),
+        task,
+    )
+    .await
+    .map_err(|_| format!("Archive extraction timed out after {EXTRACT_TIMEOUT_SECS}s"))?
+    .map_err(|e| format!("Extraction task failed: {e}"))??;
 
     Ok(ExtractResult {
         success: true,
@@ -633,62 +816,64 @@ mod tests {
 
     #[test]
     fn archive_member_path_rejects_traversal_and_absolute_paths() {
-        assert!(validate_archive_member_path("index.html").is_ok());
-        assert!(validate_archive_member_path("./assets/app.js").is_ok());
-        assert!(validate_archive_member_path("assets/").is_ok());
-        assert!(validate_archive_member_path("").is_err());
-        assert!(validate_archive_member_path("a\0b").is_err());
-        assert!(validate_archive_member_path("/etc/passwd").is_err());
-        assert!(validate_archive_member_path("../etc/passwd").is_err());
-        assert!(validate_archive_member_path("sub/../../etc/passwd").is_err());
-        assert!(validate_archive_member_path("sub\\..\\evil").is_err());
+        assert_eq!(parse_archive_entry_components("index.html").unwrap(), vec!["index.html"]);
+        assert_eq!(
+            parse_archive_entry_components("./assets/app.js").unwrap(),
+            vec!["assets", "app.js"]
+        );
+        assert_eq!(parse_archive_entry_components("assets/").unwrap(), vec!["assets"]);
+        assert!(parse_archive_entry_components("").is_err());
+        assert!(parse_archive_entry_components("a\0b").is_err());
+        assert!(parse_archive_entry_components("/etc/passwd").is_err());
+        assert!(parse_archive_entry_components("../etc/passwd").is_err());
+        assert!(parse_archive_entry_components("sub/../../etc/passwd").is_err());
+        assert!(parse_archive_entry_components("sub\\..\\evil").is_err());
     }
 
-    #[test]
-    fn tar_listing_rejects_symlinks_hardlinks_and_devices() {
-        let ok_verbose = "drwxr-xr-x root/root 0 2026-01-01 00:00 site/\n-rw-r--r-- root/root 5 2026-01-01 00:00 site/index.html\n";
-        let ok_names = "site/\nsite/index.html\n";
-        assert!(validate_tar_listing(ok_verbose, ok_names).is_ok());
-
-        let symlink_verbose = "lrwxrwxrwx root/root 0 2026-01-01 00:00 evil -> /etc/passwd\n";
-        assert!(validate_tar_listing(symlink_verbose, "evil\n").is_err());
-
-        let hardlink_verbose = "hrw-r--r-- root/root 0 2026-01-01 00:00 evil link to /etc/passwd\n";
-        assert!(validate_tar_listing(hardlink_verbose, "evil\n").is_err());
-
-        let dev_verbose = "crw-r--r-- root/root 1, 3 2026-01-01 00:00 devnull\n";
-        assert!(validate_tar_listing(dev_verbose, "devnull\n").is_err());
-
-        assert!(validate_tar_listing(ok_verbose, "../escape\n").is_err());
+    fn build_tar_gz_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
     }
 
-    #[test]
-    fn zip_listing_rejects_symlinks_and_traversal() {
-        let ok_info = "Archive:  site.zip\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx        5 tx defN 26-Jan-01 00:00 index.html\n1 file, 5 bytes uncompressed, 5 bytes compressed:  0.0%\n";
-        assert!(validate_zip_listing(ok_info, "index.html\n").is_ok());
-
-        let symlink_info = "lrwxrwxrwx  3.0 unx       11 tx stor 26-Jan-01 00:00 evil\n";
-        assert!(validate_zip_listing(symlink_info, "evil\n").is_err());
-
-        assert!(validate_zip_listing(ok_info, "../evil.txt\n").is_err());
+    fn build_zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let cur = std::io::Cursor::new(Vec::new());
+        let mut w = zip::ZipWriter::new(cur);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in files {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
     }
 
     #[tokio::test]
-    async fn extract_archive_at_extracts_tar_gz_and_respects_overwrite() {
+    async fn extract_archive_at_extracts_tar_gz_and_zip_respecting_overwrite() {
         let base = tmpbase();
-        let src = base.join("_src");
-        std::fs::create_dir_all(src.join("nested")).unwrap();
-        std::fs::write(src.join("index.html"), "new-v2").unwrap();
-        std::fs::write(src.join("nested/app.js"), "console.log(2);").unwrap();
+        std::fs::write(
+            base.join("release.tar.gz"),
+            build_tar_gz_bytes(&[("index.html", b"new-v2"), ("nested/app.js", b"console.log(2);")]),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("x[1].zip"),
+            build_zip_bytes(&[("hello.txt", b"bracket-zip")]),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("x1.zip"),
+            build_zip_bytes(&[("wrong.txt", b"wrong-zip")]),
+        )
+        .unwrap();
 
-        let archive = base.join("release.tar.gz");
-        let status = std::process::Command::new("tar")
-            .args(["czf", archive.to_str().unwrap(), "-C", src.to_str().unwrap(), "index.html", "nested"])
-            .status()
-            .expect("tar");
-        assert!(status.success());
-
-        // Existing file should survive when overwrite=false.
         std::fs::create_dir_all(base.join("out")).unwrap();
         std::fs::write(base.join("out/index.html"), "keep-v1").unwrap();
 
@@ -698,38 +883,115 @@ mod tests {
         assert!(res.success);
         assert_eq!(res.destination, "out");
         assert_eq!(std::fs::read_to_string(base.join("out/index.html")).unwrap(), "keep-v1");
-        assert_eq!(std::fs::read_to_string(base.join("out/nested/app.js")).unwrap(), "console.log(2);");
+        assert_eq!(
+            std::fs::read_to_string(base.join("out/nested/app.js")).unwrap(),
+            "console.log(2);"
+        );
 
-        // Overwrite=true replaces the existing file.
         let res2 = extract_archive_at(&base, "release.tar.gz", "out", true)
             .await
             .expect("extract with overwrite should succeed");
         assert!(res2.success);
         assert_eq!(std::fs::read_to_string(base.join("out/index.html")).unwrap(), "new-v2");
 
+        // Brackets in filename must extract literally, not wildcard-match x1.zip.
+        extract_archive_at(&base, "x[1].zip", "zipout", false)
+            .await
+            .expect("zip with brackets must extract literally");
+        assert_eq!(
+            std::fs::read_to_string(base.join("zipout/hello.txt")).unwrap(),
+            "bracket-zip"
+        );
+        assert!(!base.join("zipout/wrong.txt").exists());
+
         std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
-    async fn extract_archive_at_refuses_symlink_in_tar() {
+    async fn extract_archive_at_refuses_preexisting_destination_symlinks_in_both_formats() {
         let base = tmpbase();
-        let src = base.join("_src");
-        std::fs::create_dir_all(&src).unwrap();
-        symlink("/etc/passwd", src.join("leak")).unwrap();
+        let outside = tmpbase();
 
-        let archive = base.join("evil.tar");
-        let status = std::process::Command::new("tar")
-            .args(["cf", archive.to_str().unwrap(), "-C", src.to_str().unwrap(), "leak"])
-            .status()
-            .expect("tar");
-        assert!(status.success());
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        symlink(&outside, base.join("out/d")).unwrap();
 
-        let err = extract_archive_at(&base, "evil.tar", "unpacked", false)
+        std::fs::write(
+            base.join("attack.tar.gz"),
+            build_tar_gz_bytes(&[("d/pwn", b"owned")]),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("attack.zip"),
+            build_zip_bytes(&[("d/pwn", b"owned")]),
+        )
+        .unwrap();
+
+        for overwrite in [false, true] {
+            let tar_err = extract_archive_at(&base, "attack.tar.gz", "out", overwrite).await;
+            assert!(tar_err.is_err(), "tar must refuse existing dir symlink (overwrite={overwrite})");
+            assert!(!outside.join("pwn").exists(), "tar must not write outside root");
+
+            let zip_err = extract_archive_at(&base, "attack.zip", "out", overwrite).await;
+            assert!(zip_err.is_err(), "zip must refuse existing dir symlink (overwrite={overwrite})");
+            assert!(!outside.join("pwn").exists(), "zip must not write outside root");
+        }
+
+        // Also refuse a pre-existing file symlink at destination.
+        symlink(outside.join("leaf-pwn"), base.join("out/leaf")).unwrap();
+        std::fs::write(
+            base.join("leaf.tar.gz"),
+            build_tar_gz_bytes(&[("leaf", b"owned")]),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("leaf.zip"),
+            build_zip_bytes(&[("leaf", b"owned")]),
+        )
+        .unwrap();
+        assert!(extract_archive_at(&base, "leaf.tar.gz", "out", true).await.is_err());
+        assert!(extract_archive_at(&base, "leaf.zip", "out", true).await.is_err());
+        assert!(!outside.join("leaf-pwn").exists());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[tokio::test]
+    async fn extract_archive_at_refuses_symlinks_inside_tar_and_zip() {
+        let base = tmpbase();
+
+        // Tar containing a symlink entry
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder.append_link(&mut header, "leak", "/etc/passwd").unwrap();
+            builder.finish().unwrap();
+        }
+        std::fs::write(base.join("evil.tar"), tar_buf).unwrap();
+        let err = extract_archive_at(&base, "evil.tar", "unpacked_tar", false)
             .await
             .err()
             .expect("tar containing symlink must be refused");
-        assert!(err.contains("symbolic links"), "unexpected error: {err}");
-        assert!(!base.join("unpacked").exists(), "target dir must not be created on pre-scan refusal");
+        assert!(err.contains("symbolic"), "unexpected error: {err}");
+
+        // Zip containing a symlink entry
+        let mut zip_cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut zip_cur);
+            w.add_symlink("leak", "/etc/passwd", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(base.join("evil.zip"), zip_cur.into_inner()).unwrap();
+        let err_zip = extract_archive_at(&base, "evil.zip", "unpacked_zip", false)
+            .await
+            .err()
+            .expect("zip containing symlink must be refused");
+        assert!(err_zip.contains("symbolic"), "unexpected error: {err_zip}");
 
         std::fs::remove_dir_all(&base).ok();
     }

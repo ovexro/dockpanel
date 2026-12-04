@@ -90,22 +90,27 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::NOT_FOUND
     } else if e == "Path already exists" || e == "Destination already exists" {
         StatusCode::CONFLICT
-    } else if e == "File too large (max 2MB)" {
+    } else if e == "File too large (max 2MB)"
+        || e.contains("uncompressed size limit")
+    {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text"
         || e.starts_with("Unsupported archive format")
     {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     } else if e.starts_with("Refusing to extract")
-        || e == "Archive path is a directory"
-        || e == "Destination path is not a directory"
-        || e.starts_with("Failed to inspect ")
-        || e.starts_with("Failed to list ")
-        || e.starts_with("Extraction failed:")
+        || e.starts_with("Refusing to traverse")
+        || e.starts_with("Refusing to write through")
+        || e.starts_with("Refusing to follow")
+        || e.starts_with("Refusing to open")
         || e.starts_with("Refusing to operate")
+        || e == "Archive path is a directory"
+        || e.starts_with("Destination '")
+        || e.starts_with("Failed to read tar ")
+        || e.starts_with("Failed to read ZIP ")
+        || e.starts_with("Invalid tar entry")
         || e.starts_with("Path traversal")
         || e.starts_with("Invalid ")
-        || e.contains("is not installed on this server")
     {
         StatusCode::BAD_REQUEST
     } else {
