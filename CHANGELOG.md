@@ -30,6 +30,10 @@ streams, so the PHP version picker fell through to the Debian code path and answ
 for PHP install". It now installs the version the distribution offers (8.3 on EL10) and names that version
 when a different one is requested.
 
+### Fixed: WireGuard one-click template networking and privileges
+
+- **WireGuard template (`deploy_app`)**: grants `NET_ADMIN` (never `SYS_MODULE`) and sets `net.ipv4.conf.all.src_valid_mark=1` for the `wireguard` template via side tables, and binds `/udp` template ports on `0.0.0.0` instead of `127.0.0.1` so UDP tunnel traffic is reachable externally while TCP templates stay loopback-only. Pin: `tests/wireguard-template-networking-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
