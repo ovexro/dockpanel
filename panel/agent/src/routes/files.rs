@@ -93,7 +93,10 @@ fn file_status(e: String) -> ApiErr {
         || e == "Destination archive already exists"
     {
         StatusCode::CONFLICT
-    } else if e == "File too large (max 2MB)" {
+    } else if e == "File too large (max 2MB)"
+        || e.contains("size limit")
+        || e.contains("maximum compression")
+    {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text"
         || e.starts_with("Unsupported archive format")
@@ -103,10 +106,12 @@ fn file_status(e: String) -> ApiErr {
         || e == "Invalid archive name"
         || e == "Target path is not a directory"
         || e == "Archive path is a directory"
-        || e.starts_with("Refusing to operate")
+        || e.starts_with("Refusing to ")
         || e.starts_with("Failed to inspect ")
+        || e.starts_with("Failed to read ")
         || e.starts_with("Compression failed:")
-        || e.contains("is not installed on this server")
+        || e.starts_with("Invalid ")
+        || e.starts_with("Path traversal")
     {
         StatusCode::BAD_REQUEST
     } else {
