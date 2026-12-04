@@ -38,6 +38,10 @@ when a different one is requested.
 
 - **`POST /ssl/{domain}/renew` with `runtime: None`**: detects a plain-HTTP proxy vhost (no active `ssl_certificate` directive) via a shared `extract_proxy_port` + `read_existing_vhost` (`nginx::vhost_paths`) helper and upgrades it to HTTPS via `enable_ssl_for_site`. `upload_cert` and `provision_dns01` reuse the same helpers instead of duplicate inline parsers. Pin: `tests/renew-ssl-proxy-upgrade-pin-e2e.sh`.
 
+### Fixed: ACME concurrency, ACME-only cert reuse, and scoped HTTP-01 cleanup
+
+- **ACME provisioning concurrency & challenge hygiene**: `provision_cert` and `provision_cert_dns01` serialize concurrent orders per domain under the `acme:` lock namespace (preventing deadlocks with `lock_site(domain)`), `provision_cert` reuses an existing valid >=30-day non-self-signed Let's Encrypt certificate on non-renewal/non-forced calls (rejecting self-signed and non-ACME certs in `reusable_existing_cert_in` as defense in depth alongside `foreign_installed_issuer`), `ChallengeFileGuard` removes only the exact HTTP-01 token files written by the current order (on both success and error paths via `Drop`) instead of wiping `.well-known/acme-challenge/`, and the backend auto-SSL retry task exits early when a site already has SSL enabled or has been deleted. Pin: `tests/acme-concurrency-and-cleanup-pin-e2e.sh`.
+
 ## [2.243.0]
 
 ### Security: two fixes reported privately
