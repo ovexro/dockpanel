@@ -2032,6 +2032,51 @@ pub async fn mail_storage(
 
 // ── Blacklist / Reputation Check ────────────────────────────────────────
 
+/// Outcome of a single DNSBL A-record query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsblOutcome {
+    /// Zone returned a listing A record (`127.0.0.0/8` outside `127.255.255.0/24`).
+    Listed,
+    /// Zone returned NXDOMAIN or no listing/refusal loopback A records.
+    Clean,
+    /// Zone returned a `127.255.255.0/24` refusal/policy code (e.g. open/public
+    /// resolver blocked by Spamhaus).
+    Refused,
+    /// Lookup timed out or the resolver could not be reached.
+    Unreachable,
+}
+
+fn classify_dnsbl_ips(addrs: impl IntoIterator<Item = std::net::IpAddr>) -> DnsblOutcome {
+    let (mut listing, mut refusal) = (false, false);
+    for ip in addrs {
+        if let std::net::IpAddr::V4(v4) = ip {
+            let o = v4.octets();
+            if o[0] == 127 {
+                if o[1] == 255 && o[2] == 255 {
+                    refusal = true;
+                } else {
+                    listing = true;
+                }
+            }
+        }
+    }
+    match (listing, refusal) {
+        (true, _) => DnsblOutcome::Listed,
+        (false, true) => DnsblOutcome::Refused,
+        (false, false) => DnsblOutcome::Clean,
+    }
+}
+
+/// Resolve a `(subject, control)` DNSBL probe pair into `(checked, listed, refused)`.
+fn evaluate_dnsbl_pair(subject: DnsblOutcome, control: DnsblOutcome) -> (bool, Option<bool>, bool) {
+    match (subject, control) {
+        (DnsblOutcome::Listed, _) => (true, Some(true), false),
+        (DnsblOutcome::Clean, DnsblOutcome::Listed) => (true, Some(false), false),
+        (DnsblOutcome::Refused, _) | (_, DnsblOutcome::Refused) => (false, None, true),
+        _ => (false, None, false),
+    }
+}
+
 /// GET /api/mail/blacklist-check — Check a server's IP against email blacklists.
 ///
 /// Reputation belongs to the ADDRESS THAT SENDS THE MAIL, so this asks about the
@@ -2075,8 +2120,6 @@ pub async fn blacklist_check(
         ("zen.spamhaus.org", "Spamhaus"),
         ("bl.spamcop.net", "SpamCop"),
         ("b.barracudacentral.org", "Barracuda"),
-        ("dnsbl.sorbs.net", "SORBS"),
-        ("spam.dnsbl.sorbs.net", "SORBS Spam"),
         ("cbl.abuseat.org", "CBL"),
         ("dnsbl-1.uceprotect.net", "UCEPROTECT L1"),
         ("psbl.surriel.com", "PSBL"),
@@ -2106,30 +2149,11 @@ pub async fn blacklist_check(
     // When it does not, this zone told us nothing about this IP and the subject lookup
     // carries no information whatever it returned. That test needs no io::ErrorKind
     // introspection, which getaddrinfo does not report portably anyway.
-    //
-    // `Some(true)` = the zone answered with a listing; `Some(false)` = the zone
-    // answered "not listed"; `None` = the zone refused us or could not be reached.
-    async fn ask(host: String) -> Option<bool> {
-        let Ok(addrs) = tokio::net::lookup_host(host).await else {
-            return Some(false);
-        };
-        let (mut listing, mut refusal) = (false, false);
-        for addr in addrs {
-            if let std::net::IpAddr::V4(v4) = addr.ip() {
-                let o = v4.octets();
-                if o[0] == 127 {
-                    if o[1] == 255 && o[2] == 255 {
-                        refusal = true;
-                    } else {
-                        listing = true;
-                    }
-                }
-            }
-        }
-        match (listing, refusal) {
-            (true, _) => Some(true),
-            (false, true) => None,
-            (false, false) => Some(false),
+    async fn ask(host: String) -> DnsblOutcome {
+        match tokio::net::lookup_host(host).await {
+            Ok(addrs) => classify_dnsbl_ips(addrs.map(|a| a.ip())),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => DnsblOutcome::Unreachable,
+            Err(_) => DnsblOutcome::Clean,
         }
     }
 
@@ -2147,11 +2171,7 @@ pub async fn blacklist_check(
         // test entry did not come back would hide a real blacklisting. The control is
         // only what licenses the OTHER direction — reading NXDOMAIN as "not listed"
         // rather than as "nobody answered".
-        let (checked, listed) = match (subject, control) {
-            (Some(true), _) => (true, Some(true)),
-            (Some(false), Some(true)) => (true, Some(false)),
-            _ => (false, None),
-        };
+        let (checked, listed, refused) = evaluate_dnsbl_pair(subject, control);
         results.push(serde_json::json!({
             "rbl": rbl,
             "name": name,
@@ -2160,6 +2180,8 @@ pub async fn blacklist_check(
                 Some(v) => serde_json::Value::Bool(v),
                 None => serde_json::Value::Null,
             },
+            "refused": refused,
+            "reason": if refused { Some("open_resolver_blocked") } else { None::<&str> },
         }));
     }
 
@@ -3017,6 +3039,62 @@ mod mail_cert_verdict_tests {
         assert_eq!(
             mail_cert_verdict(false, Some(true), Some("dns-01"), Some("DigiCert Inc")),
             MailCertVerdict::Issue
+        );
+    }
+}
+
+#[cfg(test)]
+mod dnsbl_tests {
+    use super::{DnsblOutcome, classify_dnsbl_ips, evaluate_dnsbl_pair};
+
+    #[test]
+    fn dnsbl_outcome_classifies_refusal_listing_and_clean() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        assert_eq!(
+            classify_dnsbl_ips([IpAddr::V4(Ipv4Addr::new(127, 255, 255, 254))]),
+            DnsblOutcome::Refused
+        );
+        assert_eq!(
+            classify_dnsbl_ips([IpAddr::V4(Ipv4Addr::new(127, 255, 255, 255))]),
+            DnsblOutcome::Refused
+        );
+        assert_eq!(
+            classify_dnsbl_ips([IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))]),
+            DnsblOutcome::Listed
+        );
+        assert_eq!(classify_dnsbl_ips(std::iter::empty()), DnsblOutcome::Clean);
+    }
+
+    #[test]
+    fn dnsbl_pair_evaluation_distinguishes_refused_from_unreachable() {
+        // Confirmed listing wins regardless of control outcome.
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Listed, DnsblOutcome::Unreachable),
+            (true, Some(true), false)
+        );
+        // Confirmed clean requires a positive control probe.
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Clean, DnsblOutcome::Listed),
+            (true, Some(false), false)
+        );
+        // Public/open resolver refusal is flagged distinctly from no-answer.
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Refused, DnsblOutcome::Refused),
+            (false, None, true)
+        );
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Clean, DnsblOutcome::Refused),
+            (false, None, true)
+        );
+        // Dead or unreachable zone yields unchecked, non-refused.
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Clean, DnsblOutcome::Clean),
+            (false, None, false)
+        );
+        assert_eq!(
+            evaluate_dnsbl_pair(DnsblOutcome::Unreachable, DnsblOutcome::Unreachable),
+            (false, None, false)
         );
     }
 }
