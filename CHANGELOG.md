@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.245.0]
+
 ### Fixed — a certificate could leave a PHP site answering 502
 
 The certificate re-render wrote the PHP socket the panel uses to name a version, not the one that exists on the
