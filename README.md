@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 842 HTTP routes. 147 app templates. 4828 regression assertions. ~57MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 842 HTTP routes. 147 app templates. 4838 regression assertions. ~57MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
@@ -41,8 +41,8 @@ and pass `PANEL_DOMAIN=your.domain` to get a trusted Let's Encrypt certificate i
 
 Supports Ubuntu 20+, Debian 11+, CentOS 9+, Rocky 9+, AlmaLinux 9+, Fedora 39+. x86_64 and ARM64.
 On the RHEL family the optional-service installers (Redis, Node.js, PowerDNS, WAF, Cloudflare
-Tunnel) work from the panel as of v2.40.0; the mail server still refuses there, and UFW refuses
-on any firewalld box by design. See [getting started](docs/getting-started.md#requirements).
+Tunnel) and the mail server (Postfix, Dovecot, OpenDKIM, Rspamd, Roundcube) work from the panel;
+only UFW refuses on any firewalld box by design. See [getting started](docs/getting-started.md#requirements).
 
 ## Why DockPanel?
 

@@ -396,23 +396,13 @@ non_smtpd_milters = {OPENDKIM_MILTER}
         let _ = safe_command("postconf").arg(format!("smtpd_tls_key_file={key}")).output().await;
     }
 
-    // 5. Enable submission port (587) in master.cf.
-    // Test for an ACTIVE entry, not merely the string: the stock Ubuntu file
-    // ships the service commented out, and the old test matched that comment
-    // forever — so every re-run appended another live block and Postfix warned
-    // "duplicate master.cf entry for service submission". Since a failed
-    // install is retried by hand, re-running was the normal case.
+    // 5. Enable submission (587) and SMTPS (465) services in master.cf.
+    // Both guards match the exact first whitespace token of active (non-comment)
+    // lines so an active `submissions` service never masks a missing `submission`
+    // entry, and both missing blocks are appended into a single buffer before writing.
     let master_cf = tokio::fs::read_to_string("/etc/postfix/master.cf").await.unwrap_or_default();
-    let has_active_submission = master_cf.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#') && t.starts_with("submission") && t.contains("inet")
-    });
-    if !has_active_submission {
-        // Column 5 (chroot) = `n`: EL10/RHEL Postfix does not populate a
-        // chroot jail under /var/spool/postfix/etc, and unchrooted submission
-        // works identically on Debian/Ubuntu as well.
-        let submission_config = "\nsubmission inet n - n - - smtpd\n  -o syslog_name=postfix/submission\n  -o smtpd_tls_security_level=encrypt\n  -o smtpd_sasl_auth_enable=yes\n  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n";
-        let new_master = format!("{master_cf}\n{submission_config}");
+    let (new_master, master_changed) = ensure_submission_and_submissions_master_cf(&master_cf);
+    if master_changed {
         write_file_atomic("/etc/postfix/master.cf", &new_master).await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write master.cf: {e}")))?;
     }
@@ -1641,7 +1631,7 @@ fn webmail_nginx_block(port: u16) -> String {
          \x20   proxy_redirect / /webmail/;\n\
          \x20   sub_filter '\"/?_task=' '\"/webmail/?_task=';\n\
          \x20   sub_filter_once off;\n\
-         \x20   sub_filter_types text/html application/json application/javascript text/javascript;\n\
+         \x20   sub_filter_types application/json application/javascript text/javascript;\n\
          \x20   proxy_read_timeout 300s;\n\
          \x20   client_max_body_size 25M;\n\
          \x20   # Roundcube's Elastic skin frames itself same-origin. The panel\n\
@@ -2609,6 +2599,135 @@ async fn write_dovecot_users(content: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure Postfix `master.cf` contains active, unchrooted `submission` (587)
+/// and `465` (SMTPS / implicit TLS) services.
+///
+/// Matches the exact first whitespace token on non-comment lines so an active
+/// `submissions` entry never masks a missing `submission` entry (and vice
+/// versa). Uses numeric port `465` so Postfix binds SMTPS unconditionally even
+/// on distros whose `/etc/services` lacks a `submissions` alias (e.g. Ubuntu
+/// 20.04 / Debian 11), and omits `smtpd_tls_security_level=encrypt` alongside
+/// `smtpd_tls_wrappermode=yes`.
+fn ensure_submission_and_submissions_master_cf(master_cf: &str) -> (String, bool) {
+    let has_active_submission = master_cf.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && t.split_whitespace().next() == Some("submission")
+            && t.contains("inet")
+    });
+    let has_active_submissions = master_cf.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && matches!(
+                t.split_whitespace().next(),
+                Some("submissions" | "smtps" | "465")
+            )
+            && t.contains("inet")
+    });
+
+    let mut out = master_cf.to_string();
+    let mut changed = false;
+
+    if !has_active_submission {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        // Column 5 (chroot) = `n`: EL10/RHEL Postfix does not populate a
+        // chroot jail under /var/spool/postfix/etc, and unchrooted submission
+        // works identically on Debian/Ubuntu as well.
+        out.push_str(
+            "\nsubmission inet n - n - - smtpd\n  \
+             -o syslog_name=postfix/submission\n  \
+             -o smtpd_tls_security_level=encrypt\n  \
+             -o smtpd_sasl_auth_enable=yes\n  \
+             -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n",
+        );
+        changed = true;
+    }
+
+    if !has_active_submissions {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        // Numeric port 465 works unconditionally even when /etc/services lacks
+        // `submissions`. Wrappermode implies mandatory TLS from byte 0; do not
+        // combine it with smtpd_tls_security_level=encrypt.
+        out.push_str(
+            "\n465 inet n - n - - smtpd\n  \
+             -o syslog_name=postfix/submissions\n  \
+             -o smtpd_tls_wrappermode=yes\n  \
+             -o smtpd_sasl_auth_enable=yes\n  \
+             -o smtpd_reject_unlisted_recipient=no\n  \
+             -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n",
+        );
+        changed = true;
+    }
+
+    (out, changed)
+}
+
+/// Bring an existing DockPanel-managed Postfix installation up to date with
+/// active `submission` (587) and SMTPS (`465`) entries in `/etc/postfix/master.cf`.
+///
+/// Runs at agent startup so existing mail servers receive port 465 on upgrade
+/// without requiring a full reinstall. No-op when `/etc/postfix/master.cf` is
+/// absent, `/etc/postfix/main.cf` is not managed by DockPanel, or both services
+/// are already active. Validates with `postfix check` before reloading and
+/// restores the previous file if validation fails.
+pub async fn heal_postfix_submissions() {
+    let master_path = "/etc/postfix/master.cf";
+    if !Path::new(master_path).exists() {
+        return;
+    }
+    let managed = tokio::fs::read_to_string("/etc/postfix/main.cf")
+        .await
+        .map(|c| c.contains("DockPanel mail configuration"))
+        .unwrap_or(false);
+    if !managed {
+        return;
+    }
+    let Ok(current) = tokio::fs::read_to_string(master_path).await else {
+        return;
+    };
+    let (desired, changed) = ensure_submission_and_submissions_master_cf(&current);
+    if !changed {
+        return;
+    }
+    if let Err(e) = write_file_atomic(master_path, &desired).await {
+        tracing::warn!("Failed to heal {master_path} with SMTPS 465: {e}");
+        return;
+    }
+    // `postfix check` runs `postfix-script`, which verifies and creates runtime
+    // state directories under `/var/lib/postfix` — failing with EROFS inside the
+    // agent's `ProtectSystem=strict` mount namespace. Ensure the runtime dir and
+    // run validation unsandboxed so valid configs are never falsely rolled back.
+    ensure_postfix_runtime_dir().await;
+    match safe_command_unsandboxed("postfix", &[])
+        .arg("check")
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let _ = safe_command("systemctl")
+                .args(["reload", "postfix"])
+                .output()
+                .await;
+            tracing::info!("Healed {master_path} with active submission (587) and SMTPS (465)");
+        }
+        Ok(out) => {
+            let _ = write_file_atomic(master_path, &current).await;
+            tracing::warn!(
+                "postfix check rejected healed {master_path} ({}); restored previous file",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => {
+            let _ = write_file_atomic(master_path, &current).await;
+            tracing::warn!("postfix check unavailable ({e}); restored previous {master_path}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2857,6 +2976,71 @@ mod tests {
         assert_eq!(parse_postfix_map_type("hash\n"), "hash");
         assert_eq!(parse_postfix_map_type(""), "hash");
         assert_eq!(parse_postfix_map_type("btree"), "hash");
+    }
+
+    #[test]
+    fn master_cf_enables_both_submission_and_465_from_commented_stock() {
+        let stock = "\
+smtp      inet  n       -       n       -       -       smtpd
+#submission inet n       -       y       -       -       smtpd
+#submissions inet n      -       y       -       -       smtpd
+";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(stock);
+        assert!(changed);
+        assert!(out.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(out.contains("\n465 inet n - n - - smtpd\n"));
+        assert!(out.contains("smtpd_tls_wrappermode=yes"));
+        assert!(out.contains("smtpd_reject_unlisted_recipient=no"));
+        // Wrappermode must never be paired with smtpd_tls_security_level=encrypt.
+        let smtps_section = out.split("\n465 inet n - n - - smtpd\n").nth(1).unwrap();
+        assert!(!smtps_section.contains("smtpd_tls_security_level=encrypt"));
+
+        // Second pass must be a byte-identical no-op.
+        let (out2, changed2) = ensure_submission_and_submissions_master_cf(&out);
+        assert!(!changed2);
+        assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn master_cf_active_submissions_does_not_mask_missing_submission() {
+        // Regression test for starts_with("submission") matching "submissions".
+        let only_submissions = "submissions inet n - n - - smtpd\n  -o smtpd_tls_wrappermode=yes\n";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(only_submissions);
+        assert!(changed);
+        assert!(out.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(!out.contains("\n465 inet"));
+
+        let only_smtps = "smtps inet n - n - - smtpd\n";
+        let (out_smtps, changed_smtps) = ensure_submission_and_submissions_master_cf(only_smtps);
+        assert!(changed_smtps);
+        assert!(out_smtps.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(!out_smtps.contains("\n465 inet"));
+
+        let only_465 = "465 inet n - n - - smtpd\n";
+        let (out_465, changed_465) = ensure_submission_and_submissions_master_cf(only_465);
+        assert!(changed_465);
+        assert!(out_465.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert_eq!(out_465.matches("465 inet").count(), 1);
+    }
+
+    #[test]
+    fn master_cf_active_submission_appends_only_465() {
+        let only_587 = "submission inet n - n - - smtpd\n  -o smtpd_tls_security_level=encrypt\n";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(only_587);
+        assert!(changed);
+        assert_eq!(out.matches("submission inet").count(), 1);
+        assert!(out.contains("\n465 inet n - n - - smtpd\n"));
+    }
+
+    #[test]
+    fn webmail_nginx_block_omits_redundant_text_html() {
+        let block = webmail_nginx_block(8888);
+        assert!(
+            block.contains(
+                "sub_filter_types application/json application/javascript text/javascript;"
+            )
+        );
+        assert!(!block.contains("sub_filter_types text/html"));
     }
 }
 

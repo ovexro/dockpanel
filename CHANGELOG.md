@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — Postfix SMTPS (port 465), webmail `sub_filter_types` warning, and RHEL mail docs
+
+- **Postfix SMTPS port 465 (`routes/mail.rs`, `main.rs`).** Adds `ensure_submission_and_submissions_master_cf()` with exact first-token matching (fixing `starts_with("submission")` colliding with `submissions`) configuring unchrooted `submission` (587) and numeric `465` (`smtpd_tls_wrappermode=yes`), plus startup heal `heal_postfix_submissions()` with unsandboxed `postfix check` rollback.
+- **Webmail `sub_filter_types` & RHEL mail docs (`routes/mail.rs`, `README.md`, `docs/getting-started.md`, `docs/testing.md`).** Drops redundant `text/html` from `webmail_nginx_block()` and updates RHEL mail docs to reflect active mail-stack support. Pin: `tests/mail-smtps-webmail-pin-e2e.sh`.
+
 ### Fixed — EL10 SELinux agent socket policy, shared Docker `:z` bind mounts, and Roundcube DB labels
 
 - **SELinux agent socket and container data contexts (`setup.sh`, `update.sh`, `install-agent.sh`, `dockpanel-agent.service`).** Applies SELinux configuration in both `Enforcing` and `Permissive` modes, labels `/run/dockpanel(/.*)?` (`httpd_var_run_t`) and `/var/lib/dockpanel/apps(/.*)?` (`container_file_t`) (building on v2.245.0's `/var/www/acme` labeling), installs the `dockpanel-agent` policy module permitting Nginx (`httpd_t`) to connect to `agent.sock`, and runs `restorecon /var/run/dockpanel/agent.sock` in `ExecStartPost`.

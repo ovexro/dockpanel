@@ -289,16 +289,13 @@ full restore drill on the upgraded box brought the deleted post back.
 
 This section is the reason the rest of the page is worth reading.
 
-- **The mail server still refuses to install on the RHEL family.** Its packages
-  resolve, but the configuration half — Dovecot's layout, the OpenDKIM socket
-  directory, `/etc/dovecot/users` ownership — has never been driven there, and a
-  mail stack running with the wrong configuration reports itself healthy and
-  delivers nothing. Refusing is the honest state until it is driven.
-- **The remaining verticals above install are still apt-only evidence on the RPM
-  family.** Backups, git deploy, DNS and PHP pools have been driven end to end on
-  Debian/Ubuntu only. Optional-service *installation* is no longer in this list:
-  as of v2.40.0 Redis, Node.js, PowerDNS, the WAF, Cloudflare Tunnel, Composer,
-  Fail2Ban and PHP extensions were each installed from the panel on Rocky 9.8.
+- **The remaining verticals above install and mail are still apt-only evidence on
+  the RPM family.** Backups, git deploy, DNS and PHP pools have been driven end to
+  end on Debian/Ubuntu only. Optional-service *installation* and the **mail server**
+  (Postfix, Dovecot, OpenDKIM, Rspamd, Roundcube) are no longer in this list: Redis,
+  Node.js, PowerDNS, the WAF, Cloudflare Tunnel, Composer, Fail2Ban, the mail stack
+  and PHP extensions work from the panel on the RHEL family (only UFW refuses on
+  firewalld boxes by design).
 
 - **The webmail message list can render empty.** Login, delivery and IMAP all
   work, and the mailbox demonstrably holds mail, but a frame is navigated to the
@@ -404,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-fifty-seven suites, **4828 assertions**, all green at the current commit:
+survivable. One-hundred-fifty-eight suites, **4838 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -565,6 +562,7 @@ survivable. One-hundred-fifty-seven suites, **4828 assertions**, all green at th
 | `rpm-ssl-and-acme-pin-e2e.sh` | 7 |
 | `el10-postfix-lmdb-smtp-pin-e2e.sh` | 27 |
 | `el10-selinux-agent-docker-pin-e2e.sh` | 9 |
+| `mail-smtps-webmail-pin-e2e.sh` | 10 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
