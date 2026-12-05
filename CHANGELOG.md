@@ -13,11 +13,12 @@ what it found there. A site owner with SFTP access to the new site could replace
 symlink while the install was running, and have root write into another site or hand root-only files to `www-data`.
 The package is now unpacked as `www-data`, and root only takes over a `public/` that is a real folder, held open.
 
-### Changed — one-click Laravel, Drupal, Symfony and CodeIgniter installs are off for now
+### Fixed — one-click Laravel, Drupal, Symfony and CodeIgniter installs
 
 These ran Composer, and the scripts of every package it fetched, as root inside the site folder. They also did not
-work: a new site already has a `public/` folder, which makes `composer create-project` refuse. They now say so instead
-of failing partway. WordPress and Joomla are unchanged. Deploy the other applications from Git or upload them.
+work: a new site already has a `public/` folder, which makes `composer create-project` refuse. The project is now
+built as `www-data` in a private folder and then moved into the new site, replacing only the placeholder page.
+Laravel is set up for MySQL with debug pages off.
 
 ### Fixed — a Node or Python site could read any file on the host through its `.env`
 

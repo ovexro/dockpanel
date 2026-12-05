@@ -92,8 +92,10 @@ if has "$J" 'hand_docroot_to_web_user' && has "$J" 'run_cmd_in\(&public_dir, "un
    && ! has "$J" 'chown_site|run_cmd\("unzip"|safe_command\("ch(own|mod)"\)'; then
   ok "Joomla is unpacked as the web user and root never chowns inside the document root"
 else bad "root writes or chowns by path in a document root the site owner can replace"; fi
-if has "$(code_of "$A/routes/cms.rs")" 'const COMPOSER_INSTALLS_DISABLED: bool = true;'; then
-  ok "the installers that run Composer as root stay off"
+C=$(code_of "$A/services/cms.rs")
+S=$(awk '/^    async fn composer/,/^    }/' <<<"$C")
+if has "$S" 'run_cmd_in\(&self\.path\(\), "env"' && ! has "$C" 'run_cmd\((COMPOSER|&composer|"php"|"composer"|"env")'; then
+  ok "Composer and its package scripts run as the web user"
 else bad "a Composer-based installer can run package code as root"; fi
 
 echo "6. negative control"

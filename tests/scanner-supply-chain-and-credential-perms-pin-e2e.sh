@@ -176,14 +176,13 @@ fi
 
 echo
 echo "── 5. S4: cms.rs — a shared credential-file permission helper, wired into the 4 CMS installers that hold DB creds ──"
-if bodyhasre "$CMS" "^async fn secure_credential_file" 'chmod.*640'; then
-  ok "secure_credential_file chmods its target to 640"
+if bodyhas "$CMS" "^async fn secure_credential_file" 'chmod_existing(&file, 0o640)'; then
+  ok "secure_credential_file chmods its target to 640 through the pinned layer"
 else
-  bad "secure_credential_file no longer chmods to 640 — the helper's own body changed shape"
+  bad "secure_credential_file no longer chmods to 640 through the pinned layer"
 fi
-for pair in "install_laravel:env_file" "install_codeigniter:env_file"; do
-  fn="${pair%%:*}"; var="${pair##*:}"
-  if bodyhasre "$CMS" "^pub async fn $fn" "secure_credential_file\(&$var\)"; then
+for fn in install_laravel install_codeigniter; do
+  if bodyhas "$CMS" "^pub async fn $fn" 'secure_credential_file(domain, ".env")'; then
     ok "$fn now secures its .env file's permissions"
   else
     bad "$fn no longer calls secure_credential_file on its .env file"

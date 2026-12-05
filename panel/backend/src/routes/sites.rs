@@ -102,6 +102,9 @@ use crate::AppState;
 /// The agent release in which a domain rename began carrying the site's backup
 /// trees with it. Before it, the archives stayed on disk under the old name
 /// while the panel kept listing rows that no longer resolved to a file.
+/// A framework install downloads its whole dependency tree before it answers.
+const CMS_INSTALL_TIMEOUT_SECS: u64 = 900;
+
 const BACKUP_CARRY_MIN_AGENT: &str = "2.142.0";
 
 /// A single provisioning step event.
@@ -1140,7 +1143,7 @@ pub async fn create(
                             "db_host": db_host,
                         }))).await
                     } else {
-                        cms_agent.post(&format!("/cms/{cms_domain}/install"), Some(serde_json::json!({
+                        cms_agent.post_long(&format!("/cms/{cms_domain}/install"), Some(serde_json::json!({
                             "cms": cms_name,
                             "title": cms_title,
                             "admin_user": cms_user,
@@ -1150,7 +1153,7 @@ pub async fn create(
                             "db_user": db_user_name,
                             "db_pass": db_password,
                             "db_host": db_host,
-                        }))).await
+                        })), CMS_INSTALL_TIMEOUT_SECS).await
                     };
 
                     match install_result {

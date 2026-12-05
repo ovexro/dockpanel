@@ -165,10 +165,10 @@ fi
 # start "async fn run_cmd", not "run_cmd(" / "let x = run_cmd(").
 CALL_COUNT=$(code "$CMS" | grep -cE '^[[:space:]]*(let [a-z_]+ = )?run_cmd(_in)?\(')
 TIMEOUT_ARG_COUNT=$(code "$CMS" | grep -vE '^const ' | grep -cE '(COMPOSER|CLI_INSTALL|DOWNLOAD|QUICK)_TIMEOUT')
-if [ "$CALL_COUNT" -eq 12 ] && [ "$TIMEOUT_ARG_COUNT" -ge 12 ]; then
+if [ "$CALL_COUNT" -eq 8 ] && [ "$TIMEOUT_ARG_COUNT" -ge 8 ]; then
   ok "all $CALL_COUNT run_cmd(_in) call sites pass a *_TIMEOUT constant ($TIMEOUT_ARG_COUNT non-const-def references)"
 else
-  bad "call-site/timeout-arg count mismatch (calls=$CALL_COUNT, expected 12; timeout-refs=$TIMEOUT_ARG_COUNT) — a call site may be missing its timeout, or one was added/removed"
+  bad "call-site/timeout-arg count mismatch (calls=$CALL_COUNT, expected 8; timeout-refs=$TIMEOUT_ARG_COUNT) — a call site may be missing its timeout, or one was added/removed"
 fi
 
 echo

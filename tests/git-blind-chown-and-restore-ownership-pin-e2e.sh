@@ -144,23 +144,25 @@ echo "── 4. G5: migration.rs::import_site_files — .git-aware chown, applie
 assert_split_chown "$MIGRATION" "fn import_site_files" "import_site_files"
 
 echo
-echo "── 5. G6: cms.rs::chown_site — one shared-helper fix covers all 5 installers ──"
-assert_split_chown "$CMS" "fn chown_site" "chown_site"
-# Joomla hands nothing over after the fact: it unpacks as the web user, so it
-# must have no recursive chown of its own at all (the document root is
-# replaceable by the site's owner, and reading it by path follows a symlink).
-if bodyhas "$CMS" "fn install_joomla" 'run_cmd_in(&public_dir, "unzip"' && \
-   ! bodyhas "$CMS" "fn install_joomla" "chown_site(" && \
-   ! bodyhas "$CMS" "fn install_joomla" 'safe_command("chown")'; then
-  ok "install_joomla unpacks as the web user and chowns no tree itself"
+echo "── 5. G6: cms.rs — no installer hands a tree over after the fact ──"
+# Every installer builds or unpacks as the web user, so the files are born with
+# the right owner. A recursive chown here would run by path, in a tree the
+# site's owner can rearrange, and could hand them a .git.
+if ! hasre "$CMS" 'safe_command\("chown"\)|fn chown_site'; then
+  ok "cms.rs has no recursive chown at all"
 else
-  bad "install_joomla chowns by path again, or unpacks as root"
+  bad "cms.rs chowns by path again"
+fi
+if bodyhas "$CMS" "fn install_joomla" 'run_cmd_in(&public_dir, "unzip"'; then
+  ok "install_joomla unpacks as the web user"
+else
+  bad "install_joomla unpacks as root"
 fi
 for site in install_laravel install_drupal install_symfony install_codeigniter; do
-  if bodyhas "$CMS" "fn $site" "chown_site("; then
-    ok "$site still routes ownership through the shared chown_site helper"
+  if bodyhas "$CMS" "fn $site" "stage.create_project(" && bodyhas "$CMS" "fn $site" "stage.publish(domain)"; then
+    ok "$site builds in the web user's stage and moves the result in"
   else
-    bad "$site no longer calls chown_site — it may have its own unguarded chown now"
+    bad "$site no longer builds as the web user"
   fi
 done
 
