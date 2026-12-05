@@ -503,6 +503,9 @@ log "Ensuring required directories exist..."
 mkdir -p /etc/dockpanel/ssl /var/run/dockpanel /var/backups/dockpanel
 mkdir -p /var/www/acme/.well-known/acme-challenge
 mkdir -p /var/lib/dockpanel/git
+# v2.244.0 gave the agent's dnf queries a private metadata cache; they use the
+# system cache now, so what is left there is only disk (hundreds of MB with EPEL).
+rm -rf /var/lib/dockpanel/dnf-cache
 # Directories needed by agent ReadWritePaths (created only if missing), DERIVED
 # FROM THE UNIT ABOUT TO BE DEPLOYED rather than hand-copied.
 #

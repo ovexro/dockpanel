@@ -89,16 +89,11 @@ for f in "$PKG" "$SAFE_CMD" "$NGINX_ROUTE" "$STAGING" "$INSTALL_AGENT_SH"; do
   [ -f "$f" ] || { echo "missing source file: $f"; exit 1; }
 done
 
-echo "── 1. F1: the 4 safe_command(...) (sandboxed) sites in pkg.rs now kill_on_drop ──"
+echo "── 1. F1: the 3 safe_command(...) (sandboxed) sites in pkg.rs now kill_on_drop ──"
 if bodyhasre "$PKG" "^pub async fn installed_php_version" 'kill_on_drop\(true\)'; then
   ok "installed_php_version() sets kill_on_drop(true)"
 else
   bad "installed_php_version() is missing kill_on_drop(true)"
-fi
-if bodyhasre "$PKG" "^pub async fn php_streams" 'kill_on_drop\(true\)'; then
-  ok "php_streams() sets kill_on_drop(true)"
-else
-  bad "php_streams() is missing kill_on_drop(true)"
 fi
 if bodyhasre "$PKG" "^async fn run_ok" 'kill_on_drop\(true\)'; then
   ok "run_ok() sets kill_on_drop(true)"
@@ -110,14 +105,14 @@ if bodyhasre "$PKG" "^async fn which" 'kill_on_drop\(true\)'; then
 else
   bad "which() is missing kill_on_drop(true)"
 fi
-# Whole-file count control: exactly 4 kill_on_drop(true) sites in pkg.rs —
+# Whole-file count control: exactly 3 kill_on_drop(true) sites in pkg.rs —
 # a regression that ADDS one without pairing it correctly, or that silently
 # drops one, both change this count.
 KOD_COUNT=$(code "$PKG" | grep -Fc 'kill_on_drop(true)')
-if [ "$KOD_COUNT" -eq 4 ]; then
-  ok "pkg.rs has exactly 4 kill_on_drop(true) sites total"
+if [ "$KOD_COUNT" -eq 3 ]; then
+  ok "pkg.rs has exactly 3 kill_on_drop(true) sites total"
 else
-  bad "pkg.rs has $KOD_COUNT kill_on_drop(true) sites, expected 4 — a site was added or removed"
+  bad "pkg.rs has $KOD_COUNT kill_on_drop(true) sites, expected 3 — a site was added or removed"
 fi
 
 echo
@@ -174,10 +169,10 @@ echo
 echo "── 3. F2: every safe_command_unsandboxed(...) call site in pkg.rs routes through output_with_timeout ──"
 USC_COUNT=$(code "$PKG" | grep -Fc 'safe_command_unsandboxed(')
 OWT_COUNT=$(code "$PKG" | grep -Fc 'output_with_timeout(')
-if [ "$USC_COUNT" -eq 6 ] && [ "$OWT_COUNT" -eq 6 ]; then
-  ok "6 safe_command_unsandboxed(...) call sites, 6 output_with_timeout(...) call sites — 1:1"
+if [ "$USC_COUNT" -eq 7 ] && [ "$OWT_COUNT" -eq 7 ]; then
+  ok "7 safe_command_unsandboxed(...) call sites, 7 output_with_timeout(...) call sites — 1:1"
 else
-  bad "safe_command_unsandboxed count=$USC_COUNT, output_with_timeout count=$OWT_COUNT (expected 6/6) — a call site may have been added, removed, or left on the old external-timeout pattern"
+  bad "safe_command_unsandboxed count=$USC_COUNT, output_with_timeout count=$OWT_COUNT (expected 7/7) — a call site may have been added, removed, or left on the old external-timeout pattern"
 fi
 # Control: no leftover instance of the OLD pattern (an external
 # tokio::time::timeout directly wrapping a safe_command_unsandboxed(...)

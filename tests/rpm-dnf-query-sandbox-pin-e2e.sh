@@ -1,31 +1,22 @@
 #!/usr/bin/env bash
 #
-# Regression pin: a dnf/yum QUERY made from inside the agent sandbox must not
-# use the system metadata cache.
+# Regression pin: a dnf/yum QUERY must run outside the agent unit.
 #
-# The agent runs under ProtectSystem=strict and /var/cache/dnf is not in its
-# ReadWritePaths. dnf takes /var/cache/dnf/metadata_lock.pid even for a
-# read-only query, so every sandboxed `list`, `repoquery` and `module list`
-# failed with
+# Inside the unit it fails one of two ways, both seen on real boxes:
 #
-#   [Errno 30] Read-only file system: '/var/cache/dnf/metadata_lock.pid'
+#   1. ProtectSystem=strict makes /var/cache/dnf read-only and dnf locks it even
+#      to read: Errno 30, read by every caller as "not available" (AlmaLinux 9.9
+#      installed EOL PHP 8.0 and reported 8.3).
+#   2. With a private writable cache (v2.244.0) the metadata download and solve
+#      count against the unit's MemoryMax=512M: with EPEL and a cold cache dnf
+#      needs ~1 GiB, was OOM-killed, and took the agent with it.
 #
-# Measured on AlmaLinux 9.9 and 10.3, warm and expired cache alike, by running
-# the queries under systemd-run with the unit's own sandbox properties; `-C`
-# fails the same way because the lock is taken first. Every caller read the
-# failure as "not available". Driven on AlmaLinux 9.9 under the real unit:
-# Settings -> Services -> PHP answered "PHP 8.3 with FPM installed" and put
-# PHP 8.0.30 (EOL) on the box with no extensions, because php_streams() saw no
-# streams and install_available() saw no candidates; the PHP version picker
-# failed outright with "Unsupported distro for PHP install: ID='almalinux'".
-# The fix gives queries their own cache inside /var/lib/dockpanel, which the
-# agent may already write. The same two actions then installed PHP 8.4.28 and
-# PHP 8.2 from their module streams, each with its extensions.
+# pkg::dnf_query runs the query in a transient unit, like transactions.
 #
 # HOW THE SUBJECTS ARE FOUND. Not from a list of functions: every line in the
 # agent that names a dnf query verb is a subject, and the five lines ending at
-# it (an args array rustfmt splits over several lines) must carry the option.
-# A query added tomorrow is covered the day it is written.
+# it must call dnf_query. A query added tomorrow is covered the day it is
+# written.
 #
 # Pure source analysis: no box, no network, no build.
 
@@ -36,12 +27,9 @@ PASS=0 FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
 
-UNIT=panel/agent/dockpanel-agent.service
 PKG=panel/agent/src/services/pkg.rs
 AGENT_SRC=panel/agent/src
-for f in "$UNIT" "$PKG"; do
-  [ -f "$f" ] || { echo "missing $f"; exit 1; }
-done
+[ -f "$PKG" ] || { echo "missing $PKG"; exit 1; }
 
 # Code only: the test module is cut at its cfg line and // comments are blanked,
 # so prose that quotes a query verb cannot become a subject or satisfy an arm.
@@ -52,7 +40,7 @@ code_of() {
 }
 
 # Prints "HIT file:line" for every dnf query site and "MISS file:line" for each
-# one whose window does not pass DNF_QUERY_CACHEDIR. A function, so §3 can point
+# one whose window does not call dnf_query. A function, so §3 can point
 # it at a fixture holding the real defect.
 scan() {
   local f
@@ -65,39 +53,33 @@ scan() {
           w = ""
           for (j = (i > 4 ? i - 4 : 1); j <= i; j++) w = w l[j]
           print "HIT " F ":" i
-          if (w !~ /DNF_QUERY_CACHEDIR/) print "MISS " F ":" i
+          if (w !~ /dnf_query(_ok)?\(/) print "MISS " F ":" i
         }
       }'
   done < <(find "$1" -name '*.rs' | sort)
 }
 
-echo "§1 the query cache is somewhere the sandbox lets the agent write"
+echo "§1 the query runner leaves the agent unit"
 
-CACHEDIR=$(code_of "$PKG" | sed -n 's/.*DNF_QUERY_CACHEDIR: &str = "--setopt=cachedir=\([^"]*\)".*/\1/p' | head -1)
-if [ -n "$CACHEDIR" ]; then
-  ok "DNF_QUERY_CACHEDIR is defined ($CACHEDIR)"
+RUNNER=$(code_of "$PKG" | awk '/^pub async fn dnf_query\(/,/^}/')
+if grep -q 'safe_command_unsandboxed(' <<<"$RUNNER" && grep -q 'output_with_timeout(' <<<"$RUNNER"; then
+  ok "dnf_query runs in a transient unit that its timeout also stops"
 else
-  bad "DNF_QUERY_CACHEDIR is missing from $PKG, or no longer a --setopt=cachedir= option"
+  bad "dnf_query no longer runs through safe_command_unsandboxed + output_with_timeout"
 fi
-
-RWP=$(sed -n 's/^ReadWritePaths=//p' "$UNIT" | tr ' ' '\n' | sed 's/^-//' | grep '^/' || true)
-covered=""
-for p in $RWP; do
-  case "$CACHEDIR/" in "$p"/*) covered="$p" ;; esac
-done
-if [ -n "$CACHEDIR" ] && [ -n "$covered" ]; then
-  ok "$CACHEDIR is inside ReadWritePaths entry $covered"
+if grep -q 'dnf_query(' <<<"$(code_of "$PKG" | awk '/^async fn dnf_query_ok\(/,/^}/')"; then
+  ok "dnf_query_ok goes through dnf_query"
 else
-  bad "${CACHEDIR:-the cache dir} is not inside any ReadWritePaths entry — dnf would hit Errno 30 again"
+  bad "dnf_query_ok runs dnf some other way"
 fi
-
-case "$CACHEDIR" in
-  /var/cache/*) bad "the query cache points back into /var/cache, which is read-only for the agent" ;;
-  *) ok "the query cache is not under the read-only /var/cache" ;;
-esac
+if grep -rq 'dnf-cache\|setopt=cachedir' "$AGENT_SRC"; then
+  bad "a private dnf query cache is back — a second metadata copy that never gets warmed by the system"
+else
+  ok "queries use the system cache"
+fi
 
 echo
-echo "§2 every dnf query in the agent passes the writable cache"
+echo "§2 every dnf query in the agent leaves the unit"
 
 OUT=$(scan "$AGENT_SRC")
 HITS=$(grep -c '^HIT ' <<<"$OUT" || true)
@@ -108,17 +90,17 @@ else
   bad "only $HITS dnf query sites found — the scan is broken, not the code (a green here would mean nothing)"
 fi
 if [ -z "$MISSES" ]; then
-  ok "all $HITS query sites pass DNF_QUERY_CACHEDIR"
+  ok "all $HITS query sites call dnf_query"
 else
-  bad "these dnf queries use the read-only system cache and fail inside the sandbox: $MISSES"
+  bad "these dnf queries run inside the agent unit: $MISSES"
 fi
 
 for fn in php_streams available; do
   body=$(code_of "$PKG" | awk "/^pub async fn $fn\\(/,/^}/")
-  if grep -q 'DNF_QUERY_CACHEDIR' <<<"$body"; then
-    ok "pkg::$fn passes the writable cache"
+  if grep -qE 'dnf_query(_ok)?\(' <<<"$body"; then
+    ok "pkg::$fn queries through dnf_query"
   else
-    bad "pkg::$fn no longer passes DNF_QUERY_CACHEDIR"
+    bad "pkg::$fn no longer queries through dnf_query"
   fi
 done
 
@@ -136,28 +118,26 @@ async fn list_extensions() {
 }
 RS
 if grep -q '^MISS ' <<<"$(scan "$FIX")"; then
-  ok "a query without the option is reported (negative control fired)"
+  ok "a sandboxed query is reported (negative control fired)"
 else
-  bad "the scan did not report a planted query without the option — it cannot fail"
+  bad "the scan did not report a planted sandboxed query — it cannot fail"
 fi
 
 cat > "$FIX/defect.rs" <<'RS'
 async fn list_extensions() {
-    let out = safe_command("dnf")
-        .args([crate::services::pkg::DNF_QUERY_CACHEDIR, "-q", "list", "--available", "php-*"])
-        .output()
+    let out = crate::services::pkg::dnf_query("dnf", &["-q", "list", "--available", "php-*"])
         .await;
 }
 RS
 FIXED=$(scan "$FIX")
 if grep -q '^HIT ' <<<"$FIXED" && ! grep -q '^MISS ' <<<"$FIXED"; then
-  ok "the same query with the option passes (positive control)"
+  ok "the same query through dnf_query passes (positive control)"
 else
   bad "the scan rejects a correct query — it would fail the fix itself"
 fi
 
 cat > "$FIX/defect.rs" <<'RS'
-// dnf answers `"repoquery"` and `"--available"` here without any cache option.
+// dnf answers `"repoquery"` and `"--available"` here without any runner.
 async fn noop() {}
 RS
 if grep -q '^HIT ' <<<"$(scan "$FIX")"; then

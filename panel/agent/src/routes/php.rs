@@ -511,16 +511,9 @@ async fn list_extensions(Path(version): Path<String>) -> Result<Json<serde_json:
     let (prefix, avail_output) = if rpm {
         (
             "php-".to_string(),
-            safe_command("dnf")
-                .args([
-                    crate::services::pkg::DNF_QUERY_CACHEDIR,
-                    "-q",
-                    "list",
-                    "--available",
-                    "php-*",
-                ])
-                .output()
-                .await,
+            crate::services::pkg::dnf_query("dnf", &["-q", "list", "--available", "php-*"])
+                .await
+                .ok_or(std::io::ErrorKind::Other.into()),
         )
     } else {
         (

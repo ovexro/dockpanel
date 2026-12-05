@@ -149,10 +149,10 @@ else
 fi
 
 B=$(fnbody "$PKG" available_rpm_php_version)
-if has "$B" 'DNF_QUERY_CACHEDIR' && has "$B" '"repoquery"'; then
-  ok "the version probe uses the writable query cache (it runs inside the sandbox)"
+if has "$B" 'dnf_query_ok\(' && has "$B" '"repoquery"'; then
+  ok "the version probe queries outside the agent unit"
 else
-  bad "available_rpm_php_version queries dnf without DNF_QUERY_CACHEDIR — Errno 30 inside the sandbox"
+  bad "available_rpm_php_version no longer queries through dnf_query — it would run inside the agent unit"
 fi
 
 echo

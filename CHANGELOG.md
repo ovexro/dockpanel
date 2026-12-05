@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a package query could kill the agent on the RHEL family
+
+v2.244.0 ran dnf queries inside the agent unit with their own metadata cache. With EPEL enabled and a cold
+cache, `dnf module list php` needs close to 1 GiB; the unit allows 512 MiB, so the kernel killed it and the
+agent with it, and installing PHP failed with an empty reply. Queries now run in their own transient systemd
+unit, as installs already do, and use the system dnf cache. `update.sh` removes the old
+`/var/lib/dockpanel/dnf-cache`. Pin: `tests/rpm-dnf-query-sandbox-pin-e2e.sh`.
+
 ### Fixed — ACME certificate reuse verifies private key match
 
 - **`reusable_existing_cert_in` (`panel/agent/src/services/ssl.rs`)**: verifies `key_matches_cert(&pem, &key_pem)` before reusing an existing certificate on disk so a mismatched cert/key pair (e.g. from an interrupted write) is never reused as valid. Follow-up to #167. Pin: `tests/acme-concurrency-and-cleanup-pin-e2e.sh`.

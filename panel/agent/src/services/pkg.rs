@@ -25,25 +25,34 @@ use tokio::sync::OnceCell;
 /// installer used before this module existed.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Points a dnf/yum QUERY at a metadata cache the agent is allowed to write.
+/// Runs a dnf/yum QUERY (`list`, `repoquery`, `module list`) outside the agent
+/// unit, the same way transactions run.
 ///
-/// The agent runs under `ProtectSystem=strict` and `/var/cache/dnf` is not in
-/// its `ReadWritePaths`. dnf takes `/var/cache/dnf/metadata_lock.pid` even for
-/// a read-only `list`, `repoquery` or `module list`, so every query made from
-/// inside the sandbox failed with
-/// `[Errno 30] Read-only file system: '/var/cache/dnf/metadata_lock.pid'` —
-/// measured on AlmaLinux 9.9 and 10.3, with a warm cache and an expired one,
-/// by running the queries under systemd-run with this unit's own sandbox
-/// properties. `-C` (cache only) fails the same way: the lock is taken first.
+/// Inside the unit a query has two ways to fail. `ProtectSystem=strict` makes
+/// `/var/cache/dnf` read-only and dnf locks it even to read, so a plain query
+/// dies with Errno 30. Giving queries their own cache (v2.244.0) moved the
+/// metadata download and solve into the agent's cgroup instead: with EPEL and a
+/// cold cache that needs close to 1 GiB, the unit allows 512 MiB, and the OOM
+/// kill took the agent down with it (measured on AlmaLinux 9).
 ///
-/// Every caller read that failure as "not available". On AlmaLinux 9.9 under
-/// the real unit, `install_php` reported "PHP 8.3 installed" while it installed
-/// the non-modular PHP 8.0.30 with no extensions ([`php_streams`] saw no
-/// streams, [`install_available`] saw no candidates), and the version picker
-/// failed with "Unsupported distro". `/var/lib/dockpanel` is
-/// already writable for the agent, so queries keep their own metadata there.
-/// Transactions are unaffected: they run unsandboxed and use the system cache.
-pub const DNF_QUERY_CACHEDIR: &str = "--setopt=cachedir=/var/lib/dockpanel/dnf-cache";
+/// A transient unit has neither limit, and it reads the system cache that
+/// installs and `dnf-makecache` already keep warm. `None` means dnf could not
+/// be run or did not finish in time; the timeout stops the transient unit too.
+pub async fn dnf_query(bin: &str, args: &[&str]) -> Option<std::process::Output> {
+    safe_command_unsandboxed(bin, &[])
+        .args(args)
+        .output_with_timeout(Duration::from_secs(120))
+        .await
+        .ok()
+}
+
+/// [`dnf_query`] reduced to a yes/no, like [`run_ok`].
+async fn dnf_query_ok(bin: &str, args: &[&str], mut accept: impl FnMut(&str) -> bool) -> bool {
+    dnf_query(bin, args)
+        .await
+        .map(|o| o.status.success() && accept(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
 
 /// Which package database this box actually has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,16 +309,7 @@ pub async fn php_streams() -> Vec<String> {
     if inst.is_apt() {
         return Vec::new();
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(120),
-        safe_command(inst.bin())
-            .args([DNF_QUERY_CACHEDIR, "-q", "module", "list", "php"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok());
+    let out = dnf_query(inst.bin(), &["-q", "module", "list", "php"]).await;
     let Some(out) = out.filter(|o| o.status.success()) else {
         return Vec::new();
     };
@@ -356,22 +356,10 @@ async fn rpm_uses_valkey() -> bool {
             }
             if let Some(inst) = installer().await.filter(|i| !i.is_apt()) {
                 let bin = inst.bin();
-                if run_ok(
-                    bin,
-                    &[DNF_QUERY_CACHEDIR, "-q", "list", "--available", "redis"],
-                    |_| true,
-                )
-                .await
-                {
+                if dnf_query_ok(bin, &["-q", "list", "--available", "redis"], |_| true).await {
                     return false;
                 }
-                if run_ok(
-                    bin,
-                    &[DNF_QUERY_CACHEDIR, "-q", "list", "--available", "valkey"],
-                    |_| true,
-                )
-                .await
-                {
+                if dnf_query_ok(bin, &["-q", "list", "--available", "valkey"], |_| true).await {
                     return true;
                 }
             }
@@ -448,16 +436,9 @@ fn parse_major_minor_versions(stdout: &str) -> Option<String> {
 pub async fn available_rpm_php_version() -> Option<String> {
     let inst = installer().await.filter(|i| !i.is_apt())?;
     let mut captured = String::new();
-    let ok = run_ok(
+    let ok = dnf_query_ok(
         inst.bin(),
-        &[
-            DNF_QUERY_CACHEDIR,
-            "-q",
-            "repoquery",
-            "--qf",
-            "%{version}\n",
-            "php-fpm",
-        ],
+        &["-q", "repoquery", "--qf", "%{version}\n", "php-fpm"],
         |out| {
             captured = out.to_string();
             true
@@ -581,29 +562,11 @@ pub async fn available(package: &str) -> bool {
             // while `dnf install php-curl` succeeds. Stopping at `list` would
             // silently skip extensions dnf can supply, so a virtual-provide
             // lookup is the tiebreaker before declaring anything unavailable.
-            run_ok(
-                bin,
-                &[DNF_QUERY_CACHEDIR, "-q", "list", "--available", name],
-                |_| true,
-            )
-            .await
-                || run_ok(
-                    bin,
-                    &[DNF_QUERY_CACHEDIR, "-q", "list", "--installed", name],
-                    |_| true,
-                )
-                .await
-                || run_ok(
-                    bin,
-                    &[
-                        DNF_QUERY_CACHEDIR,
-                        "-q",
-                        "repoquery",
-                        "--whatprovides",
-                        name,
-                    ],
-                    |out| !out.trim().is_empty(),
-                )
+            dnf_query_ok(bin, &["-q", "list", "--available", name], |_| true).await
+                || dnf_query_ok(bin, &["-q", "list", "--installed", name], |_| true).await
+                || dnf_query_ok(bin, &["-q", "repoquery", "--whatprovides", name], |out| {
+                    !out.trim().is_empty()
+                })
                 .await
         }
         None => false,
@@ -1307,18 +1270,6 @@ mod tests {
             repo_artifact_paths(Repo::Rspamd),
             &["/etc/yum.repos.d/rspamd.repo"]
         );
-    }
-
-    /// The query cache must live under a path the agent can write. The system
-    /// cache under /var/cache is read-only inside the sandbox, which is the
-    /// whole defect; pointing the option back there would reintroduce it.
-    #[test]
-    fn dnf_query_cache_is_outside_the_read_only_system_cache() {
-        let dir = DNF_QUERY_CACHEDIR
-            .strip_prefix("--setopt=cachedir=")
-            .expect("must be a dnf --setopt=cachedir= option");
-        assert!(dir.starts_with("/var/lib/dockpanel/"), "{dir}");
-        assert!(!dir.starts_with("/var/cache"), "{dir}");
     }
 
     #[test]
