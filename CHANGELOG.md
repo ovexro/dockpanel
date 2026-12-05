@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — EL10 SELinux agent socket policy, shared Docker `:z` bind mounts, and Roundcube DB labels
+
+- **SELinux agent socket and container data contexts (`setup.sh`, `update.sh`, `install-agent.sh`, `dockpanel-agent.service`).** Applies SELinux configuration in both `Enforcing` and `Permissive` modes, labels `/run/dockpanel(/.*)?` (`httpd_var_run_t`) and `/var/lib/dockpanel/apps(/.*)?` (`container_file_t`) (building on v2.245.0's `/var/www/acme` labeling), installs the `dockpanel-agent` policy module permitting Nginx (`httpd_t`) to connect to `agent.sock`, and runs `restorecon /var/run/dockpanel/agent.sock` in `ExecStartPost`.
+- **Shared Docker bind mounts (`host_env.rs`, `docker_apps.rs`, `git_build.rs`, `routes/mail.rs`).** Adds `host_env::format_docker_bind()` appending lowercase `z` (merging `:ro` → `:ro,z` cleanly when mount options are already present, never uppercase `:Z`) and labels Roundcube's SQLite DB dir (`33:33`, `container_file_t`). Pin: `tests/el10-selinux-agent-docker-pin-e2e.sh`.
+
 ### Fixed — EL10 Postfix LMDB maps, SELinux mail contexts, and cross-distro SMTP relay
 
 - **Postfix map type and submission chroot on EL10 (`routes/mail.rs`).** Queries `postconf -h default_database_type` (`lmdb` on EL10+, `hash` on Debian/EL9), heals existing `virtual_mailbox_maps` / `virtual_alias_maps` via `postconf -e`, cleans both `.db` and `.lmdb` `sasl_passwd` maps on relay removal, resolves the system CA bundle dynamically, and configures `submission` unchrooted (`n`).

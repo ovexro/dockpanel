@@ -50,6 +50,32 @@ fn is_selinux_enabled_at(enforce_path: &Path) -> bool {
     enforce_path.exists()
 }
 
+/// Format a Docker bind mount `host:container[:opts]`, adding lowercase `z`
+/// (shared `container_file_t` label — never private uppercase `Z`) when
+/// SELinux is active. Merges cleanly into existing options (`:ro` -> `:ro,z`)
+/// and leaves specs that already declare `z` or `Z` untouched.
+pub fn format_docker_bind(host: &str, container_spec: &str) -> String {
+    format_docker_bind_for(host, container_spec, is_selinux_enabled())
+}
+
+fn format_docker_bind_for(host: &str, container_spec: &str, selinux_enabled: bool) -> String {
+    if !selinux_enabled {
+        return format!("{host}:{container_spec}");
+    }
+    if let Some((target, opts)) = container_spec.split_once(':') {
+        let has_label = opts.split(',').any(|o| o == "z" || o == "Z");
+        if has_label {
+            format!("{host}:{container_spec}")
+        } else if opts.is_empty() {
+            format!("{host}:{target}:z")
+        } else {
+            format!("{host}:{target}:{opts},z")
+        }
+    } else {
+        format!("{host}:{container_spec}:z")
+    }
+}
+
 /// Async SELinux check combining the fast `/sys/fs/selinux/enforce` probe with
 /// a `selinuxenabled` binary fallback.
 async fn selinux_active() -> bool {
@@ -443,6 +469,16 @@ mod tests {
         assert!(!is_valid_ini_filename("99-msmtp.conf"));
         assert!(!is_valid_ini_filename("99-msmtp.ini;rm -rf /"));
         assert!(!is_valid_ini_filename("99-msmtp.ini\n"));
+    }
+
+    #[test]
+    fn format_docker_bind_merges_shared_z_option_cleanly() {
+        assert_eq!(format_docker_bind_for("/h", "/data", false), "/h:/data");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro", false), "/h:/data:ro");
+        assert_eq!(format_docker_bind_for("/h", "/data", true), "/h:/data:z");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro", true), "/h:/data:ro,z");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro,z", true), "/h:/data:ro,z");
+        assert_eq!(format_docker_bind_for("/h", "/data:Z", true), "/h:/data:Z");
     }
 
     #[test]

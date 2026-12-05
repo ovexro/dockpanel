@@ -461,7 +461,9 @@ fw_reload() {
 # there is no breadcrumb to follow, which is why this must be set up front.
 configure_selinux() {
     command -v getenforce &> /dev/null || return 0
-    [ "$(getenforce 2>/dev/null)" = "Enforcing" ] || return 0
+    local selinux_mode
+    selinux_mode="$(getenforce 2>/dev/null || true)"
+    [ "$selinux_mode" = "Enforcing" ] || [ "$selinux_mode" = "Permissive" ] || return 0
 
     header "SELinux"
     if command -v setsebool &> /dev/null && \
@@ -470,9 +472,64 @@ configure_selinux() {
         log "SELinux: nginx may now proxy to the API and to site backends"
         svc_ok "SELinux policy"
     else
-        warn "SELinux is Enforcing and httpd_can_network_connect could not be set —"
+        warn "SELinux is $selinux_mode and httpd_can_network_connect could not be set —"
         warn "the panel will answer 502 until you run: setsebool -P httpd_can_network_connect on"
         svc_fail "SELinux policy"
+    fi
+
+    # Best-effort install of semanage and checkmodule on RPM hosts so persistent
+    # fcontexts and the dockpanel-agent policy module can be applied even on
+    # minimal cloud images. Non-fatal if offline or packages are unavailable.
+    if ! command -v semanage &> /dev/null || ! command -v checkmodule &> /dev/null; then
+        if [ "${PKG_MGR:-}" = "dnf" ] || [ "${PKG_MGR:-}" = "yum" ]; then
+            run "Installing SELinux policy tools" pkg_install policycoreutils-python-utils checkpolicy || true
+        fi
+    fi
+
+    mkdir -p /run/dockpanel /var/lib/dockpanel/apps
+
+    if command -v semanage &> /dev/null; then
+        semanage fcontext -a -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
+    fi
+
+    if command -v restorecon &> /dev/null; then
+        restorecon -RF /run/dockpanel 2>/dev/null || true
+        restorecon -RF /var/lib/dockpanel/apps 2>/dev/null || true
+    fi
+
+    if command -v checkmodule &> /dev/null \
+       && command -v semodule_package &> /dev/null \
+       && command -v semodule &> /dev/null; then
+        if (
+            se_tmp=$(mktemp -d) || exit 1
+            trap 'rm -rf "$se_tmp"' EXIT
+            cat > "$se_tmp/dockpanel-agent.te" << 'SELINUX_TE'
+module dockpanel-agent 1.0;
+
+require {
+    type httpd_t;
+    type unconfined_service_t;
+    type httpd_var_run_t;
+    class unix_stream_socket connectto;
+    class sock_file write;
+    class dir search;
+}
+
+allow httpd_t unconfined_service_t:unix_stream_socket connectto;
+allow httpd_t httpd_var_run_t:sock_file write;
+allow httpd_t httpd_var_run_t:dir search;
+SELINUX_TE
+            checkmodule -M -m -o "$se_tmp/dockpanel-agent.mod" "$se_tmp/dockpanel-agent.te" >/dev/null 2>&1 \
+                && semodule_package -o "$se_tmp/dockpanel-agent.pp" -m "$se_tmp/dockpanel-agent.mod" >/dev/null 2>&1 \
+                && semodule -i "$se_tmp/dockpanel-agent.pp" >/dev/null 2>&1
+        ); then
+            log "SELinux: installed dockpanel-agent socket policy module"
+        else
+            warn "SELinux: could not install dockpanel-agent policy module (non-fatal)"
+        fi
     fi
 }
 

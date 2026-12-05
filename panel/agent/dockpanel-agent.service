@@ -27,7 +27,7 @@ RuntimeDirectory=dockpanel
 RuntimeDirectoryPreserve=yes
 ExecStartPre=/bin/sh -c 'mkdir -p /run/dockpanel /var/lib/dockpanel/git'
 ExecStart=/usr/local/bin/dockpanel-agent
-ExecStartPost=/bin/sh -c 'sleep 1 && chgrp $(getent group www-data >/dev/null 2>&1 && echo www-data || echo nginx) /var/run/dockpanel/agent.sock 2>/dev/null; chmod 660 /var/run/dockpanel/agent.sock 2>/dev/null; true'
+ExecStartPost=/bin/sh -c 'sleep 1 && chgrp $(getent group www-data >/dev/null 2>&1 && echo www-data || echo nginx) /var/run/dockpanel/agent.sock 2>/dev/null; chmod 660 /var/run/dockpanel/agent.sock 2>/dev/null; command -v restorecon >/dev/null 2>&1 && restorecon /var/run/dockpanel/agent.sock 2>/dev/null; true'
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info

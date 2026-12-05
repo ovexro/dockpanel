@@ -336,6 +336,73 @@ elif command -v ufw &> /dev/null; then
     ufw allow ${AGENT_PORT}/tcp > /dev/null 2>&1 || true
 fi
 
+# Configure SELinux booleans, persistent file contexts, and the minimal
+# dockpanel-agent socket policy module when SELinux is active (Enforcing or
+# Permissive). No-op on non-SELinux hosts (Debian/Ubuntu or selinux=0).
+configure_selinux() {
+    command -v getenforce &> /dev/null || return 0
+    local selinux_mode
+    selinux_mode="$(getenforce 2>/dev/null || true)"
+    [ "$selinux_mode" = "Enforcing" ] || [ "$selinux_mode" = "Permissive" ] || return 0
+
+    if command -v setsebool &> /dev/null; then
+        setsebool -P httpd_can_network_connect on >/dev/null 2>&1 || true
+    fi
+
+    if ! command -v semanage &> /dev/null || ! command -v checkmodule &> /dev/null; then
+        if [ "${PKG_MGR:-}" = "dnf" ] || [ "${PKG_MGR:-}" = "yum" ]; then
+            pkg_install policycoreutils-python-utils checkpolicy || true
+        fi
+    fi
+
+    mkdir -p /run/dockpanel /var/www/acme /var/lib/dockpanel/apps
+    chmod 0755 /var/www/acme
+
+    if command -v semanage &> /dev/null; then
+        semanage fcontext -a -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_content_t '/var/www/acme(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_content_t '/var/www/acme(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
+    fi
+
+    if command -v restorecon &> /dev/null; then
+        restorecon -RF /run/dockpanel 2>/dev/null || true
+        restorecon -RF /var/www/acme 2>/dev/null || true
+        restorecon -RF /var/lib/dockpanel/apps 2>/dev/null || true
+    fi
+
+    if command -v checkmodule &> /dev/null \
+       && command -v semodule_package &> /dev/null \
+       && command -v semodule &> /dev/null; then
+        (
+            se_tmp=$(mktemp -d) || exit 1
+            trap 'rm -rf "$se_tmp"' EXIT
+            cat > "$se_tmp/dockpanel-agent.te" << 'SELINUX_TE'
+module dockpanel-agent 1.0;
+
+require {
+    type httpd_t;
+    type unconfined_service_t;
+    type httpd_var_run_t;
+    class unix_stream_socket connectto;
+    class sock_file write;
+    class dir search;
+}
+
+allow httpd_t unconfined_service_t:unix_stream_socket connectto;
+allow httpd_t httpd_var_run_t:sock_file write;
+allow httpd_t httpd_var_run_t:dir search;
+SELINUX_TE
+            checkmodule -M -m -o "$se_tmp/dockpanel-agent.mod" "$se_tmp/dockpanel-agent.te" >/dev/null 2>&1 \
+                && semodule_package -o "$se_tmp/dockpanel-agent.pp" -m "$se_tmp/dockpanel-agent.mod" >/dev/null 2>&1 \
+                && semodule -i "$se_tmp/dockpanel-agent.pp" >/dev/null 2>&1
+        ) || echo "  WARNING: could not install dockpanel-agent SELinux policy module (non-fatal)"
+    fi
+}
+configure_selinux
+
 # Start agent. "The command ran" is not the success condition — "the unit is
 # active" is. install_powerdns ended in `let _ = systemctl restart` and hid three
 # separate bugs behind that silence for two releases (lesson #45), so this

@@ -78,6 +78,7 @@ struct MailboxBackupRequest {
 }
 
 const VMAIL_DIR: &str = "/var/vmail";
+const ROUNDCUBE_CONTAINER_DB_DIR: &str = "/var/roundcube/db";
 const POSTFIX_VIRTUAL_DOMAINS: &str = "/etc/postfix/virtual_domains";
 const POSTFIX_VIRTUAL_MAILBOX: &str = "/etc/postfix/virtual_mailbox_maps";
 const POSTFIX_VIRTUAL_ALIAS: &str = "/etc/postfix/virtual_alias_maps";
@@ -1777,6 +1778,22 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     if let Err(e) = std::fs::create_dir_all(&webmail_db) {
         tracing::warn!("Could not create {webmail_db} for webmail: {e}");
     }
+    // Roundcube's Apache image runs httpd as uid/gid 33 (www-data), which needs
+    // write access to the SQLite database directory, and SELinux hosts require
+    // container_file_t labelling plus the shared :z bind option.
+    match safe_command("chown")
+        .args(["-R", "33:33", &webmail_db])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::warn!(
+            "Could not chown {webmail_db} to 33:33 for webmail: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("Could not chown {webmail_db} to 33:33 for webmail: {e}"),
+    }
+    crate::services::host_env::selinux_label_path(&webmail_db, "container_file_t").await;
 
     let panel_host = panel_server_name();
     let mut args: Vec<String> = vec![
@@ -1784,7 +1801,7 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
-        "-v".into(), format!("{webmail_db}:/var/roundcube/db"),
+        "-v".into(), crate::services::host_env::format_docker_bind(&webmail_db, ROUNDCUBE_CONTAINER_DB_DIR),
         "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{domain}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
         "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{domain}"),
