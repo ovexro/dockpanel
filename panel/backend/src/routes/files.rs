@@ -118,6 +118,17 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct DuplicateBody {
+    pub path: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct BulkTransferBody {
+    pub sources: Vec<String>,
+    pub target_dir: String,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -252,6 +263,109 @@ pub async fn rename_entry(
         .post(
             &agent_path,
             Some(serde_json::json!({ "from": body.from, "to": body.to })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/copy — { from, to }
+pub async fn copy_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RenameBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_safe_relative_path(&body.from) || !is_safe_relative_path(&body.to) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+
+    let agent_path = format!("/files/{}/copy", domain);
+    let result = agent
+        .post(
+            &agent_path,
+            Some(serde_json::json!({ "from": body.from, "to": body.to })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/duplicate — { path }
+pub async fn duplicate_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DuplicateBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_safe_relative_path(&body.path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+
+    let agent_path = format!("/files/{}/duplicate", domain);
+    let result = agent
+        .post(&agent_path, Some(serde_json::json!({ "path": body.path })))
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/bulk/copy — { sources, target_dir }
+pub async fn bulk_copy(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<BulkTransferBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    bulk_transfer(state, claims, id, body, "copy").await
+}
+
+/// POST /api/sites/{id}/files/bulk/move — { sources, target_dir }
+pub async fn bulk_move(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<BulkTransferBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    bulk_transfer(state, claims, id, body, "move").await
+}
+
+async fn bulk_transfer(
+    state: AppState,
+    claims: crate::auth::Claims,
+    id: Uuid,
+    body: BulkTransferBody,
+    verb: &str,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.sources.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "No source paths provided"));
+    }
+    if body.sources.len() > 500 {
+        return Err(err(StatusCode::BAD_REQUEST, "Cannot process more than 500 items at once"));
+    }
+    for s in &body.sources {
+        if !is_safe_relative_path(s) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid source path"));
+        }
+    }
+    if body.target_dir != "." && !is_safe_relative_path(&body.target_dir) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid target directory"));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!("/files/{domain}/bulk/{verb}");
+    let result = agent
+        .post(
+            &agent_path,
+            Some(serde_json::json!({
+                "sources": body.sources,
+                "target_dir": body.target_dir,
+            })),
         )
         .await
         .map_err(|e| agent_error("File manager", e))?;
