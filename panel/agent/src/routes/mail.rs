@@ -78,6 +78,7 @@ struct MailboxBackupRequest {
 }
 
 const VMAIL_DIR: &str = "/var/vmail";
+const ROUNDCUBE_CONTAINER_DB_DIR: &str = "/var/roundcube/db";
 const POSTFIX_VIRTUAL_DOMAINS: &str = "/etc/postfix/virtual_domains";
 const POSTFIX_VIRTUAL_MAILBOX: &str = "/etc/postfix/virtual_mailbox_maps";
 const POSTFIX_VIRTUAL_ALIAS: &str = "/etc/postfix/virtual_alias_maps";
@@ -256,6 +257,11 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
         ));
     }
 
+    // 1a. Ensure Postfix's runtime state directory exists with postfix:postfix
+    // ownership and restore SELinux contexts on EL10/RHEL before Postfix runs.
+    ensure_postfix_runtime_dir().await;
+    restore_mail_selinux_labels().await;
+
     // 2. Create vmail user (uid/gid 5000).
     // groupadd/useradd write /etc/passwd, /etc/shadow, /etc/group — all too
     // sensitive to put in the agent's ReadWritePaths. Run unsandboxed via
@@ -288,18 +294,21 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
     tokio::fs::create_dir_all("/etc/dockpanel/mail").await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create mail config dir: {e}")))?;
 
-    // 4. Write Postfix main.cf additions for virtual mailbox hosting
+    // 4. Write Postfix main.cf additions for virtual mailbox hosting.
+    // EL10 removed Berkeley DB (`hash:`) from Postfix in favour of `lmdb:`;
+    // query Postfix's own `default_database_type` rather than assuming `hash:`.
+    let map_type = postfix_map_type().await;
     let postfix_config = format!(r#"
 # DockPanel mail configuration
 virtual_mailbox_domains = /etc/postfix/virtual_domains
-virtual_mailbox_maps = hash:/etc/postfix/virtual_mailbox_maps
+virtual_mailbox_maps = {map_type}:{POSTFIX_VIRTUAL_MAILBOX}
 # Nothing is delivered by the local transport. mydestination defaults to
 # include $myhostname, and when the panel host is also a hosted mail domain
 # that default silently outranks virtual_mailbox_domains: mail for a real
 # mailbox is handed to `local`, which has no such Unix user, and bounces
 # "unknown user". A virtual-mailbox host must claim nothing but localhost.
 mydestination = localhost
-virtual_alias_maps = hash:/etc/postfix/virtual_alias_maps
+virtual_alias_maps = {map_type}:{POSTFIX_VIRTUAL_ALIAS}
 virtual_mailbox_base = /var/vmail
 virtual_uid_maps = static:5000
 virtual_gid_maps = static:5000
@@ -349,6 +358,22 @@ non_smtpd_milters = {OPENDKIM_MILTER}
     // second one leaves Postfix warning "overriding earlier entry" on every
     // single postconf invocation. Correct behaviour, permanent noise.
     let _ = safe_command("postconf").arg("inet_interfaces=all").output().await;
+    // Heal existing installs whose main.cf already has the write-once block
+    // with a stale map type (e.g. `hash:` on an EL10 LMDB Postfix).
+    let _ = safe_command("postconf")
+        .args([
+            "-e",
+            &format!("virtual_mailbox_maps={map_type}:{POSTFIX_VIRTUAL_MAILBOX}"),
+        ])
+        .output()
+        .await;
+    let _ = safe_command("postconf")
+        .args([
+            "-e",
+            &format!("virtual_alias_maps={map_type}:{POSTFIX_VIRTUAL_ALIAS}"),
+        ])
+        .output()
+        .await;
 
     // 4b. HELO name. Left unset, Postfix uses the short OS hostname, which
     // receivers score heavily against: on a stock cloud image the delivered
@@ -371,20 +396,13 @@ non_smtpd_milters = {OPENDKIM_MILTER}
         let _ = safe_command("postconf").arg(format!("smtpd_tls_key_file={key}")).output().await;
     }
 
-    // 5. Enable submission port (587) in master.cf.
-    // Test for an ACTIVE entry, not merely the string: the stock Ubuntu file
-    // ships the service commented out, and the old test matched that comment
-    // forever — so every re-run appended another live block and Postfix warned
-    // "duplicate master.cf entry for service submission". Since a failed
-    // install is retried by hand, re-running was the normal case.
+    // 5. Enable submission (587) and SMTPS (465) services in master.cf.
+    // Both guards match the exact first whitespace token of active (non-comment)
+    // lines so an active `submissions` service never masks a missing `submission`
+    // entry, and both missing blocks are appended into a single buffer before writing.
     let master_cf = tokio::fs::read_to_string("/etc/postfix/master.cf").await.unwrap_or_default();
-    let has_active_submission = master_cf.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#') && t.starts_with("submission") && t.contains("inet")
-    });
-    if !has_active_submission {
-        let submission_config = "\nsubmission inet n - y - - smtpd\n  -o syslog_name=postfix/submission\n  -o smtpd_tls_security_level=encrypt\n  -o smtpd_sasl_auth_enable=yes\n  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n";
-        let new_master = format!("{master_cf}\n{submission_config}");
+    let (new_master, master_changed) = ensure_submission_and_submissions_master_cf(&master_cf);
+    if master_changed {
         write_file_atomic("/etc/postfix/master.cf", &new_master).await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write master.cf: {e}")))?;
     }
@@ -559,6 +577,10 @@ service auth {{
     // stale socket to clean up. All three went away with the chroot coupling
     // — see write_opendkim_config.
 
+    // Re-apply SELinux labels after all Postfix/Dovecot configs and map files
+    // have been written, before starting the daemons.
+    restore_mail_selinux_labels().await;
+
     // 9. Enable and start services
     if let Ok(out) = safe_command("systemctl").args(["enable", "postfix", "dovecot", "opendkim"]).output().await {
         if !out.status.success() {
@@ -700,75 +722,60 @@ async fn dovecot_password_schemes() -> Vec<String> {
         .collect()
 }
 
-/// Give `/var/vmail` the SELinux type Dovecot is allowed to write.
-///
-/// **This is the one that silently ate every message.** `/var/vmail` is created
-/// by this installer, so it inherits `var_t` from `/var`. Dovecot's delivery
-/// process runs as `dovecot_t`, which the shipped policy permits to write
-/// `mail_spool_t` and not `var_t` — so LMTP fails `mkdir(.../cur)` with
-/// "Permission denied" on a directory whose UNIX ownership is `vmail:vmail`
-/// and mode 0755. Every message is `deferred`, retried, and never delivered,
-/// while `postfix` and `dovecot` are both active and the panel calls the mail
-/// server healthy (measured on Rocky 9.8, s268; settled with `setenforce 0`
-/// per #94a rather than by reading logs).
-///
-/// A no-op where SELinux is not enforcing, which is why it is safe to call on
-/// every distro rather than behind an RPM branch (#94d): `selinuxenabled`
-/// exits non-zero on Debian and the function returns immediately.
-///
-/// `semanage` records the rule so it survives a filesystem relabel;
-/// `restorecon` applies it now. `policycoreutils-python-utils` carries
-/// `semanage` and is not installed by default on a minimal RHEL box, so it is
-/// pulled in first — but its absence is not fatal, because `chcon` still fixes
-/// the running system even when the durable rule cannot be written.
-async fn label_vmail_for_selinux() {
-    let enforcing = safe_command("selinuxenabled")
+/// Query Postfix for its default lookup table type (`lmdb` on EL10+, where
+/// Berkeley DB / `hash:` was removed; `hash` on Debian/Ubuntu and EL9).
+async fn postfix_map_type() -> &'static str {
+    let Ok(out) = safe_command("postconf")
+        .args(["-h", "default_database_type"])
         .output()
         .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !enforcing {
-        return;
+    else {
+        return "hash";
+    };
+    if !out.status.success() {
+        return "hash";
     }
+    parse_postfix_map_type(&String::from_utf8_lossy(&out.stdout))
+}
 
-    if safe_command("semanage").arg("--help").output().await.map(|o| !o.status.success()).unwrap_or(true) {
-        let _ = crate::services::pkg::install_available(&["policycoreutils-python-utils"]).await;
-    }
+fn parse_postfix_map_type(raw: &str) -> &'static str {
+    if raw.trim() == "lmdb" { "lmdb" } else { "hash" }
+}
 
-    let spec = format!("{VMAIL_DIR}(/.*)?");
-    let out = safe_command_unsandboxed("semanage", &[])
-        .args(["fcontext", "-a", "-t", "mail_spool_t", &spec])
+/// Ensure `/var/lib/postfix` exists and is owned by `postfix:postfix`.
+///
+/// Kept as a separate unsandboxed helper (no Rust `fs::` writes) so
+/// `ReadWritePaths` does not have to be widened for `/var/lib/postfix`.
+async fn ensure_postfix_runtime_dir() {
+    let _ = safe_command_unsandboxed("mkdir", &[])
+        .args(["-p", "/var/lib/postfix"])
         .output()
         .await;
-    match out {
-        Ok(o) if o.status.success() => tracing::info!("SELinux: {VMAIL_DIR} recorded as mail_spool_t"),
-        // Already recorded is the normal case on a re-install, not a failure.
-        Ok(o) => {
-            let e = String::from_utf8_lossy(&o.stderr);
-            if e.contains("already defined") {
-                tracing::info!("SELinux: {VMAIL_DIR} fcontext rule already present");
-            } else {
-                tracing::warn!("SELinux: could not record fcontext for {VMAIL_DIR}: {}", e.trim());
-            }
-        }
-        Err(e) => tracing::warn!("SELinux: semanage unavailable ({e}) — falling back to chcon"),
-    }
-
-    // Apply now. restorecon uses the rule above; chcon is the fallback when the
-    // rule could not be written, and is enough to make mail flow until a
-    // relabel. Without either, delivery fails silently.
-    let restored = safe_command("restorecon")
-        .args(["-R", VMAIL_DIR])
+    let _ = safe_command_unsandboxed("chown", &[])
+        .args(["-R", "postfix:postfix", "/var/lib/postfix"])
         .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !restored {
-        let _ = safe_command("chcon")
-            .args(["-R", "-t", "mail_spool_t", VMAIL_DIR])
-            .output()
-            .await;
-    }
+        .await;
+}
+
+/// Restore SELinux labels on the Postfix and Dovecot config/state trees.
+///
+/// No-op when SELinux is disabled.
+async fn restore_mail_selinux_labels() {
+    crate::services::host_env::selinux_restorecon(&[
+        "/etc/postfix",
+        "/var/spool/postfix",
+        "/var/lib/postfix",
+        "/etc/dovecot",
+    ])
+    .await;
+}
+
+/// Give `/var/vmail` the SELinux type Dovecot is allowed to write.
+///
+/// Delegates to [`crate::services::host_env::selinux_label_path`] so SELinux
+/// fcontext + `restorecon` + `chcon` fallback logic lives in one place.
+async fn label_vmail_for_selinux() {
+    crate::services::host_env::selinux_label_path(VMAIL_DIR, "mail_spool_t").await;
 }
 
 async fn is_service_active(name: &str) -> bool {
@@ -1624,7 +1631,7 @@ fn webmail_nginx_block(port: u16) -> String {
          \x20   proxy_redirect / /webmail/;\n\
          \x20   sub_filter '\"/?_task=' '\"/webmail/?_task=';\n\
          \x20   sub_filter_once off;\n\
-         \x20   sub_filter_types text/html application/json application/javascript text/javascript;\n\
+         \x20   sub_filter_types application/json application/javascript text/javascript;\n\
          \x20   proxy_read_timeout 300s;\n\
          \x20   client_max_body_size 25M;\n\
          \x20   # Roundcube's Elastic skin frames itself same-origin. The panel\n\
@@ -1761,6 +1768,22 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     if let Err(e) = std::fs::create_dir_all(&webmail_db) {
         tracing::warn!("Could not create {webmail_db} for webmail: {e}");
     }
+    // Roundcube's Apache image runs httpd as uid/gid 33 (www-data), which needs
+    // write access to the SQLite database directory, and SELinux hosts require
+    // container_file_t labelling plus the shared :z bind option.
+    match safe_command("chown")
+        .args(["-R", "33:33", &webmail_db])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::warn!(
+            "Could not chown {webmail_db} to 33:33 for webmail: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("Could not chown {webmail_db} to 33:33 for webmail: {e}"),
+    }
+    crate::services::host_env::selinux_label_path(&webmail_db, "container_file_t").await;
 
     let panel_host = panel_server_name();
     let mut args: Vec<String> = vec![
@@ -1768,7 +1791,7 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
-        "-v".into(), format!("{webmail_db}:/var/roundcube/db"),
+        "-v".into(), crate::services::host_env::format_docker_bind(&webmail_db, ROUNDCUBE_CONTAINER_DB_DIR),
         "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{domain}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
         "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{domain}"),
@@ -1915,8 +1938,10 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
         .filter(|l| !l.starts_with("relayhost") && !l.starts_with("smtp_sasl_") && !l.starts_with("smtp_tls_") && !l.contains("# DockPanel relay"))
         .collect::<Vec<_>>().join("\n");
 
+    let map_type = postfix_map_type().await;
+    let ca_bundle = crate::services::host_env::detect_ca_bundle();
     let relay_config = format!(
-        "\n# DockPanel relay configuration\nrelayhost = [{}]:{}\nsmtp_sasl_auth_enable = yes\nsmtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd\nsmtp_sasl_security_options = noanonymous\nsmtp_tls_security_level = encrypt\nsmtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt\n",
+        "\n# DockPanel relay configuration\nrelayhost = [{}]:{}\nsmtp_sasl_auth_enable = yes\nsmtp_sasl_password_maps = {map_type}:/etc/postfix/sasl_passwd\nsmtp_sasl_security_options = noanonymous\nsmtp_tls_security_level = encrypt\nsmtp_tls_CAfile = {ca_bundle}\n",
         body.host, body.port
     );
 
@@ -1954,6 +1979,7 @@ async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 
     let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd").await;
     let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd.db").await;
+    let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd.lmdb").await;
     let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
 
     Ok(ok("SMTP relay removed"))
@@ -2468,8 +2494,9 @@ async fn ensure_sender_login_enforcement(map_content: &str) {
     //
     // No `-e`: Postfix assumes it whenever a value is given (2.8 and later), as
     // the `inet_interfaces` / `myhostname` / TLS calls in `mail_install` do.
+    let map_type = postfix_map_type().await;
     let _ = safe_command("postconf")
-        .arg(format!("smtpd_sender_login_maps=hash:{POSTFIX_SENDER_LOGIN}"))
+        .arg(format!("smtpd_sender_login_maps={map_type}:{POSTFIX_SENDER_LOGIN}"))
         .output()
         .await;
     // NO `permit_mynetworks` in front of this, and that is the whole difference
@@ -2570,6 +2597,135 @@ async fn write_dovecot_users(content: &str) -> Result<(), String> {
     let _ = safe_command("chown").args(["root:dovecot", &tmp_path]).output().await;
     tokio::fs::rename(&tmp_path, DOVECOT_USERS).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Ensure Postfix `master.cf` contains active, unchrooted `submission` (587)
+/// and `465` (SMTPS / implicit TLS) services.
+///
+/// Matches the exact first whitespace token on non-comment lines so an active
+/// `submissions` entry never masks a missing `submission` entry (and vice
+/// versa). Uses numeric port `465` so Postfix binds SMTPS unconditionally even
+/// on distros whose `/etc/services` lacks a `submissions` alias (e.g. Ubuntu
+/// 20.04 / Debian 11), and omits `smtpd_tls_security_level=encrypt` alongside
+/// `smtpd_tls_wrappermode=yes`.
+fn ensure_submission_and_submissions_master_cf(master_cf: &str) -> (String, bool) {
+    let has_active_submission = master_cf.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && t.split_whitespace().next() == Some("submission")
+            && t.contains("inet")
+    });
+    let has_active_submissions = master_cf.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && matches!(
+                t.split_whitespace().next(),
+                Some("submissions" | "smtps" | "465")
+            )
+            && t.contains("inet")
+    });
+
+    let mut out = master_cf.to_string();
+    let mut changed = false;
+
+    if !has_active_submission {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        // Column 5 (chroot) = `n`: EL10/RHEL Postfix does not populate a
+        // chroot jail under /var/spool/postfix/etc, and unchrooted submission
+        // works identically on Debian/Ubuntu as well.
+        out.push_str(
+            "\nsubmission inet n - n - - smtpd\n  \
+             -o syslog_name=postfix/submission\n  \
+             -o smtpd_tls_security_level=encrypt\n  \
+             -o smtpd_sasl_auth_enable=yes\n  \
+             -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n",
+        );
+        changed = true;
+    }
+
+    if !has_active_submissions {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        // Numeric port 465 works unconditionally even when /etc/services lacks
+        // `submissions`. Wrappermode implies mandatory TLS from byte 0; do not
+        // combine it with smtpd_tls_security_level=encrypt.
+        out.push_str(
+            "\n465 inet n - n - - smtpd\n  \
+             -o syslog_name=postfix/submissions\n  \
+             -o smtpd_tls_wrappermode=yes\n  \
+             -o smtpd_sasl_auth_enable=yes\n  \
+             -o smtpd_reject_unlisted_recipient=no\n  \
+             -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n",
+        );
+        changed = true;
+    }
+
+    (out, changed)
+}
+
+/// Bring an existing DockPanel-managed Postfix installation up to date with
+/// active `submission` (587) and SMTPS (`465`) entries in `/etc/postfix/master.cf`.
+///
+/// Runs at agent startup so existing mail servers receive port 465 on upgrade
+/// without requiring a full reinstall. No-op when `/etc/postfix/master.cf` is
+/// absent, `/etc/postfix/main.cf` is not managed by DockPanel, or both services
+/// are already active. Validates with `postfix check` before reloading and
+/// restores the previous file if validation fails.
+pub async fn heal_postfix_submissions() {
+    let master_path = "/etc/postfix/master.cf";
+    if !Path::new(master_path).exists() {
+        return;
+    }
+    let managed = tokio::fs::read_to_string("/etc/postfix/main.cf")
+        .await
+        .map(|c| c.contains("DockPanel mail configuration"))
+        .unwrap_or(false);
+    if !managed {
+        return;
+    }
+    let Ok(current) = tokio::fs::read_to_string(master_path).await else {
+        return;
+    };
+    let (desired, changed) = ensure_submission_and_submissions_master_cf(&current);
+    if !changed {
+        return;
+    }
+    if let Err(e) = write_file_atomic(master_path, &desired).await {
+        tracing::warn!("Failed to heal {master_path} with SMTPS 465: {e}");
+        return;
+    }
+    // `postfix check` runs `postfix-script`, which verifies and creates runtime
+    // state directories under `/var/lib/postfix` — failing with EROFS inside the
+    // agent's `ProtectSystem=strict` mount namespace. Ensure the runtime dir and
+    // run validation unsandboxed so valid configs are never falsely rolled back.
+    ensure_postfix_runtime_dir().await;
+    match safe_command_unsandboxed("postfix", &[])
+        .arg("check")
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let _ = safe_command("systemctl")
+                .args(["reload", "postfix"])
+                .output()
+                .await;
+            tracing::info!("Healed {master_path} with active submission (587) and SMTPS (465)");
+        }
+        Ok(out) => {
+            let _ = write_file_atomic(master_path, &current).await;
+            tracing::warn!(
+                "postfix check rejected healed {master_path} ({}); restored previous file",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => {
+            let _ = write_file_atomic(master_path, &current).await;
+            tracing::warn!("postfix check unavailable ({e}); restored previous {master_path}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2811,6 +2967,80 @@ mod tests {
             assert!(!cols[1].contains(",,"), "empty owner in list: {line:?}");
         }
         assert!(!t.contains("@disabled.com"), "a disabled domain must get no row");
+    }
+
+    #[test]
+    fn postfix_map_type_detects_lmdb_and_defaults_to_hash() {
+        assert_eq!(parse_postfix_map_type("lmdb\n"), "lmdb");
+        assert_eq!(parse_postfix_map_type("  lmdb  "), "lmdb");
+        assert_eq!(parse_postfix_map_type("hash\n"), "hash");
+        assert_eq!(parse_postfix_map_type(""), "hash");
+        assert_eq!(parse_postfix_map_type("btree"), "hash");
+    }
+
+    #[test]
+    fn master_cf_enables_both_submission_and_465_from_commented_stock() {
+        let stock = "\
+smtp      inet  n       -       n       -       -       smtpd
+#submission inet n       -       y       -       -       smtpd
+#submissions inet n      -       y       -       -       smtpd
+";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(stock);
+        assert!(changed);
+        assert!(out.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(out.contains("\n465 inet n - n - - smtpd\n"));
+        assert!(out.contains("smtpd_tls_wrappermode=yes"));
+        assert!(out.contains("smtpd_reject_unlisted_recipient=no"));
+        // Wrappermode must never be paired with smtpd_tls_security_level=encrypt.
+        let smtps_section = out.split("\n465 inet n - n - - smtpd\n").nth(1).unwrap();
+        assert!(!smtps_section.contains("smtpd_tls_security_level=encrypt"));
+
+        // Second pass must be a byte-identical no-op.
+        let (out2, changed2) = ensure_submission_and_submissions_master_cf(&out);
+        assert!(!changed2);
+        assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn master_cf_active_submissions_does_not_mask_missing_submission() {
+        // Regression test for starts_with("submission") matching "submissions".
+        let only_submissions = "submissions inet n - n - - smtpd\n  -o smtpd_tls_wrappermode=yes\n";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(only_submissions);
+        assert!(changed);
+        assert!(out.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(!out.contains("\n465 inet"));
+
+        let only_smtps = "smtps inet n - n - - smtpd\n";
+        let (out_smtps, changed_smtps) = ensure_submission_and_submissions_master_cf(only_smtps);
+        assert!(changed_smtps);
+        assert!(out_smtps.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert!(!out_smtps.contains("\n465 inet"));
+
+        let only_465 = "465 inet n - n - - smtpd\n";
+        let (out_465, changed_465) = ensure_submission_and_submissions_master_cf(only_465);
+        assert!(changed_465);
+        assert!(out_465.contains("\nsubmission inet n - n - - smtpd\n"));
+        assert_eq!(out_465.matches("465 inet").count(), 1);
+    }
+
+    #[test]
+    fn master_cf_active_submission_appends_only_465() {
+        let only_587 = "submission inet n - n - - smtpd\n  -o smtpd_tls_security_level=encrypt\n";
+        let (out, changed) = ensure_submission_and_submissions_master_cf(only_587);
+        assert!(changed);
+        assert_eq!(out.matches("submission inet").count(), 1);
+        assert!(out.contains("\n465 inet n - n - - smtpd\n"));
+    }
+
+    #[test]
+    fn webmail_nginx_block_omits_redundant_text_html() {
+        let block = webmail_nginx_block(8888);
+        assert!(
+            block.contains(
+                "sub_filter_types application/json application/javascript text/javascript;"
+            )
+        );
+        assert!(!block.contains("sub_filter_types text/html"));
     }
 }
 
