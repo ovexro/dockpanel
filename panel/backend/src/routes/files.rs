@@ -118,6 +118,15 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct SearchQuery {
+    pub path: Option<String>,
+    pub q: Option<String>,
+    pub content: Option<bool>,
+    pub case_sensitive: Option<bool>,
+    pub limit: Option<usize>,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -283,6 +292,40 @@ pub async fn delete_entry(
     );
     let result = agent
         .delete(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// GET /api/sites/{id}/files/search?path=&q=&content=&case_sensitive=&limit=
+pub async fn search_files(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rel_path = q.path.as_deref().unwrap_or(".");
+    if rel_path != "." && !is_safe_relative_path(rel_path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let query = q.q.as_deref().unwrap_or("");
+    if query.len() > 256 {
+        return Err(err(StatusCode::BAD_REQUEST, "Search query too long"));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!(
+        "/files/{}/search?path={}&q={}&content={}&case_sensitive={}&limit={}",
+        domain,
+        urlencoding::encode(rel_path),
+        urlencoding::encode(query),
+        q.content.unwrap_or(false),
+        q.case_sensitive.unwrap_or(false),
+        q.limit.unwrap_or(100).clamp(1, 200)
+    );
+    let result = agent
+        .get(&agent_path)
         .await
         .map_err(|e| agent_error("File manager", e))?;
 
