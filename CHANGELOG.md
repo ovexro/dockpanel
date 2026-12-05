@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the file manager now acts on the folder it opened, not on a path it checked earlier
+
+The agent checked a file-manager path and opened it a moment later, so a site's own user who swapped a folder for a
+symlink in between could make the agent read or write outside the site. Every file-manager operation (list, read,
+download, write, upload, create, rename, delete) now walks from the site root without following symlinks and works on
+the folder it holds open. Symlinks inside a site keep working. Reported privately. Pin:
+`tests/file-manager-pinned-paths-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with

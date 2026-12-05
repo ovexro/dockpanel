@@ -110,7 +110,7 @@ else
   bad "download_file no longer streams — check what replaced tokio::fs::read"
 fi
 
-if has "$FILES_ROUTE" "tokio::fs::File::open(&safe)"; then
+if hasre "$FILES_ROUTE" 'tokio::fs::File::(open[(]&safe[)]|from_std)'; then
   ok "download_file opens the file for streaming rather than reading it eagerly"
 else
   bad "download_file no longer opens the file via tokio::fs::File — streaming path may be gone"
@@ -124,7 +124,8 @@ fi
 
 # The sibling function's own cap must be untouched — this pin suite is about
 # the DOWNLOAD path specifically, not about relaxing the text-editor guard.
-if bodyhasre "$FILES_SVC" "pub async fn read_file" '2 \* 1024 \* 1024'; then
+if hasre "$FILES_SVC" 'MAX_TEXT_BYTES: u64 = 2 \* 1024 \* 1024' \
+   && bodyhasre "$FILES_SVC" "pub async fn read_file" 'MAX_TEXT_BYTES'; then
   ok "read_file's own 2MB text-editor cap is still in place, untouched"
 else
   bad "read_file's 2MB cap is gone — unrelated regression"

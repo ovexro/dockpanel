@@ -119,7 +119,7 @@ fi
 CHILD=$(fnbody "$SVC" "resolve_safe_child")
 if [ -z "$CHILD" ]; then
   bad "A2 could not extract the resolver body — the arm measured nothing"
-elif has "$CHILD" 'resolved == canon_base|canon_base == resolved'; then
+elif has "$CHILD" 'resolved == canon_base|canon_base == resolved|resolved[.]path == resolved[.]root'; then
   ok "A2 it compares the resolved path against the root by IDENTITY, not containment"
 else
   bad "A2 the resolver does not compare resolved against the site root — containment alone lets '.' through"

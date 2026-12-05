@@ -51,7 +51,7 @@ async fn list_dir(
     let safe = files::resolve_safe_path(&domain, rel)
         .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    if !safe.is_dir() {
+    if !safe.path().is_dir() {
         return Err(err(StatusCode::BAD_REQUEST, "Not a directory"));
     }
 
@@ -208,12 +208,13 @@ async fn download_file(
     let safe = files::resolve_safe_path(&domain, rel)
         .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    if safe.is_dir() {
+    if safe.path().is_dir() {
         return Err(err(StatusCode::BAD_REQUEST, "Cannot download a directory"));
     }
 
-    let file = tokio::fs::File::open(&safe)
-        .await
+    let file = safe
+        .open_file()
+        .map(tokio::fs::File::from_std)
         .map_err(|_| err(StatusCode::NOT_FOUND, "File not found"))?;
     let len = file
         .metadata()
@@ -222,6 +223,7 @@ async fn download_file(
         .map_err(|_| err(StatusCode::NOT_FOUND, "File not found"))?;
 
     let filename = safe
+        .path()
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or("download");

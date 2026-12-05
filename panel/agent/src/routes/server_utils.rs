@@ -130,16 +130,11 @@ async fn file_upload(
     let full_path = file_svc::resolve_safe_path(&domain, &target_rel)
         .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    // Create parent directory (safe — path already validated)
-    if let Some(parent) = full_path.parent() {
-        tokio::fs::create_dir_all(parent).await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create directory: {e}")))?;
-    }
+    file_svc::upload_file(&full_path, &bytes)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
-    tokio::fs::write(&full_path, &bytes).await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write file: {e}")))?;
-
-    let path_str = full_path.to_string_lossy().to_string();
+    let path_str = full_path.path().to_string_lossy().to_string();
     tracing::info!("File uploaded: {} ({} bytes)", path_str, bytes.len());
     Ok(Json(serde_json::json!({ "ok": true, "path": path_str, "size": bytes.len() })))
 }

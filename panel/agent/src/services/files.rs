@@ -1,5 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 const WEBROOT: &str = "/var/www";
 
@@ -19,11 +25,114 @@ pub struct FileContent {
     pub modified: String,
 }
 
-/// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
+const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A path inside a site root, checked by [`resolve_within`], to be used only
+/// through handles.
+///
+/// The site's own user can write in the tree and can replace any folder with a
+/// symlink at any moment, so a checked path *string* proves nothing by the time
+/// root opens it. Every operation therefore walks from the site root one
+/// component at a time, refusing symlinks, and acts relative to the folder it
+/// holds open. The checked path is canonical, so an honest request never meets
+/// a symlink on the way: meeting one means the tree changed under us.
+#[derive(Debug)]
+pub struct SitePath {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+/// `name` inside the directory `dir` holds open, whatever that directory is
+/// called by now.
+fn at(dir: &File, name: impl AsRef<Path>) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Open a regular file without following a symlink and without blocking on a
+/// FIFO planted in its place.
+fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+impl SitePath {
+    pub fn new(base: &Path, relative_path: &str) -> Result<Self, String> {
+        let path = resolve_within(base, relative_path)?;
+        let root = base
+            .canonicalize()
+            .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+        Ok(Self { root, path })
+    }
+
+    /// For messages and status checks. Never open or modify through it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn names(&self) -> io::Result<Vec<&OsStr>> {
+        self.path
+            .strip_prefix(&self.root)
+            .map_err(|_| io::Error::other("path is outside the site root"))?
+            .components()
+            .map(|c| match c {
+                Component::Normal(name) => Ok(name),
+                _ => Err(io::Error::other("invalid path component")),
+            })
+            .collect()
+    }
+
+    fn walk(&self, names: &[&OsStr], create: bool) -> io::Result<File> {
+        let mut dir = open_dir_nofollow(&self.root)?;
+        for name in names {
+            let next = at(&dir, name);
+            if create {
+                match std::fs::create_dir(&next) {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                    _ => {}
+                }
+            }
+            dir = open_dir_nofollow(&next)?;
+        }
+        Ok(dir)
+    }
+
+    /// The path itself, held open as a directory.
+    fn open_dir(&self) -> io::Result<File> {
+        self.walk(&self.names()?, false)
+    }
+
+    /// The parent directory held open, and the final name within it.
+    fn open_parent(&self, create: bool) -> io::Result<(File, OsString)> {
+        let mut names = self.names()?;
+        let leaf = names
+            .pop()
+            .ok_or_else(|| io::Error::other("the site root itself"))?;
+        Ok((self.walk(&names, create)?, leaf.to_os_string()))
+    }
+
+    /// Open the file for reading.
+    pub fn open_file(&self) -> io::Result<File> {
+        let (dir, leaf) = self.open_parent(false)?;
+        open_regular(OpenOptions::new().read(true), &at(&dir, leaf))
+    }
+}
+
+/// Resolve a user-provided path to a safe path within /var/www/{domain}/.
 /// Prevents path traversal attacks.
-pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
-    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
-    resolve_within(&base, relative_path)
+pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<SitePath, String> {
+    SitePath::new(&PathBuf::from(format!("{WEBROOT}/{domain}")), relative_path)
 }
 
 /// Resolve a path that must name something INSIDE the site root — never the root itself.
@@ -37,13 +146,9 @@ pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, S
 ///
 /// So the read verbs keep using the permissive resolver and the destructive ones use this,
 /// which refuses the root and lets everything below it through unchanged.
-pub fn resolve_safe_child(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
-    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
-    let resolved = resolve_within(&base, relative_path)?;
-    let canon_base = base
-        .canonicalize()
-        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
-    if resolved == canon_base {
+pub fn resolve_safe_child(domain: &str, relative_path: &str) -> Result<SitePath, String> {
+    let resolved = resolve_safe_path(domain, relative_path)?;
+    if resolved.path == resolved.root {
         return Err("Refusing to operate on the site root itself".into());
     }
     Ok(resolved)
@@ -129,9 +234,13 @@ pub(crate) fn resolve_within(base: &Path, relative_path: &str) -> Result<PathBuf
 /// List directory contents.
 /// The `site_root` parameter is used to strip absolute paths to relative paths in the response.
 /// If `None`, paths are returned relative to the listed directory.
-pub async fn list_directory(path: &Path, site_root: Option<&Path>) -> Result<Vec<FileEntry>, String> {
+pub async fn list_directory(target: &SitePath, site_root: Option<&Path>) -> Result<Vec<FileEntry>, String> {
+    let path = target.path();
+    let dir = target
+        .open_dir()
+        .map_err(|e| format!("Cannot read directory: {e}"))?;
     let mut entries = Vec::new();
-    let mut reader = fs::read_dir(path)
+    let mut reader = fs::read_dir(at(&dir, "."))
         .await
         .map_err(|e| format!("Cannot read directory: {e}"))?;
 
@@ -184,18 +293,28 @@ pub async fn list_directory(path: &Path, site_root: Option<&Path>) -> Result<Vec
 }
 
 /// Read file content (text only, max 2MB).
-pub async fn read_file(path: &Path) -> Result<FileContent, String> {
-    let meta = fs::metadata(path)
-        .await
+pub async fn read_file(target: &SitePath) -> Result<FileContent, String> {
+    let file = target
+        .open_file()
+        .map_err(|e| format!("File not found: {e}"))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("File not found: {e}"))?;
 
-    if meta.len() > 2 * 1024 * 1024 {
+    if meta.len() > MAX_TEXT_BYTES {
         return Err("File too large (max 2MB)".into());
     }
 
-    let content = fs::read_to_string(path)
+    // Bounded read: the file can grow after the size check.
+    let mut content = String::new();
+    fs::File::from_std(file)
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_string(&mut content)
         .await
         .map_err(|_| "File is binary or not readable as text".to_string())?;
+    if content.len() as u64 > MAX_TEXT_BYTES {
+        return Err("File too large (max 2MB)".into());
+    }
 
     let modified = meta
         .modified()
@@ -214,86 +333,108 @@ pub async fn read_file(path: &Path) -> Result<FileContent, String> {
 }
 
 /// Write file content. Creates parent directories if needed.
-pub async fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("Failed to create directory: {e}"))?;
-        }
-    }
-    // Write atomically via a collision-free temp sibling in the same (validated)
-    // directory, then rename over the target. `with_extension("tmp")` would REPLACE
-    // the extension and could clobber a distinct real sibling (saving report.php
-    // would destroy an existing report.tmp). The UUID alone guarantees uniqueness, so
-    // keep the temp name a FIXED short length — embedding the real filename could push
-    // the component past NAME_MAX (255) for a long-but-valid basename -> ENAMETOOLONG
-    // on save. Clean up the temp on any failure so a failed write can't leak orphans.
-    let tmp = match path.parent() {
-        Some(parent) => parent.join(format!(".dptmp.{}", uuid::Uuid::new_v4())),
-        None => return Err("Invalid path".into()),
-    };
-    if let Err(e) = fs::write(&tmp, content).await {
-        let _ = fs::remove_file(&tmp).await;
+pub async fn write_file(target: &SitePath, content: &str) -> Result<(), String> {
+    let (dir, leaf) = target
+        .open_parent(true)
+        .map_err(|e| format!("Failed to create directory: {e}"))?;
+    // Write atomically via a collision-free temp sibling in the same held
+    // directory, then rename over the target. The temp name is a FIXED short
+    // length: embedding the real filename could push it past NAME_MAX, and
+    // replacing its extension could clobber a real sibling. Clean up on failure.
+    let tmp = at(&dir, format!(".dptmp.{}", uuid::Uuid::new_v4()));
+    let staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()));
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed to write: {e}"));
     }
-    if let Err(e) = fs::rename(&tmp, path).await {
-        let _ = fs::remove_file(&tmp).await;
+    if let Err(e) = std::fs::rename(&tmp, at(&dir, leaf)) {
+        let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed to finalize write: {e}"));
     }
     Ok(())
 }
 
+/// Write an uploaded file in place (an existing file keeps its owner and mode).
+pub async fn upload_file(target: &SitePath, bytes: &[u8]) -> Result<(), String> {
+    let (dir, leaf) = target
+        .open_parent(true)
+        .map_err(|e| format!("Failed to create directory: {e}"))?;
+    let file = open_regular(
+        OpenOptions::new().write(true).create(true).truncate(true),
+        &at(&dir, leaf),
+    )
+    .map_err(|e| format!("Failed to write file: {e}"))?;
+    let mut file = fs::File::from_std(file);
+    use tokio::io::AsyncWriteExt;
+    file.write_all(bytes)
+        .await
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to write file: {e}"))
+}
+
 /// Create a file or directory.
-pub async fn create_entry(path: &Path, is_dir: bool) -> Result<(), String> {
-    if path.exists() {
+pub async fn create_entry(target: &SitePath, is_dir: bool) -> Result<(), String> {
+    if target.path().exists() {
         return Err("Path already exists".into());
     }
+    let what = if is_dir { "directory" } else { "file" };
+    let fail = |e: io::Error| format!("Failed to create {what}: {e}");
+    let (dir, leaf) = target.open_parent(true).map_err(fail)?;
+    let new = at(&dir, leaf);
     if is_dir {
-        fs::create_dir_all(path)
-            .await
-            .map_err(|e| format!("Failed to create directory: {e}"))?;
+        std::fs::create_dir(new).map_err(fail)
     } else {
-        // Ensure parent exists
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await.ok();
-        }
-        fs::write(path, "")
-            .await
-            .map_err(|e| format!("Failed to create file: {e}"))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(new)
+            .map(drop)
+            .map_err(fail)
     }
-    Ok(())
 }
 
 /// Rename/move an entry.
-pub async fn rename_entry(from: &Path, to: &Path) -> Result<(), String> {
-    if !from.exists() {
+pub async fn rename_entry(from: &SitePath, to: &SitePath) -> Result<(), String> {
+    if !from.path().exists() {
         return Err("Source does not exist".into());
     }
-    if to.exists() {
+    if to.path().exists() {
         return Err("Destination already exists".into());
     }
-    fs::rename(from, to)
-        .await
-        .map_err(|e| format!("Rename failed: {e}"))?;
-    Ok(())
+    let fail = |e: io::Error| format!("Rename failed: {e}");
+    let (from_dir, from_leaf) = from.open_parent(false).map_err(fail)?;
+    let (to_dir, to_leaf) = to.open_parent(false).map_err(fail)?;
+    std::fs::rename(at(&from_dir, from_leaf), at(&to_dir, to_leaf)).map_err(fail)
 }
 
 /// Delete a file or directory.
-pub async fn delete_entry(path: &Path) -> Result<(), String> {
-    if !path.exists() {
+pub async fn delete_entry(target: &SitePath) -> Result<(), String> {
+    if !target.path().exists() {
         return Err("Path does not exist".into());
     }
-    if path.is_dir() {
-        fs::remove_dir_all(path)
+    let (dir, leaf) = target
+        .open_parent(false)
+        .map_err(|e| format!("Failed to delete: {e}"))?;
+    let victim = at(&dir, leaf);
+    // lstat: a symlink swapped in is removed as a link, never followed
+    // (`remove_dir_all` does not follow symlinks either).
+    let meta = std::fs::symlink_metadata(&victim).map_err(|e| format!("Failed to delete: {e}"))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(&victim)
             .await
             .map_err(|e| format!("Failed to delete directory: {e}"))?;
     } else {
-        fs::remove_file(path)
+        fs::remove_file(&victim)
             .await
             .map_err(|e| format!("Failed to delete file: {e}"))?;
     }
+    drop(dir);
     Ok(())
 }
 
@@ -375,9 +516,106 @@ mod tests {
     #[tokio::test]
     async fn write_file_handles_long_basename() {
         let base = tmpbase();
-        let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
+        let name = "a".repeat(230); // valid (<=255), long enough to overflow if embedded
+        let target = SitePath::new(&base, &name).unwrap();
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        assert_eq!(std::fs::read_to_string(base.join(name)).unwrap(), "hello");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A site with `d/f` inside, and an outside folder with its own `f`.
+    fn race_fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let top = tmpbase();
+        let (site, outside) = (top.join("site"), top.join("outside"));
+        std::fs::create_dir_all(site.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(site.join("d/f"), "inside").unwrap();
+        std::fs::write(outside.join("f"), "secret").unwrap();
+        (top, site, outside)
+    }
+
+    /// What the tenant does between the check and the use.
+    fn swap(site: &Path, outside: &Path) {
+        std::fs::rename(site.join("d"), site.join("held")).unwrap();
+        symlink(outside, site.join("d")).unwrap();
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    // Every verb, with the folder swapped for a symlink AFTER the check passed.
+    #[tokio::test]
+    async fn a_folder_swapped_after_the_check_is_never_followed() {
+        let (top, site, outside) = race_fixture();
+        let pin = |p: &str| SitePath::new(&site, p).unwrap();
+        std::fs::write(site.join("own"), "own").unwrap();
+        let (file, new, newdir, deep, dir, own, moved) = (
+            pin("d/f"), pin("d/new"), pin("d/newdir"), pin("d/a/b"), pin("d"), pin("own"), pin("d/moved"),
+        );
+        swap(&site, &outside);
+
+        assert!(read_file(&file).await.is_err());
+        assert!(file.open_file().is_err());
+        assert!(list_directory(&dir, None).await.is_err());
+        assert!(write_file(&file, "pwn").await.is_err());
+        assert!(write_file(&new, "pwn").await.is_err());
+        assert!(write_file(&deep, "pwn").await.is_err());
+        assert!(upload_file(&file, b"pwn").await.is_err());
+        assert!(upload_file(&new, b"pwn").await.is_err());
+        assert!(create_entry(&new, false).await.is_err());
+        assert!(create_entry(&newdir, true).await.is_err());
+        assert!(rename_entry(&own, &moved).await.is_err());
+        assert!(rename_entry(&file, &pin("stolen")).await.is_err());
+        assert!(delete_entry(&file).await.is_err());
+
+        assert_eq!(listing(&outside), ["f"]);
+        assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "secret");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    // The final name swapped for a symlink after the check.
+    #[tokio::test]
+    async fn a_file_swapped_after_the_check_is_never_followed() {
+        let (top, site, outside) = race_fixture();
+        let file = SitePath::new(&site, "d/f").unwrap();
+        std::fs::remove_file(site.join("d/f")).unwrap();
+        symlink(outside.join("f"), site.join("d/f")).unwrap();
+
+        assert!(read_file(&file).await.is_err());
+        assert!(upload_file(&file, b"pwn").await.is_err());
+        // Replace and delete act on the link itself.
+        write_file(&file, "new").await.unwrap();
+        assert_eq!(std::fs::read_to_string(site.join("d/f")).unwrap(), "new");
+        std::fs::remove_file(site.join("d/f")).unwrap();
+        symlink(&outside, site.join("d/f")).unwrap();
+        delete_entry(&file).await.unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "secret");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    // Ordinary use, including a legitimate in-site symlink folder.
+    #[tokio::test]
+    async fn every_verb_still_works_through_an_in_site_symlink() {
+        let (top, site, _) = race_fixture();
+        symlink(site.join("d"), site.join("current")).unwrap();
+        let pin = |p: &str| SitePath::new(&site, p).unwrap();
+
+        assert_eq!(read_file(&pin("current/f")).await.unwrap().content, "inside");
+        write_file(&pin("current/x/y"), "1").await.unwrap();
+        upload_file(&pin("current/up"), b"2").await.unwrap();
+        create_entry(&pin("current/dir"), true).await.unwrap();
+        create_entry(&pin("current/dir/empty"), false).await.unwrap();
+        rename_entry(&pin("current/up"), &pin("current/dir/up")).await.unwrap();
+        assert_eq!(list_directory(&pin("current/dir"), Some(&site)).await.unwrap()[1].path, "d/dir/up");
+        assert_eq!(list_directory(&pin("/"), Some(&site)).await.unwrap().len(), 2);
+        delete_entry(&pin("current/dir")).await.unwrap();
+        assert_eq!(listing(&site.join("d")), ["f", "x"]);
+        std::fs::remove_dir_all(&top).ok();
     }
 }
