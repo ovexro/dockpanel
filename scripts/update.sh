@@ -502,6 +502,12 @@ _dockpanel_stage="directories"
 log "Ensuring required directories exist..."
 mkdir -p /etc/dockpanel/ssl /var/run/dockpanel /var/backups/dockpanel
 mkdir -p /var/www/acme/.well-known/acme-challenge
+# SELinux: installs made before this line left acme as var_t, which nginx may not
+# read, so Let's Encrypt HTTP-01 failed. No-op where restorecon is absent.
+if command -v restorecon > /dev/null 2>&1; then
+    restorecon /var/www 2>/dev/null || true
+    restorecon -R /var/www/acme 2>/dev/null || true
+fi
 mkdir -p /var/lib/dockpanel/git
 # v2.244.0 gave the agent's dnf queries a private metadata cache; they use the
 # system cache now, so what is left there is only disk (hundreds of MB with EPEL).

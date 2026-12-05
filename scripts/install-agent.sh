@@ -180,6 +180,10 @@ echo "[3/7] Creating directories..."
 mkdir -p /etc/dockpanel/ssl
 mkdir -p /var/run/dockpanel
 mkdir -p /var/www
+# SELinux: a /var/www created here inherits var_t, which nginx may not read.
+if command -v restorecon > /dev/null 2>&1; then
+    restorecon /var/www 2>/dev/null || true
+fi
 mkdir -p /var/backups/dockpanel
 mkdir -p /var/lib/dockpanel/git
 

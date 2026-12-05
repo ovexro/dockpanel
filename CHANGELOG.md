@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a certificate could leave a PHP site answering 502
+
+The certificate re-render wrote the PHP socket the panel uses to name a version, not the one that exists on the
+host. A panel rebuild normally corrected it right away, but the unattended renewal skips that rebuild for a
+disabled site, and enabling the site again served the body as it was: 502 on the RHEL family, and on every
+distro without the site's own settings (WAF, rate limit, custom nginx). The agent now resolves the socket when it
+renders, and enabling a site (by hand, or when a bandwidth suspension lifts) rebuilds its vhost.
+
+### Fixed — Let's Encrypt failed on SELinux enforcing hosts
+
+On a minimal EL image the installer created `/var/www/acme` as `var_t`, which nginx may not read, so every
+HTTP-01 check was refused. The installer and `update.sh` now apply the policy's own labels. Pin:
+`tests/rpm-ssl-and-acme-pin-e2e.sh`.
+
 ### Added — parallel multi-PHP (8.1–8.5) on RPM distros via Remi SCL
 
 - **Remi SCL multi-PHP on RPM (`pkg.rs`, `php.rs`, `nginx.rs`, `service_installer.rs`, `Settings.tsx`):** On explicit admin installation of a PHP version not offered by the distro's own repos (or a second parallel version alongside system `php-fpm`), DockPanel configures Remi (`remi-release`, plus EPEL and CRB on EL9/EL10) and installs parallel `php{XY}-php-fpm` / `php{XY}-php-cli` + extensions with per-version sockets (`/var/opt/remi/php{XY}/run/php-fpm/www.sock`) and checked `nginx` socket ACLs. Native distro PHP installs never touch Remi. Failed fresh Remi installs roll back by removing the `remi-release` RPM package and cleaning leftover `.repo` files, and `remi_repo_installed()` checks both the RPM package and `remi-safe.repo` so retries recover cleanly.

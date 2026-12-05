@@ -258,6 +258,10 @@ async fn recover_from_suspension(pool: &PgPool, agent: &AgentHandle, site: &Traf
         return;
     }
 
+    // Same reason as the panel's own toggle: the parked body may have been
+    // re-rendered by a certificate renewal while the site was suspended.
+    crate::routes::ssl::rebuild_vhost_for_site(pool, agent, site.id).await;
+
     tracing::info!("Traffic accounting: auto-recovered {} ({reason})", site.domain);
     crate::services::activity::log_activity_system(
         pool,

@@ -3492,6 +3492,14 @@ pub async fn toggle_enabled(
         .await
         .map_err(|e| internal_error("toggle site", e))?;
 
+    // Enabling puts the parked vhost back as it was last written. A certificate
+    // renewed while the site was off re-rendered that body from the few fields
+    // the agent is given, and the unattended loops skip the rebuild for a
+    // disabled site: restore the row's full configuration now.
+    if enabled {
+        crate::routes::ssl::rebuild_vhost_for_site(&state.db, &agent, id).await;
+    }
+
     let action_label = if enabled { "enabled" } else { "disabled" };
     tracing::info!("Site {} {action_label}", site.domain);
     activity::log_activity(

@@ -714,6 +714,55 @@ fn is_safe_php_socket(socket: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c))
 }
 
+/// The PHP version named by the panel's wire form of a socket,
+/// `unix:/run/php/php{version}-fpm.sock`. `None` for any other shape, a
+/// per-site pool socket included.
+fn wire_php_version(socket: &str) -> Option<&str> {
+    let version = socket
+        .strip_prefix("unix:/run/php/php")?
+        .strip_suffix("-fpm.sock")?;
+    (!version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .then_some(version)
+}
+
+/// The `fastcgi_pass` unix socket an existing vhost already names.
+fn vhost_php_socket(vhost: &str) -> Option<String> {
+    vhost.lines().find_map(|line| {
+        let socket = line.trim().strip_prefix("fastcgi_pass ")?.strip_suffix(';')?.trim();
+        socket.starts_with("unix:").then(|| socket.to_string())
+    })
+}
+
+/// The PHP socket a re-render must name for `domain` on THIS box.
+///
+/// The panel sends the Debian-shaped path as a version carrier on every distro.
+/// `put_site` turns it into the real one; a writer that renders without going
+/// through `put_site` (every certificate path) has to ask here, or it publishes
+/// a socket that does not exist on RPM and drops the site's own pool elsewhere.
+///
+/// - wire form: the site's own pool if it exists, else the version's real socket
+/// - no socket at all (the caller derived its config from the vhost): the one the
+///   current vhost already names
+/// - anything else is passed through unchanged
+pub async fn live_php_socket(domain: &str, wire: Option<&str>) -> Option<String> {
+    let Some(wire) = wire else {
+        let (in_service, parked) = vhost_paths(domain);
+        let path = if std::path::Path::new(&parked).exists() { parked } else { in_service };
+        return vhost_php_socket(&tokio::fs::read_to_string(path).await.ok()?);
+    };
+    let Some(version) = wire_php_version(wire) else {
+        return Some(wire.to_string());
+    };
+    let pool = format!("/run/php/php{version}-fpm-{}.sock", domain.replace('.', "_"));
+    if std::path::Path::new(&pool).exists() {
+        return Some(format!("unix:{pool}"));
+    }
+    match crate::services::pkg::resolve_php_fpm_socket(version).await {
+        Some(real) => Some(format!("unix:{real}")),
+        None => Some(wire.to_string()),
+    }
+}
+
 /// Per-domain additions a Git Deploy keeps across every re-render of its vhost
 /// (#132): extra nginx directives and an upload limit.
 ///
@@ -1332,6 +1381,26 @@ fn prune_vhost_backups(dir: &std::path::Path) {
     names.sort();
     for old in &names[..names.len() - VHOST_BACKUP_KEEP] {
         std::fs::remove_file(dir.join(old)).ok();
+    }
+}
+
+#[cfg(test)]
+mod php_socket_tests {
+    use super::{vhost_php_socket, wire_php_version};
+
+    #[test]
+    fn only_the_wire_form_carries_a_version() {
+        assert_eq!(wire_php_version("unix:/run/php/php8.4-fpm.sock"), Some("8.4"));
+        assert_eq!(wire_php_version("unix:/run/php/php8.4-fpm-a_example_test.sock"), None);
+        assert_eq!(wire_php_version("unix:/run/php-fpm/www.sock"), None);
+        assert_eq!(wire_php_version("unix:/var/opt/remi/php83/run/php-fpm/www.sock"), None);
+    }
+
+    #[test]
+    fn the_current_socket_is_read_from_the_vhost() {
+        let vhost = "server {\n    # fastcgi_pass unix:/old.sock;\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php-fpm/www.sock;\n    }\n}\n";
+        assert_eq!(vhost_php_socket(vhost).as_deref(), Some("unix:/run/php-fpm/www.sock"));
+        assert_eq!(vhost_php_socket("location / { proxy_pass http://127.0.0.1:80; }"), None);
     }
 }
 

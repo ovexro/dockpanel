@@ -1149,11 +1149,18 @@ pub(crate) async fn enable_ssl_for_site_locked(
     domain: &str,
     site_config: &SiteConfig,
 ) -> Result<crate::services::wordpress::CanonicalUrlOutcome, String> {
-    let ssl_config = SiteConfig {
+    // The caller's socket is the panel's version carrier, not a path on this box.
+    let php_socket = if site_config.runtime == "php" {
+        nginx::live_php_socket(domain, site_config.php_socket.as_deref()).await
+    } else {
+        site_config.php_socket.clone()
+    };
+
+    let mut ssl_config = SiteConfig {
         runtime: site_config.runtime.clone(),
         root: site_config.root.clone(),
         proxy_port: site_config.proxy_port,
-        php_socket: site_config.php_socket.clone(),
+        php_socket,
         ssl: Some(true),
         ssl_cert: Some(format!("{SSL_DIR}/{domain}/fullchain.pem")),
         ssl_key: Some(format!("{SSL_DIR}/{domain}/privkey.pem")),
@@ -1210,7 +1217,10 @@ pub(crate) async fn enable_ssl_for_site_locked(
 
     if !test_result.success {
         // Rollback — write non-SSL config
-        let fallback = nginx::render_site_config(templates, domain, site_config)
+        ssl_config.ssl = site_config.ssl;
+        ssl_config.ssl_cert = site_config.ssl_cert.clone();
+        ssl_config.ssl_key = site_config.ssl_key.clone();
+        let fallback = nginx::render_site_config(templates, domain, &ssl_config)
             .map_err(|e| format!("Rollback render error: {e}"))?;
         tokio::fs::write(&config_path, &fallback).await.ok();
         nginx::reload().await.ok();

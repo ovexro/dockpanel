@@ -782,6 +782,16 @@ install_node() {
 }
 
 # ── Directories ──────────────────────────────────────────────────────────
+# SELinux: a minimal EL image has no /var/www, so `mkdir` here creates it (and
+# acme) as var_t, which nginx may not read: every Let's Encrypt HTTP-01 check
+# failed. The distro policy already names the right types; apply them. No-op
+# where restorecon is absent.
+label_web_root() {
+    command -v restorecon > /dev/null 2>&1 || return 0
+    restorecon /var/www 2>/dev/null || true
+    restorecon -R /var/www/acme 2>/dev/null || true
+}
+
 create_directories() {
     header "Creating Directories"
 
@@ -790,6 +800,7 @@ create_directories() {
     mkdir -p /etc/dockpanel/ssl
     mkdir -p /var/backups/dockpanel
     mkdir -p /var/www/acme
+    label_web_root
 
     # Ensure socket directory persists across tmpfiles cleanup/reboot
     echo "d /run/dockpanel 0755 root root -" > /etc/tmpfiles.d/dockpanel.conf
