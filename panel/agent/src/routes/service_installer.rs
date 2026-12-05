@@ -233,6 +233,8 @@ async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
     // The UNIT name is a separate translation from the PACKAGE name — on the
     // RHEL family the package set is unversioned and so is the unit, so
     // enabling `php8.3-fpm` there would enable nothing at all.
+    crate::routes::php::write_php_security_ini().await;
+
     let unit = pkg::service_name(&format!("php{version}-fpm")).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", &unit]).output()).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["start", &unit]).output()).await;

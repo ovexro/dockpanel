@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — hide Nginx and PHP version headers by default
+
+- **Global Nginx hardening drop-in (`services/nginx.rs`, `main.rs`, `setup.sh`, `update.sh`).** Writes `/etc/nginx/conf.d/00-dockpanel-hardening.conf` (`server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, `proxy_hide_header X-Powered-By;`) at agent startup (with `nginx -t` rollback) and during install/update, and adds matching directives to site, webmail, panel frontend, and website Nginx configs.
+- **PHP `expose_php = Off` drop-in (`routes/php.rs`, `routes/service_installer.rs`, `setup.sh`, `update.sh`).** Writes `99-dockpanel-security.ini` unsandboxed across Debian (`/etc/php/*`), system RPM (`/etc/php.d`), and Remi SCL (`/etc/opt/remi/php*/php.d`) ini directories (gated on `php.ini` existence). Pin: `tests/nginx-php-version-hardening-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with

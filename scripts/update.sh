@@ -1060,6 +1060,24 @@ CATCHEOF
     fi
 fi
 
+# ── Global nginx version-disclosure hardening drop-in ────────────────────
+HARDEN_CONF=/etc/nginx/conf.d/00-dockpanel-hardening.conf
+if [ ! -f "$HARDEN_CONF" ] && [ -d /etc/nginx/conf.d ]; then
+    cat > "$HARDEN_CONF" << 'HARDENEOF'
+# Managed by DockPanel — hide server and runtime version headers
+server_tokens off;
+fastcgi_hide_header X-Powered-By;
+proxy_hide_header X-Powered-By;
+HARDENEOF
+    if nginx -t > /dev/null 2>&1; then
+        log "Added global nginx version-disclosure hardening ($HARDEN_CONF)"
+        NGINX_NEEDS_RELOAD=1
+    else
+        rm -f "$HARDEN_CONF"
+        log "WARN: nginx hardening drop-in rejected by nginx -t — skipped"
+    fi
+fi
+
 if [ "$NGINX_NEEDS_RELOAD" = "1" ] || [ "$NGINX_NEEDS_RESTART" = "1" ]; then
     if nginx -t > /dev/null 2>&1; then
         if [ "$NGINX_NEEDS_RESTART" = "1" ]; then
@@ -1086,6 +1104,34 @@ fi
 # (`routes::mail::{webmail_nginx_block, heal_webmail_nginx}`) and reconciles the
 # file at startup, which this script triggers when it restarts the agent.
 # Do not reintroduce a copy of the fragment here; one writer is the fix.
+
+# ── PHP version-disclosure hardening (expose_php = Off) ──────────────────
+PHP_SEC_INI_CONTENT=$'; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n'
+PHP_SEC_CHANGED=0
+for php_conf_dir in /etc/php/*/fpm/conf.d /etc/php/*/cli/conf.d /etc/opt/remi/php*/php.d; do
+    [ -d "$php_conf_dir" ] && [ -f "$(dirname "$php_conf_dir")/php.ini" ] || continue
+    target="${php_conf_dir}/99-dockpanel-security.ini"
+    if [ ! -f "$target" ] || [ "$(cat "$target" 2>/dev/null)" != "$(printf '%s' "$PHP_SEC_INI_CONTENT")" ]; then
+        printf '%s' "$PHP_SEC_INI_CONTENT" > "$target"
+        chmod 644 "$target"
+        PHP_SEC_CHANGED=1
+    fi
+done
+if [ -f /etc/php.ini ] && [ -d /etc/php.d ]; then
+    target="/etc/php.d/99-dockpanel-security.ini"
+    if [ ! -f "$target" ] || [ "$(cat "$target" 2>/dev/null)" != "$(printf '%s' "$PHP_SEC_INI_CONTENT")" ]; then
+        printf '%s' "$PHP_SEC_INI_CONTENT" > "$target"
+        chmod 644 "$target"
+        PHP_SEC_CHANGED=1
+    fi
+fi
+if [ "$PHP_SEC_CHANGED" = "1" ]; then
+    log "Applied PHP expose_php = Off drop-in (99-dockpanel-security.ini)"
+    while IFS= read -r fpm_unit; do
+        [ -n "$fpm_unit" ] || continue
+        systemctl reload "$fpm_unit" > /dev/null 2>&1 || systemctl restart "$fpm_unit" > /dev/null 2>&1 || true
+    done < <(systemctl list-units --type=service --state=running --no-legend 'php*-fpm*' 2>/dev/null | awk '{print $1}')
+fi
 
 # Ensure BASE_URL is set in api.env for CORS.
 # The test MUST stay anchored to the start of the line. An unanchored substring

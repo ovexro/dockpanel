@@ -1621,6 +1621,7 @@ fn webmail_nginx_block(port: u16) -> String {
          \x20   proxy_set_header X-Forwarded-Proto $scheme;\n\
          \x20   proxy_set_header X-Forwarded-Host $host;\n\
          \x20   proxy_set_header Accept-Encoding \"\";\n\
+         \x20   proxy_hide_header X-Powered-By;\n\
          \x20   proxy_redirect / /webmail/;\n\
          \x20   sub_filter '\"/?_task=' '\"/webmail/?_task=';\n\
          \x20   sub_filter_once off;\n\
