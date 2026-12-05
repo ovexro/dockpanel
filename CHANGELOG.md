@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — only an administrator's site can have a deploy script
+
+The agent runs a site's deploy script as root, and any panel account that owns a site could set one, so a regular
+account could read root-only files and use Docker from a deploy. Saving a deploy script is now refused unless the
+site's owner is an administrator, and a deployment (manual or webhook) skips a script that was saved earlier on a
+site whose owner is not one, and says so in the deploy log. Cloning, pulling and atomic releases are unchanged for
+everyone. Pin: `tests/deploy-script-admin-only-pin-e2e.sh`.
+
 ### Fixed — the file manager now acts on the folder it opened, not on a path it checked earlier
 
 The agent checked a file-manager path and opened it a moment later, so a site's own user who swapped a folder for a

@@ -79,6 +79,27 @@ async fn get_site(state: &AppState, site_id: Uuid, claims: &Claims) -> Result<St
     crate::helpers::site_domain_for_caller(state, site_id, claims).await
 }
 
+/// Whether the site's OWNER is an administrator. Fails closed: a lookup error is "no".
+///
+/// A deploy script runs as root on the host (git and the script share one
+/// privileged agent call), so it is only as trustworthy as the person who owns
+/// the site. A regular account can own sites and could otherwise set a script
+/// that reads root-only files or drives Docker. Keyed on the OWNER, not the
+/// caller, so an administrator editing someone else's site cannot create a
+/// script that the owner's own account then runs, and so the webhook path
+/// (which has no caller) gets the same answer as a manual deploy.
+async fn site_owner_is_admin(db: &sqlx::PgPool, site_id: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT u.role = 'admin' FROM sites s JOIN users u ON u.id = s.user_id WHERE s.id = $1",
+    )
+    .bind(site_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// GET /api/sites/{id}/deploy — Get deploy config.
 pub async fn get_config(
     State(state): State<AppState>,
@@ -124,6 +145,12 @@ pub async fn set_config(
     let branch = body.branch.as_deref().unwrap_or("main");
     let deploy_script = body.deploy_script.as_deref().unwrap_or("");
     if !deploy_script.is_empty() {
+        if !site_owner_is_admin(&state.db, id).await {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "Deploy scripts run as root, so only sites owned by an administrator can have one",
+            ));
+        }
         is_safe_shell_command(deploy_script)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     }
@@ -480,13 +507,25 @@ async fn execute_deploy(
     ).await;
     tracing::info!("Pre-deploy backup requested for {domain}");
 
+    // A script saved before this rule existed (or by an owner who has since been
+    // demoted) must not run as root either: the check at save time is not enough.
+    let script_blocked = !config.deploy_script.is_empty() && !site_owner_is_admin(db, site_id).await;
+    let deploy_script: Option<&String> = if config.deploy_script.is_empty() || script_blocked {
+        None
+    } else {
+        Some(&config.deploy_script)
+    };
+    if script_blocked {
+        tracing::warn!("Deploy script for {domain} skipped: the site is not owned by an administrator");
+    }
+
     // Choose atomic or standard deploy path
     let result = if config.atomic_deploy {
         let agent_body = serde_json::json!({
             "domain": domain,
             "repo_url": config.repo_url,
             "branch": config.branch,
-            "deploy_script": if config.deploy_script.is_empty() { None } else { Some(&config.deploy_script) },
+            "deploy_script": deploy_script,
             "key_path": config.deploy_key_path,
             "keep_releases": config.keep_releases,
         });
@@ -499,7 +538,7 @@ async fn execute_deploy(
             "domain": domain,
             "repo_url": config.repo_url,
             "branch": config.branch,
-            "deploy_script": if config.deploy_script.is_empty() { None } else { Some(&config.deploy_script) },
+            "deploy_script": deploy_script,
             "key_path": config.deploy_key_path,
         });
         agent
@@ -509,7 +548,13 @@ async fn execute_deploy(
     };
 
     let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
-    let output = result.get("output").and_then(|v| v.as_str()).unwrap_or("");
+    let blocked_note = if script_blocked {
+        "==> Deploy script NOT run: scripts run as root, so only sites owned by an administrator may have one.\n"
+    } else {
+        ""
+    };
+    let output_owned = format!("{blocked_note}{}", result.get("output").and_then(|v| v.as_str()).unwrap_or(""));
+    let output = output_owned.as_str();
     let commit_hash = result.get("commit_hash").and_then(|v| v.as_str());
     let duration_ms = result.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
     let status = if success { "success" } else { "failed" };
