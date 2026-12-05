@@ -10,6 +10,23 @@ interface FileEntry {
   modified: string;
 }
 
+interface ArchiveEntry {
+  name: string;
+  size: number;
+  is_dir: boolean;
+  modified?: string;
+}
+
+function isArchiveFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tgz")
+  );
+}
+
 interface Site {
   id: string;
   domain: string;
@@ -53,6 +70,16 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Compress & inspect archives
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [compressSources, setCompressSources] = useState<string[] | null>(null);
+  const [compressName, setCompressName] = useState("archive.zip");
+  const [compressFormat, setCompressFormat] = useState<".zip" | ".tar.gz" | ".tar">(".zip");
+  const [compressing, setCompressing] = useState(false);
+  const [archiveMessage, setArchiveMessage] = useState("");
+  const [inspectTarget, setInspectTarget] = useState<string | null>(null);
+  const [inspectEntries, setInspectEntries] = useState<ArchiveEntry[]>([]);
+  const [inspecting, setInspecting] = useState(false);
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -71,6 +98,7 @@ export default function Files() {
         );
         setEntries(data);
         setCurrentPath(path);
+        setSelected(new Set());
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to load directory");
       } finally {
@@ -178,6 +206,70 @@ export default function Files() {
       loadDir(currentPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete");
+    }
+  };
+
+  const openCompressModal = (names: string[]) => {
+    if (names.length === 0) return;
+    const sources = names.map((n) =>
+      currentPath === "." ? n : `${currentPath}/${n}`
+    );
+    const stem = names.length === 1 ? names[0].replace(/\.[^.]+$/, "") || "archive" : "archive";
+    setCompressSources(sources);
+    setCompressFormat(".zip");
+    setCompressName(`${stem}.zip`);
+    setError("");
+  };
+
+  const handleCompressFormatChange = (fmt: ".zip" | ".tar.gz" | ".tar") => {
+    setCompressFormat(fmt);
+    const stripped = compressName.replace(/\.(tar\.gz|tgz|zip|tar)$/i, "");
+    setCompressName(`${stripped || "archive"}${fmt}`);
+  };
+
+  const handleCompress = async () => {
+    if (!compressSources || !compressName.trim() || compressing) return;
+    setCompressing(true);
+    setError("");
+    setArchiveMessage("");
+    try {
+      const res = await api.post<{ success: boolean; archive: string }>(
+        `/sites/${id}/files/compress`,
+        {
+          sources: compressSources,
+          archive_name: compressName.trim(),
+          target_dir: currentPath,
+        }
+      );
+      setArchiveMessage(`Created archive ${res.archive}`);
+      setCompressSources(null);
+      setSelected(new Set());
+      loadDir(currentPath);
+      setTimeout(() => setArchiveMessage(""), 4000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to create archive");
+    } finally {
+      setCompressing(false);
+    }
+  };
+
+  const handleInspectArchive = async (name: string) => {
+    const archivePath =
+      currentPath === "." ? name : `${currentPath}/${name}`;
+    setInspectTarget(name);
+    setInspectEntries([]);
+    setInspecting(true);
+    setError("");
+    try {
+      const data = await api.get<ArchiveEntry[]>(
+        `/sites/${id}/files/inspect?path=${encodeURIComponent(archivePath)}`
+      );
+      setInspectEntries(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to inspect archive");
+      setInspectTarget(null);
+    } finally {
+      setInspecting(false);
     }
   };
 
@@ -323,6 +415,15 @@ export default function Files() {
         </div>
       )}
 
+      {archiveMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{archiveMessage}</span>
+          <button onClick={() => setArchiveMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -334,6 +435,18 @@ export default function Files() {
             <table className="w-full">
               <thead>
                 <tr className="bg-dark-900 border-b border-dark-500">
+                  <th scope="col" className="px-4 py-3 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all to compress"
+                      checked={entries.length > 0 && selected.size === entries.length}
+                      onChange={() => {
+                        if (selected.size === entries.length) setSelected(new Set());
+                        else setSelected(new Set(entries.map((e) => e.name)));
+                      }}
+                      className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                    />
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3">
                     Name
                   </th>
@@ -343,7 +456,7 @@ export default function Files() {
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Modified
                   </th>
-                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
+                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-40">
                     Actions
                   </th>
                 </tr>
@@ -354,7 +467,7 @@ export default function Files() {
                     className="hover:bg-dark-700/30 transition-colors cursor-pointer"
                     onClick={goUp}
                   >
-                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={4}>
+                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={5}>
                       <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                       </svg>
@@ -364,7 +477,7 @@ export default function Files() {
                 )}
                 {entries.length === 0 && currentPath === "." && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
+                    <td colSpan={5} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
@@ -377,8 +490,24 @@ export default function Files() {
                   .map((entry) => (
                     <tr
                       key={entry.name}
-                      className="hover:bg-dark-700/30 transition-colors group"
+                      className={`hover:bg-dark-700/30 transition-colors group ${
+                        selected.has(entry.name) ? "bg-rust-500/10" : ""
+                      }`}
                     >
+                      <td className="px-4 py-3 w-10">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${entry.name}`}
+                          checked={selected.has(entry.name)}
+                          onChange={() => {
+                            const next = new Set(selected);
+                            if (next.has(entry.name)) next.delete(entry.name);
+                            else next.add(entry.name);
+                            setSelected(next);
+                          }}
+                          className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <button
                           onClick={() =>
@@ -408,6 +537,29 @@ export default function Files() {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {!entry.is_dir && isArchiveFile(entry.name) && (
+                            <button
+                              onClick={() => handleInspectArchive(entry.name)}
+                              className="p-1 text-dark-300 hover:text-accent-400 transition-colors"
+                              title="Inspect archive"
+                              aria-label="Inspect archive"
+                            >
+                              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z" />
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                              </svg>
+                            </button>
+                          )}
+                          <button
+                            onClick={() => openCompressModal([entry.name])}
+                            className="p-1 text-dark-300 hover:text-rust-400 transition-colors"
+                            title="Compress"
+                            aria-label="Compress"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" />
+                            </svg>
+                          </button>
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -614,6 +766,145 @@ export default function Files() {
                 Delete
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {selected.size > 0 && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-dark-800 border border-dark-500 rounded-xl shadow-2xl px-4 py-2.5 flex items-center gap-3">
+          <span className="text-xs font-mono font-medium text-dark-100">
+            {selected.size} selected
+          </span>
+          <button
+            onClick={() => openCompressModal(Array.from(selected))}
+            className="px-3 py-1.5 text-xs rounded-lg bg-rust-500 text-white font-medium hover:bg-rust-600 transition-colors"
+          >
+            Compress Selected
+          </button>
+          <button
+            onClick={() => setSelected(new Set())}
+            className="px-2.5 py-1 text-xs rounded-lg bg-dark-700 text-dark-200 hover:bg-dark-600 transition-colors"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
+      {/* Compress dialog */}
+      {compressSources && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-md dp-modal">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-2">
+              Compress {compressSources.length} Item{compressSources.length === 1 ? "" : "s"}
+            </h3>
+            <p className="text-xs text-dark-300 mb-4 font-mono truncate">
+              {compressSources.join(", ")}
+            </p>
+            <div className="flex gap-2 mb-4">
+              {([".zip", ".tar.gz", ".tar"] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => handleCompressFormatChange(fmt)}
+                  disabled={compressing}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-mono font-medium transition-colors ${
+                    compressFormat === fmt
+                      ? "bg-rust-500 text-white"
+                      : "bg-dark-700 text-dark-200 hover:bg-dark-600"
+                  }`}
+                >
+                  {fmt}
+                </button>
+              ))}
+            </div>
+            <label htmlFor="compress-name" className="block text-xs font-medium text-dark-200 mb-1.5">
+              Archive filename
+            </label>
+            <input
+              id="compress-name"
+              type="text"
+              value={compressName}
+              onChange={(e) => setCompressName(e.target.value)}
+              disabled={compressing}
+              className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500"
+              autoFocus
+              onKeyDown={(e) => e.key === "Enter" && handleCompress()}
+            />
+            <div className="flex justify-end gap-2 mt-4">
+              <button
+                onClick={() => setCompressSources(null)}
+                disabled={compressing}
+                className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCompress}
+                disabled={compressing || !compressName.trim()}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {compressing ? "Compressing..." : "Compress"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Inspect archive modal */}
+      {inspectTarget && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-2xl dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                  Archive Contents
+                </h3>
+                <p className="text-sm font-mono text-dark-100 mt-1">{inspectTarget}</p>
+              </div>
+              <button
+                onClick={() => setInspectTarget(null)}
+                aria-label="Close archive inspection"
+                className="p-1 text-dark-300 hover:text-dark-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            {inspecting ? (
+              <div className="flex items-center justify-center py-10">
+                <div className="w-6 h-6 border-2 border-dark-600 border-t-rust-500 rounded-full animate-spin" />
+              </div>
+            ) : inspectEntries.length === 0 ? (
+              <p className="text-sm text-dark-300 py-8 text-center">Archive is empty</p>
+            ) : (
+              <div className="max-h-96 overflow-y-auto border border-dark-600 rounded-lg">
+                <table className="w-full text-xs">
+                  <thead className="bg-dark-900 border-b border-dark-600 sticky top-0">
+                    <tr>
+                      <th className="text-left px-3 py-2 font-mono text-dark-300 uppercase">Entry</th>
+                      <th className="text-right px-3 py-2 font-mono text-dark-300 uppercase w-24">Size</th>
+                      <th className="text-right px-3 py-2 font-mono text-dark-300 uppercase w-36">Modified</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-dark-600 font-mono">
+                    {inspectEntries.map((item, idx) => (
+                      <tr key={idx} className="hover:bg-dark-700/30">
+                        <td className="px-3 py-2 text-dark-100 break-all">
+                          {item.is_dir ? "📁 " : "📄 "}
+                          {item.name}
+                        </td>
+                        <td className="px-3 py-2 text-right text-dark-300">
+                          {item.is_dir ? "—" : formatSize(item.size)}
+                        </td>
+                        <td className="px-3 py-2 text-right text-dark-300">
+                          {item.modified || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

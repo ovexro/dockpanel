@@ -44,3 +44,8 @@ libc = "0.2"
 url = "2"
 tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
 sha-crypt = { version = "0.6.0", features = ["getrandom"] }
+cap-std = "4"
+cap-fs-ext = "4"
+tar = "0.4"
+flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64", "aes-crypto", "time"] }

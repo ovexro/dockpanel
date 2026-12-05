@@ -33,6 +33,13 @@ struct WriteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct CompressBody {
+    sources: Vec<String>,
+    archive_name: String,
+    target_dir: Option<String>,
+}
+
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err(status: StatusCode, msg: &str) -> ApiErr {
@@ -76,15 +83,37 @@ async fn list_dir(
 fn file_status(e: String) -> ApiErr {
     let status = if e.starts_with("File not found")
         || e == "Source does not exist"
+        || e.starts_with("Source does not exist:")
         || e == "Path does not exist"
+        || e == "Archive does not exist"
     {
         StatusCode::NOT_FOUND
-    } else if e == "Path already exists" || e == "Destination already exists" {
+    } else if e == "Path already exists"
+        || e == "Destination already exists"
+        || e == "Destination archive already exists"
+    {
         StatusCode::CONFLICT
-    } else if e == "File too large (max 2MB)" {
+    } else if e == "File too large (max 2MB)"
+        || e.contains("size limit")
+        || e.contains("maximum compression")
+    {
         StatusCode::PAYLOAD_TOO_LARGE
-    } else if e == "File is binary or not readable as text" {
+    } else if e == "File is binary or not readable as text"
+        || e.starts_with("Unsupported archive format")
+    {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e == "No source files specified"
+        || e == "Invalid archive name"
+        || e == "Target path is not a directory"
+        || e == "Archive path is a directory"
+        || e.starts_with("Refusing to ")
+        || e.starts_with("Failed to inspect ")
+        || e.starts_with("Failed to read ")
+        || e.starts_with("Compression failed:")
+        || e.starts_with("Invalid ")
+        || e.starts_with("Path traversal")
+    {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +215,36 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// POST /files/{domain}/compress
+async fn compress_entries(
+    Path(domain): Path<String>,
+    Json(body): Json<CompressBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let target_dir = body.target_dir.as_deref().unwrap_or(".");
+    let name = files::compress_entries(&domain, &body.sources, &body.archive_name, target_dir)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(serde_json::json!({ "success": true, "archive": name })))
+}
+
+/// GET /files/{domain}/inspect?path=
+async fn inspect_archive(
+    Path(domain): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Vec<files::ArchiveEntry>>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let rel = q.path.as_deref().ok_or_else(|| err(StatusCode::BAD_REQUEST, "path required"))?;
+    let entries = files::inspect_archive(&domain, rel)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(entries))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +313,6 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/compress", post(compress_entries))
+        .route("/files/{domain}/inspect", get(inspect_archive))
 }

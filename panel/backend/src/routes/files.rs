@@ -118,6 +118,13 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct CompressBody {
+    pub sources: Vec<String>,
+    pub archive_name: String,
+    pub target_dir: Option<String>,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -283,6 +290,75 @@ pub async fn delete_entry(
     );
     let result = agent
         .delete(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/compress — { sources, archive_name, target_dir? }
+pub async fn compress_entries(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CompressBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.sources.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "No source files selected"));
+    }
+    if body.sources.len() > 500 {
+        return Err(err(StatusCode::BAD_REQUEST, "Cannot compress more than 500 entries at once"));
+    }
+    for s in &body.sources {
+        if s != "." && !is_safe_relative_path(s) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid source path"));
+        }
+    }
+    let target_dir = body.target_dir.as_deref().unwrap_or(".");
+    if target_dir != "." && !is_safe_relative_path(target_dir) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid target directory"));
+    }
+    if body.archive_name.trim().is_empty() || body.archive_name.contains('/') || body.archive_name.contains('\\') {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid archive name"));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!("/files/{}/compress", domain);
+    let result = agent
+        .post_long(
+            &agent_path,
+            Some(serde_json::json!({
+                "sources": body.sources,
+                "archive_name": body.archive_name,
+                "target_dir": target_dir,
+            })),
+            270,
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// GET /api/sites/{id}/files/inspect?path=
+pub async fn inspect_archive(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rel_path = q.path.as_deref().unwrap_or("");
+    if rel_path.is_empty() || !is_safe_relative_path(rel_path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid archive path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!(
+        "/files/{}/inspect?path={}",
+        domain,
+        urlencoding::encode(rel_path)
+    );
+    let result = agent
+        .get(&agent_path)
         .await
         .map_err(|e| agent_error("File manager", e))?;
 
