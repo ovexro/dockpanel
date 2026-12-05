@@ -853,7 +853,7 @@ async fn uninstall_version(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(InstallResponse {
                 success: false,
-                message: format!("apt purge failed:\n{stdout}\n{stderr}"),
+                message: format!("PHP package removal failed:\n{stdout}\n{stderr}"),
                 version: version.to_string(),
             }),
         ));

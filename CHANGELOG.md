@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — two package operations at once could fail
+
+Installing or removing two things at the same time (two PHP versions, an uninstall during an install) could fail
+on the RHEL family with a missing `.rpm` file in the dnf cache or a "Transaction test error", and on apt with a
+busy dpkg lock. Every command of the agent that changes packages now waits for the previous one. A package manager
+run by hand or by a system timer is not covered. The PHP removal error no longer says "apt purge" on dnf hosts.
+
 ## [2.245.0]
 
 ### Fixed — a certificate could leave a PHP site answering 502

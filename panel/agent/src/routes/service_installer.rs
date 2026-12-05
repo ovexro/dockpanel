@@ -268,12 +268,10 @@ async fn install_certbot() -> Result<Json<serde_json::Value>, ApiErr> {
     }
 
     // Remove old apt-based certbot first (if present) to avoid conflicts
-    let _ = tokio::time::timeout(
-        Duration::from_secs(120),
-        safe_command_unsandboxed("sh", &[])
-            .args(["-c", "systemctl stop certbot.timer 2>/dev/null; systemctl disable certbot.timer 2>/dev/null; DEBIAN_FRONTEND=noninteractive apt-get purge -y certbot python3-certbot-nginx 2>/dev/null; true"])
-            .output()
-    ).await;
+    let _ = safe_command_unsandboxed("sh", &[])
+        .args(["-c", "systemctl stop certbot.timer 2>/dev/null; systemctl disable certbot.timer 2>/dev/null; DEBIAN_FRONTEND=noninteractive apt-get purge -y certbot python3-certbot-nginx 2>/dev/null; true"])
+        .output_with_timeout(Duration::from_secs(120))
+        .await;
 
     // Strategy: snap (gets certbot 4.x with ARI support for 45-day certs)
     // Fallback: pip (works when snap is unavailable)
@@ -311,18 +309,15 @@ async fn install_certbot() -> Result<Json<serde_json::Value>, ApiErr> {
     tracing::warn!("Snap certbot failed, falling back to pip...");
 
     // Fallback: pip install (gets latest certbot from PyPI)
-    let pip_ok = tokio::time::timeout(
-        Duration::from_secs(300),
-        safe_command_unsandboxed("sh", &[])
+    let pip_ok = safe_command_unsandboxed("sh", &[])
             .args(["-c", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv && \
                 python3 -m venv /opt/certbot && \
                 /opt/certbot/bin/pip install --upgrade pip && \
                 /opt/certbot/bin/pip install certbot certbot-nginx && \
                 ln -sf /opt/certbot/bin/certbot /usr/bin/certbot"])
-            .output()
-    ).await
+        .output_with_timeout(Duration::from_secs(300))
+        .await
         .ok()
-        .and_then(|r| r.ok())
         .map(|o| o.status.success())
         .unwrap_or(false);
 
@@ -977,11 +972,10 @@ async fn uninstall_php() -> Result<Json<serde_json::Value>, ApiErr> {
         format!("DEBIAN_FRONTEND=noninteractive apt-get purge -y {glob} && apt-get autoremove -y")
     };
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(300),
-        safe_command_unsandboxed("sh", &[]).args(["-c", &cmd]).output()
-    ).await
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "PHP uninstall timed out after 300s"))?
+    let output = safe_command_unsandboxed("sh", &[])
+        .args(["-c", &cmd])
+        .output_with_timeout(Duration::from_secs(300))
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("PHP uninstall failed: {e}")))?;
 
     if !output.status.success() {

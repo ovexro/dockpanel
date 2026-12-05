@@ -154,6 +154,65 @@ fn escape_dollar_for_systemd_run(a: &std::ffi::OsStr) -> std::ffi::OsString {
     }
 }
 
+/// Lock file every package-changing command holds while it runs.
+const PACKAGE_LOCK: &str = "/run/dockpanel-package.lock";
+
+/// How much longer [`UnsandboxedCommand::output_with_timeout`] waits for a
+/// package command, which may spend that time queued behind another one.
+const PACKAGE_QUEUE_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether `inner` (the command after systemd-run's `--`) changes packages,
+/// repositories or the package index. Queries must answer `false`: they would
+/// otherwise wait behind every running install.
+fn changes_packages(inner: &[std::ffi::OsString]) -> bool {
+    let words: Vec<String> = inner
+        .iter()
+        .flat_map(|a| {
+            a.to_string_lossy()
+                .split(|c: char| c.is_whitespace() || ";&|(){}'\"".contains(c))
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    // Repository setup scripts run the package manager themselves.
+    if has(&["add-apt-repository"]) || words.iter().any(|w| w.contains("nodesource.com/setup_")) {
+        return true;
+    }
+    has(&["apt-get", "apt", "dnf", "yum"])
+        && has(&[
+            "install", "reinstall", "remove", "purge", "autoremove", "upgrade", "dist-upgrade",
+            "update", "clean", "enable", "reset",
+        ])
+}
+
+/// Make a package-changing command take [`PACKAGE_LOCK`] first.
+///
+/// Neither dnf nor apt queues safely. dnf locks download and transaction
+/// separately, so of two overlapping installs the first to finish deletes
+/// cached rpms the second still needs, or installs what the second had already
+/// planned to install; apt-get simply fails on the dpkg lock. The lock is
+/// taken INSIDE the transient unit, so it is held exactly as long as the work
+/// runs, even if the request that started it is gone. `-o` keeps the lock out
+/// of processes a package script leaves behind.
+///
+/// Returns whether the command is a package-changing one.
+fn serialise_package_ops(argv: &mut Vec<std::ffi::OsString>) -> bool {
+    let Some(sep) = argv.iter().position(|a| a == "--") else {
+        return false;
+    };
+    let inner = &argv[sep + 1..];
+    if inner.first().is_some_and(|a| a == "flock") {
+        return true;
+    }
+    if !changes_packages(inner) {
+        return false;
+    }
+    argv.splice(sep + 1..sep + 1, ["flock", "-o", PACKAGE_LOCK].map(std::ffi::OsString::from));
+    true
+}
+
 pub struct UnsandboxedCommand {
     argv: Vec<std::ffi::OsString>,
 }
@@ -185,6 +244,7 @@ impl UnsandboxedCommand {
 
     /// Run to completion, returning the inner command's status and output.
     pub async fn output(&mut self) -> std::io::Result<std::process::Output> {
+        serialise_package_ops(&mut self.argv);
         let cap = Capture::new()?;
         let mut cmd = tokio::process::Command::new("systemd-run");
         cmd.env_clear();
@@ -244,7 +304,13 @@ impl UnsandboxedCommand {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<std::process::Output, String> {
+        // Name the unit first: `binary` must be the real command, not `flock`.
         let (binary, unit) = insert_unit_arg(&mut self.argv);
+        let timeout = if serialise_package_ops(&mut self.argv) {
+            timeout + PACKAGE_QUEUE_ALLOWANCE
+        } else {
+            timeout
+        };
 
         match tokio::time::timeout(timeout, self.output()).await {
             Ok(Ok(out)) => Ok(out),
@@ -275,6 +341,7 @@ impl UnsandboxedCommand {
     /// one ordered-per-stream channel, which is what that endpoint already did
     /// with its two reader tasks.
     pub fn spawn_streaming(&mut self) -> std::io::Result<StreamingRun> {
+        serialise_package_ops(&mut self.argv);
         let cap = Capture::new()?;
         let mut cmd = tokio::process::Command::new("systemd-run");
         cmd.env_clear();
@@ -703,6 +770,51 @@ mod tests {
         assert!(argv_of(&safe_command_unsandboxed("dnf", &[]))
             .iter()
             .any(|a| a == "--wait"));
+    }
+
+    fn inner_after_lock(bin: &str, args: &[&str]) -> Vec<String> {
+        let mut cmd = safe_command_unsandboxed(bin, &[]);
+        cmd.args(args);
+        serialise_package_ops(&mut cmd.argv);
+        serialise_package_ops(&mut cmd.argv);
+        let argv = argv_of(&cmd);
+        let sep = argv.iter().position(|a| a == "--").expect("separator");
+        argv[sep + 1..].to_vec()
+    }
+
+    #[test]
+    fn package_changes_take_the_lock_exactly_once() {
+        for (bin, args) in [
+            ("dnf", &["install", "-y", "php-fpm"][..]),
+            ("yum", &["remove", "-y", "php-fpm"]),
+            ("dnf", &["-y", "module", "enable", "php:8.3"]),
+            ("apt-get", &["update"]),
+            ("apt-get", &["autoremove", "-y"]),
+            ("sh", &["-c", "dnf remove -y 'php-*'"]),
+            ("bash", &["-c", "set -e; apt-get install -y -qq php8.3-fpm"]),
+            ("bash", &["-c", "add-apt-repository -y ppa:ondrej/php"]),
+            ("bash", &["-c", "curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -"]),
+        ] {
+            let inner = inner_after_lock(bin, args);
+            assert_eq!(&inner[..4], ["flock", "-o", PACKAGE_LOCK, bin], "{args:?}");
+            assert_eq!(inner.len(), 4 + args.len(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn queries_and_other_commands_do_not_take_the_lock() {
+        for (bin, args) in [
+            ("dnf", &["-q", "list", "--installed", "php-fpm"][..]),
+            ("dnf", &["-q", "list", "--available", "php-fpm"]),
+            ("dnf", &["-q", "repoquery", "--whatprovides", "php-curl"]),
+            ("dnf", &["-q", "module", "list", "php"]),
+            ("dnf", &["check-update"]),
+            ("apt-cache", &["policy", "php8.3-fpm"]),
+            ("sh", &["-c", "snap install --classic certbot"]),
+            ("true", &[]),
+        ] {
+            assert_eq!(inner_after_lock(bin, args)[0], bin, "{args:?}");
+        }
     }
 
     #[test]
