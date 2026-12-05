@@ -743,6 +743,17 @@ install_nginx() {
             error "Nginx installation failed — see $INSTALL_LOG"
             exit 1
         fi
+        if [ -d /etc/nginx/conf.d ]; then
+            cat > /etc/nginx/conf.d/00-dockpanel-hardening.conf << 'HARDENEOF'
+# Managed by DockPanel — hide server and runtime version headers
+server_tokens off;
+fastcgi_hide_header X-Powered-By;
+proxy_hide_header X-Powered-By;
+HARDENEOF
+            if ! nginx -t > /dev/null 2>&1; then
+                rm -f /etc/nginx/conf.d/00-dockpanel-hardening.conf
+            fi
+        fi
         log "Nginx installed"
     fi
     local nv
@@ -1787,6 +1798,20 @@ cleanup_php_repo() {
     run "Refreshing package index" apt-get update -y || true
 }
 
+write_php_security_ini() {
+    local content=$'; Managed by DockPanel — suppress X-Powered-By PHP version header\nexpose_php = Off\n'
+    local d
+    for d in /etc/php/*/fpm/conf.d /etc/php/*/cli/conf.d /etc/opt/remi/php*/php.d; do
+        [ -d "$d" ] && [ -f "$(dirname "$d")/php.ini" ] || continue
+        printf '%s' "$content" > "$d/99-dockpanel-security.ini"
+        chmod 644 "$d/99-dockpanel-security.ini"
+    done
+    if [ -f /etc/php.ini ] && [ -d /etc/php.d ]; then
+        printf '%s' "$content" > /etc/php.d/99-dockpanel-security.ini
+        chmod 644 /etc/php.d/99-dockpanel-security.ini
+    fi
+}
+
 install_php() {
     if command -v php &> /dev/null; then
         log "PHP already installed: $(php -v | head -1 | awk '{print $2}')"
@@ -1853,7 +1878,9 @@ install_php() {
         fi
 
         if [ -n "$PHP_VER" ]; then
+            write_php_security_ini
             systemctl enable --now "php${PHP_VER}-fpm" > /dev/null 2>&1
+            systemctl reload "php${PHP_VER}-fpm" > /dev/null 2>&1 || true
             log "PHP ${PHP_VER} installed with FPM"
             svc_ok "PHP ${PHP_VER} (FPM)"
         else
@@ -1895,7 +1922,9 @@ install_php() {
         # list is not the all-or-nothing hazard the apt side has to guard
         # against. Verified against a real dnf at s266.
         if run "Installing PHP (distro packages)" pkg_install php-fpm php-cli php-common php-mysqlnd php-pgsql php-xml php-mbstring php-curl php-zip php-gd; then
+            write_php_security_ini
             systemctl enable --now php-fpm > /dev/null 2>&1
+            systemctl reload php-fpm > /dev/null 2>&1 || true
             log "PHP installed with FPM"
             svc_ok "PHP $(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null) (FPM)"
         else

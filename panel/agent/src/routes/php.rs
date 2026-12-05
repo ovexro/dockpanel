@@ -171,6 +171,82 @@ async fn list_versions() -> Json<PhpListResponse> {
     Json(PhpListResponse { versions })
 }
 
+/// Write `99-dockpanel-security.ini` (`expose_php = Off`) across every real PHP
+/// configuration directory present on this host (Debian `/etc/php/*`, system
+/// RPM `/etc/php.d`, and Remi SCL `/etc/opt/remi/php*/php.d`).
+///
+/// Runs through `safe_command_unsandboxed` so writing `/etc/php.d` or
+/// `/etc/opt/remi/...` works under `ProtectSystem=strict` without widening
+/// `ReadWritePaths`. Each family is gated on its `php.ini` existing so empty
+/// pre-created directories are never written.
+pub(crate) async fn write_php_security_ini() {
+    let dirs = discover_php_ini_dirs_from(std::path::Path::new("/"));
+    if dirs.is_empty() {
+        return;
+    }
+    let script = r#"for p in "$@"; do printf '; Managed by DockPanel — suppress X-Powered-By PHP version header
+expose_php = Off
+' > "$p.tmp" && chmod 0644 "$p.tmp" && mv -f "$p.tmp" "$p"; done"#;
+    let mut argv = Vec::with_capacity(dirs.len() + 3);
+    argv.push("-c".to_string());
+    argv.push(script.to_string());
+    argv.push("_".to_string());
+    for dir in &dirs {
+        argv.push(dir.join("99-dockpanel-security.ini").to_string_lossy().into_owned());
+    }
+    match safe_command_unsandboxed("bash", &[]).args(&argv).output().await {
+        Ok(o) if o.status.success() => {
+            tracing::info!("Wrote 99-dockpanel-security.ini to {} PHP config director(ies)", dirs.len());
+        }
+        Ok(o) => {
+            tracing::warn!(
+                "Failed to write 99-dockpanel-security.ini: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Failed to run 99-dockpanel-security.ini writer: {e}");
+        }
+    }
+}
+
+fn discover_php_ini_dirs_from(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let deb_root = root.join("etc/php");
+    if let Ok(entries) = std::fs::read_dir(&deb_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for sapi in ["fpm", "cli"] {
+                let sapi_dir = path.join(sapi);
+                if sapi_dir.join("php.ini").is_file() && sapi_dir.join("conf.d").is_dir() {
+                    dirs.push(sapi_dir.join("conf.d"));
+                }
+            }
+        }
+    }
+    if root.join("etc/php.ini").is_file() && root.join("etc/php.d").is_dir() {
+        dirs.push(root.join("etc/php.d"));
+    }
+    let remi_root = root.join("etc/opt/remi");
+    if let Ok(entries) = std::fs::read_dir(&remi_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !entry.file_name().to_string_lossy().starts_with("php") {
+                continue;
+            }
+            if path.join("php.ini").is_file() && path.join("php.d").is_dir() {
+                dirs.push(path.join("php.d"));
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 /// Install a PHP version from the distro's own RPM repositories (selecting a
 /// module stream on EL9, or installing directly on non-modular EL10/Fedora).
 async fn install_version_rpm(
@@ -215,6 +291,8 @@ async fn install_version_rpm(
     if !skipped.is_empty() {
         tracing::info!("PHP {version}: no candidate for {}", skipped.join(" "));
     }
+
+    write_php_security_ini().await;
 
     let unit = pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["enable", &unit]).output().await;
@@ -309,6 +387,8 @@ async fn install_version_remi(
             stderr.trim()
         )));
     }
+
+    write_php_security_ini().await;
 
     let _ = safe_command("systemctl")
         .args(["enable", &unit])
@@ -592,6 +672,8 @@ async fn install_version(
             }),
         ));
     }
+
+    write_php_security_ini().await;
 
     // Enable and start FPM service
     start_fpm(version).await;
@@ -897,6 +979,26 @@ pub fn router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discover_php_ini_dirs_ignores_bare_dirs_without_php_ini() {
+        let root = std::env::temp_dir().join(format!(
+            "dockpanel-php-sec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("etc/php.d")).unwrap();
+        std::fs::create_dir_all(root.join("etc/php/8.3/fpm/conf.d")).unwrap();
+        std::fs::create_dir_all(root.join("etc/opt/remi/php84/php.d")).unwrap();
+        assert!(super::discover_php_ini_dirs_from(&root).is_empty());
+
+        std::fs::write(root.join("etc/php.ini"), "; rpm").unwrap();
+        std::fs::write(root.join("etc/php/8.3/fpm/php.ini"), "; deb").unwrap();
+        std::fs::write(root.join("etc/opt/remi/php84/php.ini"), "; remi").unwrap();
+
+        let found = super::discover_php_ini_dirs_from(&root);
+        assert_eq!(found.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::{parse_available_extension, rpm_install_requires_remi};
 
     #[test]

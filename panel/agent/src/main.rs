@@ -94,6 +94,10 @@ async fn main() {
     // finish before the agent starts serving vhost writes of its own.
     services::nginx::retrofit_static_denies().await;
 
+    // Ensure global nginx http-level version-disclosure hardening drop-in is present
+    // on both panel hosts and remote fleet members.
+    services::nginx::ensure_hardening_conf().await;
+
     // Load auth token: prefer AGENT_TOKEN env var, then file, then generate new
     let token_path = format!("{CONFIG_DIR}/agent.token");
     let token = if let Ok(env_token) = std::env::var("AGENT_TOKEN") {

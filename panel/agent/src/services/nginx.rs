@@ -497,6 +497,63 @@ pub async fn retrofit_static_denies() {
     }
 }
 
+/// Global nginx `http`-level drop-in that suppresses nginx version numbers and
+/// upstream `X-Powered-By` headers across every vhost on this host.
+const NGINX_HARDENING_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-hardening.conf";
+const NGINX_HARDENING_CONTENT: &str = "\
+# Managed by DockPanel — hide server and runtime version headers
+server_tokens off;
+fastcgi_hide_header X-Powered-By;
+proxy_hide_header X-Powered-By;
+";
+
+/// Write the global nginx `http`-level hardening drop-in atomically, validate
+/// with `nginx -t` (rolling back if rejected), and reload nginx when changed.
+///
+/// Called at agent startup so both panel hosts and remote fleet members receive
+/// global version-disclosure hardening without waiting for vhost re-renders.
+/// No-op when `/etc/nginx/conf.d` does not exist or the file already matches.
+pub async fn ensure_hardening_conf() {
+    let conf_dir = std::path::Path::new("/etc/nginx/conf.d");
+    if !conf_dir.is_dir() {
+        return;
+    }
+
+    let previous = std::fs::read_to_string(NGINX_HARDENING_CONF).ok();
+    if previous.as_deref() == Some(NGINX_HARDENING_CONTENT) {
+        return;
+    }
+
+    let tmp_path = format!("{NGINX_HARDENING_CONF}.tmp");
+    if let Err(e) = std::fs::write(&tmp_path, NGINX_HARDENING_CONTENT)
+        .and_then(|_| std::fs::rename(&tmp_path, NGINX_HARDENING_CONF))
+    {
+        std::fs::remove_file(&tmp_path).ok();
+        tracing::warn!("Could not write {NGINX_HARDENING_CONF}: {e}");
+        return;
+    }
+
+    match test_config().await {
+        Ok(out) if out.success => {
+            tracing::info!("Applied global nginx hardening drop-in at {NGINX_HARDENING_CONF}");
+            reload().await.ok();
+        }
+        Ok(out) => {
+            restore_or_remove(NGINX_HARDENING_CONF, previous.as_deref());
+            tracing::warn!(
+                "nginx -t rejected {NGINX_HARDENING_CONF} ({}) — reverted",
+                out.stderr.trim()
+            );
+        }
+        Err(e) => {
+            restore_or_remove(NGINX_HARDENING_CONF, previous.as_deref());
+            tracing::warn!(
+                "nginx -t unavailable after writing {NGINX_HARDENING_CONF} ({e}) — reverted"
+            );
+        }
+    }
+}
+
 /// Detect the server's primary (non-loopback, non-docker) interface IP for nginx listen directives.
 /// Returns empty string if detection fails (templates fall back to wildcard listen).
 fn detect_bind_ip() -> String {
@@ -1981,5 +2038,75 @@ mod tests {
         assert!(!domain_is_safe_segment(r"a\b"));
         assert!(!domain_is_safe_segment("/etc/nginx"));
         assert!(!domain_is_safe_segment(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn hardening_dropin_and_templates_hide_version_headers() {
+        assert!(NGINX_HARDENING_CONTENT.contains("server_tokens off;"));
+        assert!(NGINX_HARDENING_CONTENT.contains("fastcgi_hide_header X-Powered-By;"));
+        assert!(NGINX_HARDENING_CONTENT.contains("proxy_hide_header X-Powered-By;"));
+
+        let templates = init_templates();
+        let make_cfg = |val: serde_json::Value| -> SiteConfig {
+            serde_json::from_value(val).expect("valid SiteConfig json")
+        };
+
+        let php_http = render_site_config(
+            &templates,
+            "php.example.com",
+            &make_cfg(serde_json::json!({
+                "runtime": "php",
+                "php_socket": "unix:/run/php/php8.3-fpm.sock",
+                "php_preset": "generic",
+                "ssl": false
+            })),
+        )
+        .unwrap();
+        assert!(php_http.contains("server_tokens off;"));
+        assert!(php_http.contains("fastcgi_hide_header X-Powered-By;"));
+
+        let proxy_http = render_site_config(
+            &templates,
+            "app.example.com",
+            &make_cfg(serde_json::json!({
+                "runtime": "proxy",
+                "proxy_port": 3000,
+                "ssl": false
+            })),
+        )
+        .unwrap();
+        assert!(proxy_http.contains("server_tokens off;"));
+        assert!(proxy_http.contains("proxy_hide_header X-Powered-By;"));
+
+        let php_https = render_site_config(
+            &templates,
+            "secure.example.com",
+            &make_cfg(serde_json::json!({
+                "runtime": "php",
+                "php_socket": "unix:/run/php/php8.3-fpm.sock",
+                "php_preset": "generic",
+                "ssl": true,
+                "ssl_cert": "/etc/dockpanel/ssl/secure.example.com/fullchain.pem",
+                "ssl_key": "/etc/dockpanel/ssl/secure.example.com/privkey.pem"
+            })),
+        )
+        .unwrap();
+        assert_eq!(php_https.matches("server_tokens off;").count(), 2);
+        assert!(php_https.contains("fastcgi_hide_header X-Powered-By;"));
+
+        let proxy_https = render_site_config(
+            &templates,
+            "secure-app.example.com",
+            &make_cfg(serde_json::json!({
+                "runtime": "proxy",
+                "proxy_port": 3000,
+                "ssl": true,
+                "ssl_cert": "/etc/dockpanel/ssl/secure-app.example.com/fullchain.pem",
+                "ssl_key": "/etc/dockpanel/ssl/secure-app.example.com/privkey.pem"
+            })),
+        )
+        .unwrap();
+        assert_eq!(proxy_https.matches("server_tokens off;").count(), 2);
+        assert!(proxy_https.contains("proxy_hide_header X-Powered-By;"));
     }
 }
