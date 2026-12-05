@@ -256,6 +256,11 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
         ));
     }
 
+    // 1a. Ensure Postfix's runtime state directory exists with postfix:postfix
+    // ownership and restore SELinux contexts on EL10/RHEL before Postfix runs.
+    ensure_postfix_runtime_dir().await;
+    restore_mail_selinux_labels().await;
+
     // 2. Create vmail user (uid/gid 5000).
     // groupadd/useradd write /etc/passwd, /etc/shadow, /etc/group — all too
     // sensitive to put in the agent's ReadWritePaths. Run unsandboxed via
@@ -288,18 +293,21 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
     tokio::fs::create_dir_all("/etc/dockpanel/mail").await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create mail config dir: {e}")))?;
 
-    // 4. Write Postfix main.cf additions for virtual mailbox hosting
+    // 4. Write Postfix main.cf additions for virtual mailbox hosting.
+    // EL10 removed Berkeley DB (`hash:`) from Postfix in favour of `lmdb:`;
+    // query Postfix's own `default_database_type` rather than assuming `hash:`.
+    let map_type = postfix_map_type().await;
     let postfix_config = format!(r#"
 # DockPanel mail configuration
 virtual_mailbox_domains = /etc/postfix/virtual_domains
-virtual_mailbox_maps = hash:/etc/postfix/virtual_mailbox_maps
+virtual_mailbox_maps = {map_type}:{POSTFIX_VIRTUAL_MAILBOX}
 # Nothing is delivered by the local transport. mydestination defaults to
 # include $myhostname, and when the panel host is also a hosted mail domain
 # that default silently outranks virtual_mailbox_domains: mail for a real
 # mailbox is handed to `local`, which has no such Unix user, and bounces
 # "unknown user". A virtual-mailbox host must claim nothing but localhost.
 mydestination = localhost
-virtual_alias_maps = hash:/etc/postfix/virtual_alias_maps
+virtual_alias_maps = {map_type}:{POSTFIX_VIRTUAL_ALIAS}
 virtual_mailbox_base = /var/vmail
 virtual_uid_maps = static:5000
 virtual_gid_maps = static:5000
@@ -349,6 +357,22 @@ non_smtpd_milters = {OPENDKIM_MILTER}
     // second one leaves Postfix warning "overriding earlier entry" on every
     // single postconf invocation. Correct behaviour, permanent noise.
     let _ = safe_command("postconf").arg("inet_interfaces=all").output().await;
+    // Heal existing installs whose main.cf already has the write-once block
+    // with a stale map type (e.g. `hash:` on an EL10 LMDB Postfix).
+    let _ = safe_command("postconf")
+        .args([
+            "-e",
+            &format!("virtual_mailbox_maps={map_type}:{POSTFIX_VIRTUAL_MAILBOX}"),
+        ])
+        .output()
+        .await;
+    let _ = safe_command("postconf")
+        .args([
+            "-e",
+            &format!("virtual_alias_maps={map_type}:{POSTFIX_VIRTUAL_ALIAS}"),
+        ])
+        .output()
+        .await;
 
     // 4b. HELO name. Left unset, Postfix uses the short OS hostname, which
     // receivers score heavily against: on a stock cloud image the delivered
@@ -383,7 +407,10 @@ non_smtpd_milters = {OPENDKIM_MILTER}
         !t.starts_with('#') && t.starts_with("submission") && t.contains("inet")
     });
     if !has_active_submission {
-        let submission_config = "\nsubmission inet n - y - - smtpd\n  -o syslog_name=postfix/submission\n  -o smtpd_tls_security_level=encrypt\n  -o smtpd_sasl_auth_enable=yes\n  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n";
+        // Column 5 (chroot) = `n`: EL10/RHEL Postfix does not populate a
+        // chroot jail under /var/spool/postfix/etc, and unchrooted submission
+        // works identically on Debian/Ubuntu as well.
+        let submission_config = "\nsubmission inet n - n - - smtpd\n  -o syslog_name=postfix/submission\n  -o smtpd_tls_security_level=encrypt\n  -o smtpd_sasl_auth_enable=yes\n  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject\n";
         let new_master = format!("{master_cf}\n{submission_config}");
         write_file_atomic("/etc/postfix/master.cf", &new_master).await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write master.cf: {e}")))?;
@@ -559,6 +586,10 @@ service auth {{
     // stale socket to clean up. All three went away with the chroot coupling
     // — see write_opendkim_config.
 
+    // Re-apply SELinux labels after all Postfix/Dovecot configs and map files
+    // have been written, before starting the daemons.
+    restore_mail_selinux_labels().await;
+
     // 9. Enable and start services
     if let Ok(out) = safe_command("systemctl").args(["enable", "postfix", "dovecot", "opendkim"]).output().await {
         if !out.status.success() {
@@ -700,75 +731,60 @@ async fn dovecot_password_schemes() -> Vec<String> {
         .collect()
 }
 
-/// Give `/var/vmail` the SELinux type Dovecot is allowed to write.
-///
-/// **This is the one that silently ate every message.** `/var/vmail` is created
-/// by this installer, so it inherits `var_t` from `/var`. Dovecot's delivery
-/// process runs as `dovecot_t`, which the shipped policy permits to write
-/// `mail_spool_t` and not `var_t` — so LMTP fails `mkdir(.../cur)` with
-/// "Permission denied" on a directory whose UNIX ownership is `vmail:vmail`
-/// and mode 0755. Every message is `deferred`, retried, and never delivered,
-/// while `postfix` and `dovecot` are both active and the panel calls the mail
-/// server healthy (measured on Rocky 9.8, s268; settled with `setenforce 0`
-/// per #94a rather than by reading logs).
-///
-/// A no-op where SELinux is not enforcing, which is why it is safe to call on
-/// every distro rather than behind an RPM branch (#94d): `selinuxenabled`
-/// exits non-zero on Debian and the function returns immediately.
-///
-/// `semanage` records the rule so it survives a filesystem relabel;
-/// `restorecon` applies it now. `policycoreutils-python-utils` carries
-/// `semanage` and is not installed by default on a minimal RHEL box, so it is
-/// pulled in first — but its absence is not fatal, because `chcon` still fixes
-/// the running system even when the durable rule cannot be written.
-async fn label_vmail_for_selinux() {
-    let enforcing = safe_command("selinuxenabled")
+/// Query Postfix for its default lookup table type (`lmdb` on EL10+, where
+/// Berkeley DB / `hash:` was removed; `hash` on Debian/Ubuntu and EL9).
+async fn postfix_map_type() -> &'static str {
+    let Ok(out) = safe_command("postconf")
+        .args(["-h", "default_database_type"])
         .output()
         .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !enforcing {
-        return;
+    else {
+        return "hash";
+    };
+    if !out.status.success() {
+        return "hash";
     }
+    parse_postfix_map_type(&String::from_utf8_lossy(&out.stdout))
+}
 
-    if safe_command("semanage").arg("--help").output().await.map(|o| !o.status.success()).unwrap_or(true) {
-        let _ = crate::services::pkg::install_available(&["policycoreutils-python-utils"]).await;
-    }
+fn parse_postfix_map_type(raw: &str) -> &'static str {
+    if raw.trim() == "lmdb" { "lmdb" } else { "hash" }
+}
 
-    let spec = format!("{VMAIL_DIR}(/.*)?");
-    let out = safe_command_unsandboxed("semanage", &[])
-        .args(["fcontext", "-a", "-t", "mail_spool_t", &spec])
+/// Ensure `/var/lib/postfix` exists and is owned by `postfix:postfix`.
+///
+/// Kept as a separate unsandboxed helper (no Rust `fs::` writes) so
+/// `ReadWritePaths` does not have to be widened for `/var/lib/postfix`.
+async fn ensure_postfix_runtime_dir() {
+    let _ = safe_command_unsandboxed("mkdir", &[])
+        .args(["-p", "/var/lib/postfix"])
         .output()
         .await;
-    match out {
-        Ok(o) if o.status.success() => tracing::info!("SELinux: {VMAIL_DIR} recorded as mail_spool_t"),
-        // Already recorded is the normal case on a re-install, not a failure.
-        Ok(o) => {
-            let e = String::from_utf8_lossy(&o.stderr);
-            if e.contains("already defined") {
-                tracing::info!("SELinux: {VMAIL_DIR} fcontext rule already present");
-            } else {
-                tracing::warn!("SELinux: could not record fcontext for {VMAIL_DIR}: {}", e.trim());
-            }
-        }
-        Err(e) => tracing::warn!("SELinux: semanage unavailable ({e}) — falling back to chcon"),
-    }
-
-    // Apply now. restorecon uses the rule above; chcon is the fallback when the
-    // rule could not be written, and is enough to make mail flow until a
-    // relabel. Without either, delivery fails silently.
-    let restored = safe_command("restorecon")
-        .args(["-R", VMAIL_DIR])
+    let _ = safe_command_unsandboxed("chown", &[])
+        .args(["-R", "postfix:postfix", "/var/lib/postfix"])
         .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !restored {
-        let _ = safe_command("chcon")
-            .args(["-R", "-t", "mail_spool_t", VMAIL_DIR])
-            .output()
-            .await;
-    }
+        .await;
+}
+
+/// Restore SELinux labels on the Postfix and Dovecot config/state trees.
+///
+/// No-op when SELinux is disabled.
+async fn restore_mail_selinux_labels() {
+    crate::services::host_env::selinux_restorecon(&[
+        "/etc/postfix",
+        "/var/spool/postfix",
+        "/var/lib/postfix",
+        "/etc/dovecot",
+    ])
+    .await;
+}
+
+/// Give `/var/vmail` the SELinux type Dovecot is allowed to write.
+///
+/// Delegates to [`crate::services::host_env::selinux_label_path`] so SELinux
+/// fcontext + `restorecon` + `chcon` fallback logic lives in one place.
+async fn label_vmail_for_selinux() {
+    crate::services::host_env::selinux_label_path(VMAIL_DIR, "mail_spool_t").await;
 }
 
 async fn is_service_active(name: &str) -> bool {
@@ -1915,8 +1931,10 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
         .filter(|l| !l.starts_with("relayhost") && !l.starts_with("smtp_sasl_") && !l.starts_with("smtp_tls_") && !l.contains("# DockPanel relay"))
         .collect::<Vec<_>>().join("\n");
 
+    let map_type = postfix_map_type().await;
+    let ca_bundle = crate::services::host_env::detect_ca_bundle();
     let relay_config = format!(
-        "\n# DockPanel relay configuration\nrelayhost = [{}]:{}\nsmtp_sasl_auth_enable = yes\nsmtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd\nsmtp_sasl_security_options = noanonymous\nsmtp_tls_security_level = encrypt\nsmtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt\n",
+        "\n# DockPanel relay configuration\nrelayhost = [{}]:{}\nsmtp_sasl_auth_enable = yes\nsmtp_sasl_password_maps = {map_type}:/etc/postfix/sasl_passwd\nsmtp_sasl_security_options = noanonymous\nsmtp_tls_security_level = encrypt\nsmtp_tls_CAfile = {ca_bundle}\n",
         body.host, body.port
     );
 
@@ -1954,6 +1972,7 @@ async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 
     let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd").await;
     let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd.db").await;
+    let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd.lmdb").await;
     let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
 
     Ok(ok("SMTP relay removed"))
@@ -2468,8 +2487,9 @@ async fn ensure_sender_login_enforcement(map_content: &str) {
     //
     // No `-e`: Postfix assumes it whenever a value is given (2.8 and later), as
     // the `inet_interfaces` / `myhostname` / TLS calls in `mail_install` do.
+    let map_type = postfix_map_type().await;
     let _ = safe_command("postconf")
-        .arg(format!("smtpd_sender_login_maps=hash:{POSTFIX_SENDER_LOGIN}"))
+        .arg(format!("smtpd_sender_login_maps={map_type}:{POSTFIX_SENDER_LOGIN}"))
         .output()
         .await;
     // NO `permit_mynetworks` in front of this, and that is the whole difference
@@ -2811,6 +2831,15 @@ mod tests {
             assert!(!cols[1].contains(",,"), "empty owner in list: {line:?}");
         }
         assert!(!t.contains("@disabled.com"), "a disabled domain must get no row");
+    }
+
+    #[test]
+    fn postfix_map_type_detects_lmdb_and_defaults_to_hash() {
+        assert_eq!(parse_postfix_map_type("lmdb\n"), "lmdb");
+        assert_eq!(parse_postfix_map_type("  lmdb  "), "lmdb");
+        assert_eq!(parse_postfix_map_type("hash\n"), "hash");
+        assert_eq!(parse_postfix_map_type(""), "hash");
+        assert_eq!(parse_postfix_map_type("btree"), "hash");
     }
 }
 

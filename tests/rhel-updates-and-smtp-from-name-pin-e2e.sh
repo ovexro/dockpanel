@@ -141,12 +141,12 @@ fi
 
 echo
 echo "── 3. Topic 2: services/smtp.rs — from_name reaches msmtp via from_full_name ──"
-if bodyhas "$SMTP" "^pub fn configure" 'from_full_name'; then
+if bodyhas "$SMTP" "^pub (async )?fn configure" 'from_full_name'; then
   ok "configure() writes msmtp's from_full_name directive"
 else
   bad "configure() no longer writes from_full_name — from_name is dead again"
 fi
-if bodyhasre "$SMTP" "^pub fn configure" 'from_name\.is_empty\(\)'; then
+if bodyhasre "$SMTP" "^pub (async )?fn configure" 'from_name\.is_empty\(\)'; then
   ok "configure() guards on from_name being empty before emitting the directive"
 else
   bad "configure()'s empty-from_name guard is missing"
@@ -165,7 +165,7 @@ fi
 
 echo
 echo "── 4. Topic 2: services/smtp.rs — msmtp.log is no longer truncated on every save ──"
-if bodyhasre "$SMTP" "^pub fn configure" '!std::path::Path::new\("/var/log/msmtp\.log"\)\.exists\(\)'; then
+if bodyhasre "$SMTP" "^pub (async )?fn configure" '!std::path::Path::new\("/var/log/msmtp\.log"\)\.exists\(\)'; then
   ok "configure() only creates msmtp.log when it does not already exist"
 else
   bad "configure() no longer guards the msmtp.log write — may truncate on every save again"
