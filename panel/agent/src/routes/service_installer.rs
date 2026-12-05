@@ -166,6 +166,7 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
 // ── PHP installer ───────────────────────────────────────────────────────
 
 async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
+    let _php = crate::routes::php::PHP_CHANGE.lock().await;
     use crate::services::pkg;
 
     if let Some(why) = pkg::no_installer_reason("Installing PHP").await {
@@ -933,6 +934,7 @@ async fn stop_and_disable_unit(unit: &str) {
 }
 
 async fn uninstall_php() -> Result<Json<serde_json::Value>, ApiErr> {
+    let _php = crate::routes::php::PHP_CHANGE.lock().await;
     use crate::services::pkg;
 
     if let Some(why) = pkg::no_installer_reason("Removing PHP").await {

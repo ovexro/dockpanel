@@ -368,10 +368,17 @@ async fn settle(version: &str, what_happened: &str) -> InstallResponse {
     }
 }
 
+/// Held for the whole of a PHP install or removal. The installer first reads
+/// which PHP the host has and then picks system package or Remi: two requests
+/// reading "none" both claim the system module stream and one fails. The
+/// package lock in `safe_cmd` covers single commands, not that decision.
+pub(crate) static PHP_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// POST /php/install — Install a PHP version with common extensions.
 async fn install_version(
     Json(body): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, (StatusCode, Json<InstallResponse>)> {
+    let _php = PHP_CHANGE.lock().await;
     let version = body.version.trim();
 
     if !ALLOWED_VERSIONS.contains(&version) {
@@ -781,6 +788,7 @@ async fn install_extension(Json(body): Json<serde_json::Value>) -> Result<Json<s
 async fn uninstall_version(
     Json(body): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, (StatusCode, Json<InstallResponse>)> {
+    let _php = PHP_CHANGE.lock().await;
     let version = body.version.trim();
 
     if !ALLOWED_VERSIONS.contains(&version) {
