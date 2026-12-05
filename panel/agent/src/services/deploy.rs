@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 use crate::safe_cmd::{safe_command, safe_command_sync};
+use crate::services::files::PinnedDir;
 
 const WEBROOT: &str = "/var/www";
 const DEPLOY_KEYS_DIR: &str = "/etc/dockpanel/deploy-keys";
@@ -508,6 +509,142 @@ pub async fn run_script(domain: &str, script: &str) -> Result<(bool, String), St
     Ok((output.status.success(), truncated))
 }
 
+fn not_a_directory(name: &str, e: std::io::Error) -> String {
+    format!("`{name}` in the site directory must be a real directory, not a link or a file: {e}")
+}
+
+/// Only the ids `atomic_deploy` itself generates.
+fn is_release_id(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 20 && name.chars().all(|c| c.is_ascii_digit())
+}
+
+fn shared_is_dir(shared: &str) -> bool {
+    shared.ends_with('/') || !shared.contains('.')
+}
+
+/// Replace each shared path in `release` with a link to its copy under `shared`.
+fn link_shared(
+    release: &PinnedDir,
+    shared_root: &PinnedDir,
+    shared_dir: &str,
+    shared_dirs: &[&str],
+) -> Result<(), String> {
+    for shared in shared_dirs {
+        let fail = |e: std::io::Error| {
+            format!("Cannot share `{shared}`: it must not go through a symlink or a file: {e}")
+        };
+
+        // Create the shared copy if it doesn't exist
+        let (dir, leaf) = shared_root.parent_of(shared, true).map_err(fail)?;
+        if shared_is_dir(shared) {
+            dir.child(&leaf, true).map_err(fail)?;
+        } else {
+            let file = dir.entry(&leaf).map_err(fail)?;
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail(e)),
+                _ => {}
+            }
+        }
+
+        // Remove what the repository ships there and link the shared copy
+        let (dir, leaf) = release.parent_of(shared, true).map_err(fail)?;
+        dir.remove(&leaf).map_err(fail)?;
+        let link = dir.entry(&leaf).map_err(fail)?;
+        std::os::unix::fs::symlink(format!("{shared_dir}/{shared}"), link).map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// Move real content the active release holds at a shared path into an empty
+/// shared copy. Best-effort. The release belongs to the web user, so both ends
+/// are held open and `cp -a` copies any link inside as a link.
+async fn copy_from_previous(
+    site: &PinnedDir,
+    releases: &PinnedDir,
+    shared_root: &PinnedDir,
+    shared_dirs: &[&str],
+) {
+    let Some(previous) = site
+        .entry("current")
+        .ok()
+        .and_then(|current| std::fs::read_link(current).ok())
+        .and_then(|t| t.file_name().map(|n| n.to_string_lossy().to_string()))
+        .filter(|id| is_release_id(id))
+        .and_then(|id| releases.child(id, false).ok())
+    else {
+        return;
+    };
+
+    for shared in shared_dirs {
+        let (Ok((from, name)), Ok((to, to_name))) = (
+            previous.parent_of(shared, false),
+            shared_root.parent_of(shared, false),
+        ) else {
+            continue;
+        };
+        let Ok(old) = from.entry(&name) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&old) else { continue };
+
+        if meta.is_dir() {
+            let (Ok(from), Ok(to)) = (from.child(&name, false), to.child(&to_name, false)) else {
+                continue;
+            };
+            let empty = std::fs::read_dir(to.proc_path()).is_ok_and(|mut d| d.next().is_none());
+            if empty {
+                let _ = safe_command("cp")
+                    .arg("-a")
+                    .arg(from.proc_path().join("."))
+                    .arg(to.proc_path().join("."))
+                    .output()
+                    .await;
+            }
+        } else if meta.is_file() {
+            let Ok(new) = to.entry(&to_name) else { continue };
+            if std::fs::symlink_metadata(&new).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = safe_command("cp")
+                    .args(["-a", "--remove-destination"])
+                    .arg(&old)
+                    .arg(&new)
+                    .output()
+                    .await;
+            }
+        }
+    }
+}
+
+/// Point `current` at `release_dir`.
+fn swap_current(site: &PinnedDir, release_dir: &str, release_id: &str) -> Result<(), String> {
+    let name = format!("current.tmp.{release_id}");
+    let fail = |e: std::io::Error| format!("Failed to swap symlink: {e}");
+    // Remove any stale tmp link
+    site.remove(&name).map_err(fail)?;
+    let tmp = site.entry(&name).map_err(fail)?;
+    std::os::unix::fs::symlink(release_dir, &tmp)
+        .map_err(|e| format!("Failed to create symlink: {e}"))?;
+    site.entry("current")
+        .and_then(|current| std::fs::rename(&tmp, current))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            fail(e)
+        })
+}
+
+/// The oldest release directories beyond the `keep` newest.
+fn expired_releases(releases: &PinnedDir, keep: u32) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(releases.proc_path()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| is_release_id(n))
+        .collect();
+    names.sort();
+    names.truncate(names.len().saturating_sub(keep as usize));
+    names
+}
+
 /// Atomic deploy: clone into a new release directory, run script, then atomically swap symlink.
 /// This gives zero-downtime deploys for PHP sites (Capistrano/Deployer-style).
 ///
@@ -528,18 +665,23 @@ pub async fn atomic_deploy(
     let site_dir = format!("{WEBROOT}/{domain}");
     let releases_dir = format!("{site_dir}/releases");
     let shared_dir = format!("{site_dir}/shared");
-    let current_link = format!("{site_dir}/current");
 
     // SSRF: this process is the one that actually dials `repo_url` (the panel's
     // own check at write time runs on a different host, at a different — often
     // much earlier — moment). See ssrf_guard's module docs.
     crate::services::ssrf_guard::validate_repo_url_not_internal(repo_url).await?;
 
-    // Create directory structure
-    std::fs::create_dir_all(&releases_dir)
-        .map_err(|e| format!("Failed to create releases dir: {e}"))?;
-    std::fs::create_dir_all(&shared_dir)
-        .map_err(|e| format!("Failed to create shared dir: {e}"))?;
+    // The site directory holds whatever the repository and the site's own user
+    // put there, so nothing in it is walked by path: a symlink named
+    // `releases`, `shared` or `wp-content` would aim root's work elsewhere.
+    let site = PinnedDir::open(Path::new(&site_dir))
+        .map_err(|e| format!("Cannot open {site_dir}: {e}"))?;
+    let releases = site
+        .child("releases", true)
+        .map_err(|e| not_a_directory("releases", e))?;
+    let shared_root = site
+        .child("shared", true)
+        .map_err(|e| not_a_directory("shared", e))?;
 
     // Generate release ID (timestamp-based for sorting)
     let release_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
@@ -548,34 +690,42 @@ pub async fn atomic_deploy(
     let mut output_buf = String::new();
     output_buf.push_str(&format!("==> Creating release {release_id}\n"));
 
-    // Clone into the new release directory
+    // Clone beside the site, where only root can write.
     let env_ssh = match key_path {
         Some(k) => Some(ssh_command(k)?),
         None => None,
     };
 
+    let staging = format!("{WEBROOT}/.{domain}.deploy-staging");
+    let _ = std::fs::remove_dir_all(&staging);
+
     let mut cmd = safe_command("git");
     cmd.args(GIT_NO_EXEC)
-        .args(["clone", "--branch", branch, "--single-branch", "--depth", "1", repo_url, &release_dir])
+        .args(["clone", "--branch", branch, "--single-branch", "--depth", "1", repo_url, &staging])
         .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(ref ssh) = env_ssh {
         cmd.env("GIT_SSH_COMMAND", ssh);
     }
+    cmd.kill_on_drop(true);
 
-    let clone = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| "git clone timed out".to_string())?
-    .map_err(|e| format!("git clone failed: {e}"))?;
+    let clone = match tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("git clone failed: {e}"));
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err("git clone timed out".to_string());
+        }
+    };
 
     output_buf.push_str(&String::from_utf8_lossy(&clone.stdout));
     output_buf.push_str(&String::from_utf8_lossy(&clone.stderr));
 
     if !clone.status.success() {
         // Clean up failed release
-        let _ = std::fs::remove_dir_all(&release_dir);
+        let _ = std::fs::remove_dir_all(&staging);
         return Ok(DeployResult {
             success: false,
             output: output_buf,
@@ -587,7 +737,7 @@ pub async fn atomic_deploy(
     // Get commit hash
     let commit_hash = safe_command("git")
         .args(GIT_NO_EXEC)
-        .args(["-C", &release_dir, "rev-parse", "--short", "HEAD"])
+        .args(["-C", &staging, "rev-parse", "--short", "HEAD"])
         .output()
         .await
         .ok()
@@ -601,68 +751,27 @@ pub async fn atomic_deploy(
 
     output_buf.push_str(&format!("==> Commit: {}\n", commit_hash.as_deref().unwrap_or("unknown")));
 
-    // Link shared directories and files into the release
-    for shared in shared_dirs {
-        let shared_path = format!("{shared_dir}/{shared}");
-        let release_path = format!("{release_dir}/{shared}");
-
-        // Create shared directory if it doesn't exist
-        if shared.ends_with('/') || !shared.contains('.') {
-            std::fs::create_dir_all(&shared_path).ok();
-        } else {
-            // Shared file — create parent and touch
-            if let Some(parent) = Path::new(&shared_path).parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            if !Path::new(&shared_path).exists() {
-                std::fs::write(&shared_path, "").ok();
-            }
-        }
-
-        // Remove existing dir/file in release (if any) and create symlink
-        if Path::new(&release_path).exists() || Path::new(&release_path).is_symlink() {
-            if Path::new(&release_path).is_dir() {
-                let _ = std::fs::remove_dir_all(&release_path);
-            } else {
-                let _ = std::fs::remove_file(&release_path);
-            }
-        }
-        // Ensure parent exists
-        if let Some(parent) = Path::new(&release_path).parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&shared_path, &release_path).ok();
-        }
+    // Link shared paths into the release, then move it into place.
+    let linked = PinnedDir::open(Path::new(&staging))
+        .map_err(|e| format!("Cannot open the new release: {e}"))
+        .and_then(|release| link_shared(&release, &shared_root, &shared_dir, shared_dirs))
+        .and_then(|()| {
+            releases
+                .entry(&release_id)
+                .and_then(|to| std::fs::rename(&staging, to))
+                .map_err(|e| format!("Failed to place release {release_id}: {e}"))
+        });
+    if let Err(e) = linked {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
+    let release = releases
+        .child(&release_id, false)
+        .map_err(|e| format!("Cannot open release {release_id}: {e}"))?;
     output_buf.push_str(&format!("==> Linked {} shared paths\n", shared_dirs.len()));
 
     // Copy shared items from previous release if this is the first deploy
-    if !shared_dirs.is_empty() {
-        if let Ok(target) = std::fs::read_link(&current_link) {
-            let prev = target.to_string_lossy().to_string();
-            for shared in shared_dirs {
-                let old_path = format!("{prev}/{shared}");
-                let shared_path = format!("{shared_dir}/{shared}");
-                // Only copy if shared location is empty and old release has content
-                if Path::new(&old_path).exists() && !Path::new(&old_path).is_symlink() {
-                    let shared_meta = std::fs::metadata(&shared_path);
-                    let is_empty = match shared_meta {
-                        Ok(m) if m.is_dir() => std::fs::read_dir(&shared_path).map(|mut d| d.next().is_none()).unwrap_or(true),
-                        Ok(m) if m.is_file() => m.len() == 0,
-                        _ => true,
-                    };
-                    if is_empty {
-                        let _ = safe_command("cp")
-                            .args(["-a", &old_path, &shared_path])
-                            .output()
-                            .await;
-                    }
-                }
-            }
-        }
-    }
+    copy_from_previous(&site, &releases, &shared_root, shared_dirs).await;
 
     // Run deploy script inside the release directory
     if let Some(script) = deploy_script {
@@ -677,7 +786,7 @@ pub async fn atomic_deploy(
                 script_path.canonicalize(),
             ) {
                 if !canon_script.starts_with(&canon_release) {
-                    let _ = std::fs::remove_dir_all(&release_dir);
+                    let _ = releases.remove(&release_id);
                     return Err("Deploy script must be within the release directory".into());
                 }
 
@@ -705,7 +814,7 @@ pub async fn atomic_deploy(
 
                 if !script_out.status.success() {
                     output_buf.push_str("\n==> Deploy script failed, removing release\n");
-                    let _ = std::fs::remove_dir_all(&release_dir);
+                    let _ = releases.remove(&release_id);
                     return Ok(DeployResult {
                         success: false,
                         output: output_buf,
@@ -720,47 +829,29 @@ pub async fn atomic_deploy(
     }
 
     // Atomic symlink swap: ln -sfn (create temp link then rename for atomicity)
-    let tmp_link = format!("{current_link}.tmp.{release_id}");
-    #[cfg(unix)]
-    {
-        // Remove any stale tmp link
-        let _ = std::fs::remove_file(&tmp_link);
-        std::os::unix::fs::symlink(&release_dir, &tmp_link)
-            .map_err(|e| format!("Failed to create symlink: {e}"))?;
-        std::fs::rename(&tmp_link, &current_link)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_link);
-                format!("Failed to swap symlink: {e}")
-            })?;
-    }
+    swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
 
     // Create compatibility symlink: /var/www/{domain}/public → current/public
     // This makes atomic deploys transparent to nginx (which serves from /var/www/{domain}/public)
-    let public_link = format!("{site_dir}/public");
+    let public_link = site.entry("public").map_err(|e| e.to_string())?;
     let public_target = format!("{site_dir}/current/public");
     if Path::new(&public_target).exists() {
         // Remove existing public dir/symlink if it's not already the right symlink
-        let needs_update = if Path::new(&public_link).is_symlink() {
-            std::fs::read_link(&public_link)
-                .map(|t| t != Path::new(&public_target))
-                .unwrap_or(true)
-        } else {
-            true
-        };
+        let needs_update = std::fs::read_link(&public_link)
+            .map(|t| t != Path::new(&public_target))
+            .unwrap_or(true);
         if needs_update {
-            if Path::new(&public_link).is_dir() && !Path::new(&public_link).is_symlink() {
+            if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
                 // First atomic deploy: existing public/ is a real directory — move to shared as backup
-                let backup_dir = format!("{shared_dir}/_pre_atomic_public_backup");
-                let _ = std::fs::rename(&public_link, &backup_dir);
+                if let Ok(backup_dir) = shared_root.entry("_pre_atomic_public_backup") {
+                    let _ = std::fs::rename(&public_link, &backup_dir);
+                }
                 output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
             } else {
                 let _ = std::fs::remove_file(&public_link);
             }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&public_target, &public_link).ok();
-            }
+            std::os::unix::fs::symlink(&public_target, &public_link).ok();
             output_buf.push_str("==> Created public → current/public symlink\n");
         }
     }
@@ -769,24 +860,12 @@ pub async fn atomic_deploy(
     // has always been handed to www-data wholesale, which is why `list_releases`
     // could never read its commit hash back without an ownership exception — and
     // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release_dir).await;
+    hand_tree_to_web_user(&release.proc_path().to_string_lossy()).await;
 
     // Clean up old releases (keep N most recent)
-    if let Ok(entries) = std::fs::read_dir(&releases_dir) {
-        let mut releases: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        releases.sort();
-        if releases.len() > keep_releases as usize {
-            let to_remove = releases.len() - keep_releases as usize;
-            for old in releases.iter().take(to_remove) {
-                let old_path = format!("{releases_dir}/{old}");
-                output_buf.push_str(&format!("==> Removing old release {old}\n"));
-                let _ = std::fs::remove_dir_all(&old_path);
-            }
-        }
+    for old in expired_releases(&releases, keep_releases) {
+        output_buf.push_str(&format!("==> Removing old release {old}\n"));
+        let _ = releases.remove(&old);
     }
 
     output_buf.push_str("==> Zero-downtime deploy complete\n");
@@ -808,8 +887,10 @@ pub fn list_releases(domain: &str) -> Result<Vec<ReleaseInfo>, String> {
         .ok()
         .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()));
 
-    if !Path::new(&releases_dir).exists() {
-        return Ok(Vec::new());
+    match std::fs::symlink_metadata(&releases_dir) {
+        Err(_) => return Ok(Vec::new()),
+        Ok(m) if !m.is_dir() => return Err("`releases` is not a directory".into()),
+        Ok(_) => {}
     }
 
     let mut releases: Vec<ReleaseInfo> = std::fs::read_dir(&releases_dir)
@@ -859,35 +940,18 @@ pub struct ReleaseInfo {
 /// Activate (rollback to) a specific release by updating the current symlink.
 pub fn activate_release(domain: &str, release_id: &str) -> Result<(), String> {
     // Validate release_id format (timestamp only, no path traversal)
-    if release_id.is_empty() || release_id.len() > 20
-        || !release_id.chars().all(|c| c.is_ascii_digit())
-    {
+    if !is_release_id(release_id) {
         return Err("Invalid release ID".into());
     }
 
-    let releases_dir = format!("{WEBROOT}/{domain}/releases");
-    let release_dir = format!("{releases_dir}/{release_id}");
-    let current_link = format!("{WEBROOT}/{domain}/current");
+    let site_dir = format!("{WEBROOT}/{domain}");
+    let site = PinnedDir::open(Path::new(&site_dir))
+        .map_err(|e| format!("Cannot open {site_dir}: {e}"))?;
+    site.child("releases", false)
+        .and_then(|releases| releases.child(release_id, false))
+        .map_err(|_| format!("Release {release_id} not found"))?;
 
-    if !Path::new(&release_dir).is_dir() {
-        return Err(format!("Release {release_id} not found"));
-    }
-
-    // Atomic swap
-    let tmp_link = format!("{current_link}.tmp.{release_id}");
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&tmp_link);
-        std::os::unix::fs::symlink(&release_dir, &tmp_link)
-            .map_err(|e| format!("Failed to create symlink: {e}"))?;
-        std::fs::rename(&tmp_link, &current_link)
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_link);
-                format!("Failed to swap symlink: {e}")
-            })?;
-    }
-
-    Ok(())
+    swap_current(&site, &format!("{site_dir}/releases/{release_id}"), release_id)
 }
 
 /// Generate an SSH deploy key pair for a site.
@@ -1344,5 +1408,114 @@ mod ownership_tests {
     fn nix_is_root() -> bool {
         std::process::Command::new("id").arg("-u").output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0").unwrap_or(false)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod atomic_tree_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dp-atomic-{}", uuid::Uuid::new_v4()));
+        for sub in ["release", "shared", "outside/uploads"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("outside/uploads/keep"), "victim").unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn pin(p: PathBuf) -> PinnedDir {
+        PinnedDir::open(&p).unwrap()
+    }
+
+    fn link(top: &Path, shared: &[&str]) -> Result<(), String> {
+        let shared_dir = top.join("shared").to_string_lossy().to_string();
+        link_shared(&pin(top.join("release")), &pin(top.join("shared")), &shared_dir, shared)
+    }
+
+    #[test]
+    fn a_link_in_the_repository_never_aims_sharing_elsewhere() {
+        let top = scratch();
+        symlink(top.join("outside"), top.join("release/wp-content")).unwrap();
+        assert!(link(&top, &["wp-content/uploads"]).is_err());
+        assert_eq!(std::fs::read_to_string(top.join("outside/uploads/keep")).unwrap(), "victim");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn a_link_inside_shared_is_refused() {
+        let top = scratch();
+        symlink(top.join("outside"), top.join("shared/wp-content")).unwrap();
+        assert!(link(&top, &["wp-content/new"]).is_err());
+        assert!(!top.join("outside/new").exists());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn an_ordinary_release_gets_its_shared_links() {
+        let top = scratch();
+        std::fs::create_dir_all(top.join("release/wp-content/uploads")).unwrap();
+        link(&top, &["wp-content/uploads", ".env"]).unwrap();
+        for s in ["wp-content/uploads", ".env"] {
+            assert_eq!(std::fs::read_link(top.join("release").join(s)).unwrap(), top.join("shared").join(s));
+        }
+        assert!(top.join("shared/.env").is_file());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn a_linked_releases_directory_is_refused() {
+        let top = scratch();
+        symlink(top.join("outside"), top.join("releases")).unwrap();
+        assert!(pin(top.clone()).child("releases", true).is_err());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn only_old_release_ids_expire() {
+        let top = scratch();
+        for n in ["20260101000000", "20260102000000", "20260103000000", "another-site"] {
+            std::fs::create_dir_all(top.join("shared").join(n)).unwrap();
+        }
+        assert_eq!(expired_releases(&pin(top.join("shared")), 2), ["20260101000000"]);
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[tokio::test]
+    async fn the_first_copy_lands_in_shared_itself_and_follows_no_link() {
+        let top = scratch();
+        std::fs::create_dir_all(top.join("releases/1/data")).unwrap();
+        std::fs::write(top.join("releases/1/data/f"), "kept").unwrap();
+        std::fs::create_dir_all(top.join("shared/data")).unwrap();
+        std::fs::create_dir_all(top.join("shared/wp-content/uploads")).unwrap();
+        symlink(top.join("outside"), top.join("releases/1/wp-content")).unwrap();
+        symlink(top.join("releases/1"), top.join("current")).unwrap();
+        copy_from_previous(
+            &pin(top.clone()),
+            &pin(top.join("releases")),
+            &pin(top.join("shared")),
+            &["data", "wp-content/uploads"],
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(top.join("shared/data/f")).unwrap(), "kept");
+        assert!(!top.join("shared/wp-content/uploads/keep").exists());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn a_finding_through_a_link_is_not_acted_on() {
+        let top = scratch();
+        std::fs::create_dir_all(top.join("www/mine")).unwrap();
+        std::fs::create_dir_all(top.join("www/theirs")).unwrap();
+        std::fs::write(top.join("www/theirs/index.php"), "x").unwrap();
+        symlink(top.join("www/theirs/index.php"), top.join("www/mine/shell.php")).unwrap();
+        let apply = |p: &str| {
+            crate::services::security::site_file(&top.join("www"), top.join(p).to_str().unwrap())
+        };
+        assert!(apply("www/mine/shell.php").is_err());
+        assert!(apply("www/theirs/index.php").is_ok());
+        std::fs::remove_dir_all(&top).ok();
     }
 }

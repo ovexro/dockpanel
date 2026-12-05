@@ -122,10 +122,91 @@ impl SitePath {
         Ok((self.walk(&names, create)?, leaf.to_os_string()))
     }
 
+    /// Move the entry out of the site, to a path no site user can write.
+    pub fn move_to(&self, destination: &Path) -> io::Result<()> {
+        let (dir, leaf) = self.open_parent(false)?;
+        std::fs::rename(at(&dir, leaf), destination)
+    }
+
     /// Open the file for reading.
     pub fn open_file(&self) -> io::Result<File> {
         let (dir, leaf) = self.open_parent(false)?;
         open_regular(OpenOptions::new().read(true), &at(&dir, leaf))
+    }
+}
+
+/// A directory held open, for work in a tree whose entries another user can
+/// rename or replace. Every name is looked up inside the held directory and a
+/// symlink is never walked through.
+#[derive(Debug)]
+pub struct PinnedDir(File);
+
+fn plain_name(name: &OsStr) -> io::Result<&OsStr> {
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(n)), None) if n == name => Ok(name),
+        _ => Err(io::Error::other("not a plain file name")),
+    }
+}
+
+impl PinnedDir {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        open_dir_nofollow(path).map(Self)
+    }
+
+    /// The held directory as a path that stays valid for child processes too,
+    /// whatever the directory is called by now. Only while `self` is alive.
+    pub fn proc_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd()))
+    }
+
+    /// `name` inside the held directory.
+    pub fn entry(&self, name: impl AsRef<OsStr>) -> io::Result<PathBuf> {
+        Ok(self.proc_path().join(plain_name(name.as_ref())?))
+    }
+
+    /// Open the directory `name`, creating it first when asked. A symlink or a
+    /// file in its place is an error.
+    pub fn child(&self, name: impl AsRef<OsStr>, create: bool) -> io::Result<Self> {
+        let next = self.entry(name)?;
+        if create {
+            match std::fs::create_dir(&next) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        open_dir_nofollow(&next).map(Self)
+    }
+
+    /// The directory holding the last component of a relative path, and that
+    /// component. Every folder on the way is opened as by [`Self::child`].
+    pub fn parent_of(&self, relative: &str, create: bool) -> io::Result<(Self, OsString)> {
+        let mut parts = Vec::new();
+        for c in Path::new(relative).components() {
+            match c {
+                Component::Normal(n) => parts.push(n),
+                Component::CurDir => {}
+                _ => return Err(io::Error::other("invalid path component")),
+            }
+        }
+        let leaf = parts.pop().ok_or_else(|| io::Error::other("empty path"))?;
+        let mut dir = Self(self.0.try_clone()?);
+        for name in parts {
+            dir = dir.child(name, create)?;
+        }
+        Ok((dir, leaf.to_os_string()))
+    }
+
+    /// Delete whatever `name` is. A symlink is removed as a link. A missing
+    /// entry is not an error.
+    pub fn remove(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+        let victim = self.entry(name)?;
+        match std::fs::symlink_metadata(&victim) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&victim),
+            Ok(_) => std::fs::remove_file(&victim),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 

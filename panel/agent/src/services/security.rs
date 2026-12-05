@@ -1,3 +1,4 @@
+use std::path::Path;
 use serde::Serialize;
 use crate::safe_cmd::safe_command;
 
@@ -1020,6 +1021,27 @@ pub async fn panel_jail_status() -> bool {
     std::path::Path::new("/etc/fail2ban/jail.d/dockpanel.conf").exists()
 }
 
+/// The finding's file, as an entry inside one site. A path that goes through a
+/// symlink is refused: the site's user can point one at another site's file,
+/// and acting on the target would delete something the finding never named.
+pub(crate) fn site_file(webroot: &Path, target: &str) -> Result<crate::services::files::SitePath, String> {
+    let canonical = std::fs::canonicalize(target)
+        .map_err(|e| format!("Cannot resolve path {target}: {e}"))?;
+    if canonical != Path::new(target) {
+        return Err(format!("{target} goes through a symlink; inspect and remove it by hand"));
+    }
+    let mut parts = canonical
+        .strip_prefix(webroot)
+        .map_err(|_| format!("Only files under {} can be changed", webroot.display()))?
+        .components();
+    let site = parts.next().ok_or("Not a file inside a site")?;
+    let rest = parts.as_path().to_str().filter(|r| !r.is_empty()).ok_or("Not a file inside a site")?;
+    if !canonical.is_file() {
+        return Err(format!("{target} is not a file"));
+    }
+    crate::services::files::SitePath::new(&webroot.join(site), rest)
+}
+
 /// Apply a recommended fix for a security finding.
 pub async fn apply_fix(fix_type: &str, target: &str) -> Result<String, String> {
     match fix_type {
@@ -1038,28 +1060,16 @@ pub async fn apply_fix(fix_type: &str, target: &str) -> Result<String, String> {
             Ok("SSH root login disabled".into())
         }
         "remove_file" => {
-            // Remove a suspicious file (malware) — canonicalize to prevent symlink attacks
-            let canonical = std::fs::canonicalize(target)
-                .map_err(|e| format!("Cannot resolve path {target}: {e}"))?;
-            let canonical_str = canonical.to_string_lossy();
-            if !canonical_str.starts_with("/var/www/") {
-                return Err("Can only remove files under /var/www".into());
-            }
-            tokio::fs::remove_file(&canonical).await
-                .map_err(|e| format!("Failed to remove {}: {e}", canonical_str))?;
-            Ok(format!("File removed: {}", canonical_str))
+            // Remove a suspicious file (malware).
+            let file = site_file(Path::new("/var/www"), target)?;
+            crate::services::files::delete_entry(&file).await?;
+            Ok(format!("File removed: {target}"))
         }
         "quarantine_file" => {
-            let canonical = std::fs::canonicalize(target)
-                .map_err(|e| format!("Cannot resolve path {target}: {e}"))?;
-            let canonical_str = canonical.to_string_lossy();
-            if !canonical_str.starts_with("/var/www/") {
-                return Err("Can only quarantine files under /var/www".into());
-            }
-            let target = canonical_str.as_ref();
+            let file = site_file(Path::new("/var/www"), target)?;
             let quarantine_dir = "/var/lib/dockpanel/quarantine";
             std::fs::create_dir_all(quarantine_dir).ok();
-            let filename = std::path::Path::new(target)
+            let filename = Path::new(target)
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or("unknown");
@@ -1068,8 +1078,7 @@ pub async fn apply_fix(fix_type: &str, target: &str) -> Result<String, String> {
                 .unwrap_or_default()
                 .as_secs();
             let quarantine_path = format!("{quarantine_dir}/{timestamp}_{filename}");
-            tokio::fs::rename(target, &quarantine_path)
-                .await
+            file.move_to(Path::new(&quarantine_path))
                 .map_err(|e| format!("Failed to quarantine {target}: {e}"))?;
             Ok(format!("File quarantined: {target} -> {quarantine_path}"))
         }
