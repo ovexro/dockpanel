@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — parallel multi-PHP (8.1–8.5) on RPM distros via Remi SCL
+
+- **Remi SCL multi-PHP on RPM (`pkg.rs`, `php.rs`, `nginx.rs`, `service_installer.rs`, `Settings.tsx`):** On explicit admin installation of a PHP version not offered by the distro's own repos (or a second parallel version alongside system `php-fpm`), DockPanel configures Remi (`remi-release`, plus EPEL and CRB on EL9/EL10) and installs parallel `php{XY}-php-fpm` / `php{XY}-php-cli` + extensions with per-version sockets (`/var/opt/remi/php{XY}/run/php-fpm/www.sock`) and checked `nginx` socket ACLs. Native distro PHP installs never touch Remi. Failed fresh Remi installs roll back by removing the `remi-release` RPM package and cleaning leftover `.repo` files, and `remi_repo_installed()` checks both the RPM package and `remi-safe.repo` so retries recover cleanly.
+- **PHP version picker & docs disclosure (`PhpVersionPicker.tsx`, `docs/guides/php-versions.md`):** `GET /php/versions` exposes a per-version `third_party_repo` notice (only on distros supported by `remi_release_url`, never on RHEL/Oracle Linux) when installing that version will add Remi (and EPEL/CRB); `PhpVersionPicker` displays it before and during install, and `docs/guides/php-versions.md` documents third-party PHP repositories, the Remi-only `PATH` note, and verified removal/undo commands.
+- **PHP extension manager & multi-PHP status fixes:** Strips `.arch` via `rsplit_once('.')` only on RPM (preserving Debian `php8.3-gd`), lists packages through `pkg::dnf_query` with `--setopt=skip_if_unavailable=True`, formats stock RPM extensions as `php-{extension}`, surfaces all installed PHP versions in `/services/install-status` and `Settings.tsx`, and scopes Remi uninstalls surgically to `{prefix}-php-*`. Pin: `tests/rpm-remi-multi-php-pin-e2e.sh`.
+
 ### Fixed — a package query could kill the agent on the RHEL family
 
 v2.244.0 ran dnf queries inside the agent unit with their own metadata cache. With EPEL enabled and a cold

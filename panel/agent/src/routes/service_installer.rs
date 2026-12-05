@@ -55,15 +55,59 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     // Keep these version lists in lock-step with php.rs ALLOWED_VERSIONS — both
     // installer paths (setup.sh, php.rs, this file) install `php{ver}-fpm`
     // directly (never the `php-fpm` metapackage), so a missing version here
-    // reports an installed+running PHP as absent on the Services page.
-    let php_installed = is_installed("php-fpm").await || is_installed("php8.5-fpm").await || is_installed("php8.4-fpm").await || is_installed("php8.3-fpm").await || is_installed("php8.2-fpm").await || is_installed("php8.1-fpm").await;
-    // Debian names the unit per version (`php8.3-fpm`); the RHEL family has a
-    // single `php-fpm`. Checking only the versioned names reported an active
-    // PHP as stopped on every RPM box (s265) — the same shape as the dpkg
-    // problem one line above, in the service manager instead of the package
-    // manager.
-    let php_running = is_active("php8.5-fpm").await || is_active("php8.4-fpm").await || is_active("php8.3-fpm").await || is_active("php8.2-fpm").await || is_active("php8.1-fpm").await
-        || is_active("php-fpm").await;
+    // reports an installed+running PHP as absent on the Services page. On RPM
+    // hosts, Remi SCL parallel versions (`php81-php-fpm`..`php85-php-fpm`) also
+    // count as installed/running alongside any system `php-fpm`.
+    let is_rpm = crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm;
+    let sys_rpm_php = if is_rpm {
+        crate::services::pkg::installed_php_version().await
+    } else {
+        None
+    };
+    let mut php_versions: Vec<String> = Vec::new();
+    let mut php_installed = false;
+    let mut php_running = false;
+    for v in ["8.5", "8.4", "8.3", "8.2", "8.1"] {
+        if is_rpm {
+            let remi = crate::services::pkg::is_remi_php_installed(v).await;
+            let sys = sys_rpm_php.as_deref() == Some(v);
+            if remi || sys {
+                php_versions.push(v.to_string());
+                php_installed = true;
+            }
+            if remi
+                && let Some(unit) = crate::services::pkg::remi_php_fpm_unit(v)
+                && is_active(&unit).await
+            {
+                php_running = true;
+            }
+            if sys && is_active("php-fpm").await {
+                php_running = true;
+            }
+        } else if is_installed(&format!("php{v}-fpm")).await {
+            php_versions.push(v.to_string());
+            php_installed = true;
+            if is_active(&format!("php{v}-fpm")).await {
+                php_running = true;
+            }
+        }
+    }
+    if is_rpm {
+        if let Some(ref sv) = sys_rpm_php
+            && !php_versions.contains(sv)
+        {
+            php_versions.push(sv.clone());
+            php_installed = true;
+            if is_active("php-fpm").await {
+                php_running = true;
+            }
+        }
+    } else if !php_installed && is_installed("php-fpm").await {
+        php_installed = true;
+        if is_active("php-fpm").await {
+            php_running = true;
+        }
+    }
     let certbot_installed = which("certbot").await;
     let ufw_installed = which("ufw").await;
     let ufw_active = is_ufw_active().await;
@@ -80,7 +124,9 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let fail2ban_running = is_active("fail2ban").await;
 
     // Detect installed PHP version
-    let php_version = detect_php_version().await;
+    let php_version = detect_php_version()
+        .await
+        .or_else(|| php_versions.first().cloned());
 
     let redis_installed = crate::services::pkg::redis_server_installed().await;
     let redis_unit = crate::services::pkg::service_name("redis-server").await;
@@ -102,7 +148,7 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let sshpass_installed = which("sshpass").await;
 
     Ok(Json(serde_json::json!({
-        "php": { "installed": php_installed, "running": php_running, "version": php_version },
+        "php": { "installed": php_installed, "running": php_running, "version": php_version, "versions": php_versions },
         "certbot": { "installed": certbot_installed },
         "ufw": { "installed": ufw_installed, "active": ufw_active },
         "firewall": { "backend": fw_backend, "installed": fw_installed, "active": fw_active },
@@ -878,6 +924,19 @@ async fn install_composer() -> Result<Json<serde_json::Value>, ApiErr> {
 
 // ── PHP uninstaller ─────────────────────────────────────────────────────
 
+async fn stop_and_disable_unit(unit: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(120),
+        safe_command("systemctl").args(["stop", unit]).output(),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(120),
+        safe_command("systemctl").args(["disable", unit]).output(),
+    )
+    .await;
+}
+
 async fn uninstall_php() -> Result<Json<serde_json::Value>, ApiErr> {
     use crate::services::pkg;
 
@@ -888,25 +947,33 @@ async fn uninstall_php() -> Result<Json<serde_json::Value>, ApiErr> {
 
     let version = detect_php_version().await.unwrap_or_else(|| "8.3".to_string());
 
-    // Stop and disable PHP-FPM under whichever unit name this family uses.
-    let unit = pkg::service_name(&format!("php{version}-fpm")).await;
-    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["stop", &unit]).output()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["disable", &unit]).output()).await;
-
-    // Purge every PHP package. The glob is family-specific and deliberately
-    // NOT routed through `pkg::remove` — that translates package NAMES, and a
-    // glob is not a name; passing `php8.3-*` through the map would produce
-    // something that matches nothing. Debian's packages are versioned, the
-    // RHEL family's are not, so the two patterns differ in shape as well as
-    // spelling.
-    let glob = if pkg::manager().await == pkg::PkgMgr::Rpm {
-        "php-*".to_string()
-    } else {
-        format!("php{version}-*")
-    };
+    // Stop/disable PHP-FPM units and build the family-specific purge command.
+    // On RPM hosts, handle both Remi SCL parallel versions (`{prefix}-php-*`)
+    // and system `php-fpm` (`php-*`) so Remi-only hosts uninstall cleanly too.
     let cmd = if pkg::manager().await == pkg::PkgMgr::Rpm {
-        format!("dnf remove -y '{glob}'")
+        let mut patterns: Vec<String> = Vec::new();
+        for v in ["8.5", "8.4", "8.3", "8.2", "8.1"] {
+            if pkg::is_remi_php_installed(v).await {
+                if let Some(unit) = pkg::remi_php_fpm_unit(v) {
+                    stop_and_disable_unit(&unit).await;
+                }
+                if let Some(prefix) = pkg::remi_php_prefix(v) {
+                    patterns.push(format!("'{prefix}-php-*'"));
+                }
+            }
+        }
+        let has_system_php = pkg::installed_php_version().await.is_some();
+        if has_system_php || patterns.is_empty() {
+            stop_and_disable_unit("php-fpm").await;
+            patterns.push("'php-*'".to_string());
+        }
+        format!("dnf remove -y {}", patterns.join(" "))
     } else {
+        // Stop and disable PHP-FPM under whichever unit name this family uses.
+        let unit = pkg::service_name(&format!("php{version}-fpm")).await;
+        stop_and_disable_unit(&unit).await;
+
+        let glob = format!("php{version}-*");
         format!("DEBIAN_FRONTEND=noninteractive apt-get purge -y {glob} && apt-get autoremove -y")
     };
 
@@ -1212,15 +1279,24 @@ async fn is_ufw_active() -> bool {
 }
 
 async fn detect_php_version() -> Option<String> {
-    let output = tokio::time::timeout(
+    if let Ok(Ok(output)) = tokio::time::timeout(
         Duration::from_secs(120),
-        safe_command("php").args(["-r", "echo PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;"]).output()
-    ).await.ok()?.ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        None
+        safe_command("php")
+            .args(["-r", "echo PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;"])
+            .output(),
+    )
+    .await
+        && output.status.success()
+    {
+        return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
     }
+    // Fall back to Remi SCL binaries when only parallel RPM PHP versions are installed.
+    for v in ["8.5", "8.4", "8.3", "8.2", "8.1"] {
+        if crate::services::pkg::is_remi_php_installed(v).await {
+            return Some(v.to_string());
+        }
+    }
+    None
 }
 
 // ── WAF (ModSecurity3 + OWASP CRS) installer ───────────────────────

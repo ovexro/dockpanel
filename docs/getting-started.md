@@ -19,7 +19,7 @@ Docker and Nginx are installed automatically if not already present.
 > **On the RHEL family (CentOS, Rocky, AlmaLinux, Fedora)** the panel, sites, PHP, SSL,
 > Docker apps and the **optional-service installers** all work, and the installer configures
 > firewalld and SELinux for you. Redis, Node.js, PowerDNS, the WAF, Cloudflare Tunnel,
-> Composer, Fail2Ban and PHP extensions were each installed from the panel on Rocky 9.8.
+> Composer, Fail2Ban and PHP extensions were each installed from the panel on Rocky 9.8. Additional parallel PHP versions (8.1–8.5) can be installed on explicit admin request via the Remi repository — see [PHP Versions](guides/php-versions.md) for details and undo steps.
 > Two deliberate exceptions remain: the **mail server** still refuses on RPM (the packages
 > resolve, but its configuration layout has not been driven there yet), and **UFW** refuses
 > on any box already running firewalld — installing it would create a second rule set that

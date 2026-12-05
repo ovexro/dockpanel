@@ -86,7 +86,9 @@ install as it runs.
 
 The Settings → Services PHP tile is a different thing: it installs whatever
 version the distribution offers and takes no version argument, so it cannot be
-used to get a *specific* one.
+used to get a *specific* one. See [PHP Versions](php-versions.md) for how
+parallel versions and third-party repositories (Sury, Ondřej, Remi) work and
+how to remove them.
 
 From the CLI:
 
