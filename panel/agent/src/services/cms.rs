@@ -2,6 +2,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use sha2::{Digest, Sha256};
 use crate::safe_cmd::{safe_command, web_command};
+use crate::services::files;
 
 const COMPOSER: &str = "/usr/local/bin/composer";
 const SITE_ROOT: &str = "/var/www";
@@ -379,6 +380,16 @@ pub async fn install_drupal(
     Ok("Drupal installed successfully".into())
 }
 
+/// Make `/var/www/{domain}/public` a folder the web user can fill. A symlink in
+/// its place is an error, and the ownership change acts on the folder held open.
+fn hand_docroot_to_web_user(domain: &str) -> std::io::Result<()> {
+    let public = files::PinnedDir::open(std::path::Path::new(SITE_ROOT))?
+        .child(domain, true)?
+        .child("public", true)?;
+    let (uid, gid) = files::web_user().ok_or_else(|| std::io::Error::other("no web user"))?;
+    std::os::unix::fs::chown(public.proc_path(), Some(uid), Some(gid))
+}
+
 /// Install Joomla into /var/www/{domain}/public/.
 pub async fn install_joomla(
     domain: &str,
@@ -394,10 +405,10 @@ pub async fn install_joomla(
     validate_domain(domain)?;
     let public_dir = format!("{SITE_ROOT}/{domain}/public");
 
-    // Create document root
-    tokio::fs::create_dir_all(&public_dir)
-        .await
-        .map_err(|e| format!("Failed to create directory: {e}"))?;
+    // Create document root. The site's own user may be able to write in the
+    // site folder, so `public` must be a real folder, held open while root hands
+    // it over; everything after this runs as the web user.
+    hand_docroot_to_web_user(domain).map_err(|e| format!("Failed to prepare {public_dir}: {e}"))?;
 
     // Resolve the latest release via GitHub's Releases API (not the old
     // `-sI` redirect-header trick): the same response carries both the tag
@@ -456,16 +467,18 @@ pub async fn install_joomla(
     }
     drop(zip_bytes);
 
-    // Extract
-    run_cmd("unzip", &["-o", &zip_path, "-d", &public_dir], DOWNLOAD_TIMEOUT).await?;
+    // Extract, as the web user: a symlink anywhere in the document root must
+    // not steer a root write.
+    std::fs::set_permissions(&zip_path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .map_err(|e| format!("Failed to open up the package for extraction: {e}"))?;
+    let extracted =
+        run_cmd_in(&public_dir, "unzip", &["-o", "-q", &zip_path, "-d", &public_dir], DOWNLOAD_TIMEOUT).await;
 
-    // Clean up zip
+    // Clean up zip, whether or not it extracted
     tokio::fs::remove_file(&zip_path).await.ok();
+    extracted?;
 
     // Joomla's CLI runs from the site's tree, so as the web user.
-    chown_site(&public_dir).await;
-    // It also creates configuration.php directly in the docroot.
-    safe_command("chown").args(["www-data:www-data", &public_dir]).output().await.ok();
     let install_php = format!("{public_dir}/installation/joomla.php");
     run_cmd_in(
         &public_dir,
@@ -490,8 +503,12 @@ pub async fn install_joomla(
     )
     .await?;
 
-    chown_site(&public_dir).await;
-    secure_credential_file(&format!("{public_dir}/configuration.php")).await;
+    // Same as `secure_credential_file`, through the pinned layer.
+    if let Ok(config) = files::resolve_safe_path(domain, "public/configuration.php") {
+        if let Err(e) = files::chmod_existing(&config, 0o640).await {
+            tracing::warn!("Could not tighten configuration.php for {domain}: {e}");
+        }
+    }
 
     Ok("Joomla installed successfully".into())
 }

@@ -195,7 +195,7 @@ if bodyhas "$CMS" "^pub async fn install_drupal" "secure_credential_file" && \
 else
   bad "install_drupal no longer secures settings.php's permissions"
 fi
-if bodyhas "$CMS" "^pub async fn install_joomla" "secure_credential_file" && \
+if bodyhas "$CMS" "^pub async fn install_joomla" "chmod_existing(&config, 0o640)" && \
    bodyhas "$CMS" "^pub async fn install_joomla" "configuration.php"; then
   ok "install_joomla secures the generated configuration.php"
 else

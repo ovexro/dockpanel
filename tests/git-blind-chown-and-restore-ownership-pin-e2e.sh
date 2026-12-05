@@ -146,7 +146,17 @@ assert_split_chown "$MIGRATION" "fn import_site_files" "import_site_files"
 echo
 echo "── 5. G6: cms.rs::chown_site — one shared-helper fix covers all 5 installers ──"
 assert_split_chown "$CMS" "fn chown_site" "chown_site"
-for site in install_laravel install_drupal install_joomla install_symfony install_codeigniter; do
+# Joomla hands nothing over after the fact: it unpacks as the web user, so it
+# must have no recursive chown of its own at all (the document root is
+# replaceable by the site's owner, and reading it by path follows a symlink).
+if bodyhas "$CMS" "fn install_joomla" 'run_cmd_in(&public_dir, "unzip"' && \
+   ! bodyhas "$CMS" "fn install_joomla" "chown_site(" && \
+   ! bodyhas "$CMS" "fn install_joomla" 'safe_command("chown")'; then
+  ok "install_joomla unpacks as the web user and chowns no tree itself"
+else
+  bad "install_joomla chowns by path again, or unpacks as root"
+fi
+for site in install_laravel install_drupal install_symfony install_codeigniter; do
   if bodyhas "$CMS" "fn $site" "chown_site("; then
     ok "$site still routes ownership through the shared chown_site helper"
   else

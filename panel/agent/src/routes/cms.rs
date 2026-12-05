@@ -16,6 +16,12 @@ struct CmsInstallRequest {
     db_host: Option<String>,
 }
 
+/// The Composer-based installers run Composer, and every package script it
+/// pulls in, as root inside a folder the site's owner can come to control. They
+/// stay off until rebuilt to run as the web user. (They could not succeed
+/// anyway: the new site's `public/` makes `create-project` refuse the folder.)
+const COMPOSER_INSTALLS_DISABLED: bool = true;
+
 fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({"error": msg})))
 }
@@ -87,6 +93,16 @@ async fn install(
         && !is_valid_db_host(db_host)
     {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid db_host"));
+    }
+
+    if COMPOSER_INSTALLS_DISABLED
+        && matches!(body.cms.as_str(), "laravel" | "drupal" | "symfony" | "codeigniter")
+    {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "One-click Laravel, Drupal, Symfony and CodeIgniter installs are not available \
+             in this release. Create a PHP site and deploy the application from Git or upload it.",
+        ));
     }
 
     let title = body.title.as_deref().unwrap_or("My Site");
