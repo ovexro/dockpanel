@@ -35,6 +35,11 @@ async fn main() {
         print!("{}", services::agent_unit::AGENT_UNIT);
         std::process::exit(0);
     }
+    // A site app's start: runs as the web user, never as the daemon.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|a| a == services::env_exec::FLAG) {
+        std::process::exit(services::env_exec::run(&argv[1..]));
+    }
     // An unrecognised option must be an ERROR, not a daemon. Every version
     // before this one ignored its arguments entirely and went straight to
     // binding the agent socket, so `dockpanel-agent --anything` silently
@@ -288,6 +293,13 @@ async fn main() {
     // thing that does reach them (six-hourly self-update), so it carries the
     // unit. No-op when the bytes already match, which is every panel box.
     tokio::spawn(services::agent_unit::heal_agent_unit());
+
+    // App units written by earlier versions have PID1 read the tenant's .env.
+    tokio::task::spawn_blocking(|| match services::app_process::migrate_env_file_units() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("Moved {n} app unit(s) off EnvironmentFile"),
+        Err(e) => tracing::error!("Could not move app units off EnvironmentFile: {e}"),
+    });
 
     // Auto-update lines written by earlier versions run wp-cli as root.
     tokio::spawn(async {

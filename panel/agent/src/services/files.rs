@@ -492,6 +492,29 @@ pub async fn write_file_as(target: &SitePath, content: &str, as_who: WriteAs) ->
     Ok(())
 }
 
+/// Create a file that must not exist yet. `O_EXCL` also refuses a symlink in
+/// its place, dangling or not. `false` when something is already there.
+pub fn create_new_file(target: &SitePath, bytes: &[u8], owner: (u32, u32)) -> io::Result<bool> {
+    let (dir, leaf) = target.open_parent(false)?;
+    let path = at(&dir, leaf);
+    let mut file = match OpenOptions::new().write(true).create_new(true).mode(0o644).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let written = file.write_all(bytes).and_then(|()| {
+        match unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 /// Write an uploaded file in place (an existing file keeps its owner and mode).
 pub async fn upload_file(target: &SitePath, bytes: &[u8]) -> Result<(), String> {
     let (dir, leaf) = target

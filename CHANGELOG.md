@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a Node or Python site could read any file on the host through its `.env`
+
+The app's systemd unit loaded `.env` with `EnvironmentFile=`, which systemd reads as root. The site's owner controls
+that file, so making it a symlink put the contents of a root-only file, including the panel's own secrets, into the
+app's environment. The app now loads `.env` itself, as `www-data`. Existing app services are rewritten and restarted
+when the updated agent starts.
+
+**If anyone other than an administrator you trust has had a Node or Python site on your server, treat the panel's
+secrets as exposed:** change `JWT_SECRET` and any other credential kept in a root-only `KEY=value` file.
+
+**What changes for you:** `.env` must be readable by `www-data`. Variable syntax is unchanged.
+
+### Fixed — image optimisation no longer runs as root on the site's files
+
+"Optimise images" ran the converters as root and wrote beside each image by name, so a symlink in the output's place
+made root create a file anywhere the agent may write. Converters now run as `www-data` in a private folder, and the
+result is created in the folder held open, owned like the source image. Pin: `tests/tenant-code-not-root-pin-e2e.sh`.
+
 ### Fixed — a site owner's own code no longer runs as root
 
 Several features ran, as root, something the owner of a site can write. Any account with a site could use them to

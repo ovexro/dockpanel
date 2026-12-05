@@ -2733,40 +2733,25 @@ async fn optimize_images(
     let mut skipped = 0u32;
     let mut saved_bytes: i64 = 0;
 
+    let site_root = std::path::PathBuf::from(format!("/var/www/{domain}"));
     for file in &files {
-        let output_file = match format {
-            "avif" => format!("{file}.avif"),
-            _ => format!("{file}.webp"),
-        };
+        let Ok(relative) = std::path::Path::new(file).strip_prefix(&site_root) else { continue };
+        let Some(relative) = relative.to_str() else { continue };
 
-        // Skip if already converted
-        if std::path::Path::new(&output_file).exists() {
+        // Skip if already converted (a symlink there counts, wherever it points)
+        if std::fs::symlink_metadata(format!("{file}.{format}")).is_ok() {
             skipped += 1;
             continue;
         }
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            match format {
-                "avif" => safe_command("avifenc")
-                    .args(["--min", "0", "--max", "63",
-                           "-a", "end-usage=q",
-                           "-a", &format!("cq-level={}", 100 - quality),
-                           "-a", "tune=ssim",
-                           file, &output_file])
-                    .output(),
-                _ => safe_command("cwebp")
-                    .args(["-q", &quality.to_string(), file, "-o", &output_file])
-                    .output(),
+        use services::image_optimize::Outcome;
+        match services::image_optimize::convert(&site_root, relative, format, quality).await {
+            Outcome::Converted(saved) => {
+                saved_bytes += saved;
+                converted += 1;
             }
-        ).await;
-
-        if result.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false) {
-            // Calculate savings
-            if let (Ok(orig), Ok(opt)) = (std::fs::metadata(file), std::fs::metadata(&output_file)) {
-                saved_bytes += orig.len() as i64 - opt.len() as i64;
-            }
-            converted += 1;
+            Outcome::Skipped => skipped += 1,
+            Outcome::Failed => {}
         }
     }
 

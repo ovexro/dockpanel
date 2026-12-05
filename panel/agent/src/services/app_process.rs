@@ -43,6 +43,67 @@ pub fn owned_service_name(domain: &str) -> Option<String> {
     Some(svc)
 }
 
+/// Where every installer puts the agent; app units start through it.
+const AGENT_BIN: &str = "/usr/local/bin/dockpanel-agent";
+
+/// An old unit's text with `.env` loaded by the app's own user instead of PID1,
+/// or `None` when there is nothing to change.
+fn without_environment_file(unit: &str) -> Option<String> {
+    let env_file = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("EnvironmentFile=-"))
+        .filter(|p| p.starts_with("/var/www/"))?
+        .to_string();
+    let flag = crate::services::env_exec::FLAG;
+    let mut out = String::new();
+    for line in unit.lines() {
+        if line.starts_with("EnvironmentFile=") {
+            continue;
+        }
+        match line.strip_prefix("ExecStart=") {
+            Some(cmd) => out.push_str(&format!("ExecStart={AGENT_BIN} {flag} {env_file} -- {cmd}")),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Rewrite app units made by earlier versions, and restart the running ones:
+/// a process started the old way still holds whatever PID1 loaded into it.
+pub fn migrate_env_file_units() -> Result<usize, String> {
+    let mut changed = Vec::new();
+    let entries = std::fs::read_dir("/etc/systemd/system").map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(SERVICE_PREFIX) || !name.ends_with(".service") {
+            continue;
+        }
+        let Ok(unit) = std::fs::read_to_string(entry.path()) else { continue };
+        let Some(new) = without_environment_file(&unit) else { continue };
+        std::fs::write(entry.path(), new).map_err(|e| format!("{name}: {e}"))?;
+        changed.push(name);
+    }
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    for args in std::iter::once(vec!["daemon-reload"])
+        .chain(changed.iter().map(|n| vec!["try-restart", n.as_str()]))
+    {
+        let out = safe_command_sync("systemctl")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("systemctl {args:?}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(changed.len())
+}
+
 /// Create and start a systemd service for an app.
 pub fn create_app_service(
     domain: &str,
@@ -114,13 +175,12 @@ Type=simple
 User=www-data
 Group=www-data
 WorkingDirectory={working_dir}
-ExecStart={exec_start}
+ExecStart={AGENT_BIN} {env_flag} /var/www/{domain}/.env -- {exec_start}
 Restart=always
 RestartSec=5
 Environment=PORT={port}
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
-EnvironmentFile=-/var/www/{domain}/.env
 
 # Resource limits
 MemoryMax=512M
@@ -156,7 +216,8 @@ SyslogIdentifier={svc}
 
 [Install]
 WantedBy=multi-user.target
-"#
+"#,
+        env_flag = crate::services::env_exec::FLAG,
     );
 
     let unit_path = format!("/etc/systemd/system/{svc}.service");
@@ -268,3 +329,21 @@ pub fn remove_app_service(domain: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod env_file_migration_tests {
+    use super::without_environment_file;
+
+    #[test]
+    fn an_old_unit_loses_environment_file_and_keeps_its_command() {
+        let old = "[Service]\nUser=www-data\nExecStart=node server.js\nEnvironment=PORT=5000\n\
+                   EnvironmentFile=-/var/www/a.test/.env\n";
+        let new = without_environment_file(old).unwrap();
+        assert!(!new.contains("EnvironmentFile"));
+        assert!(new.contains(
+            "ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/a.test/.env -- node server.js\n"
+        ));
+        assert!(new.contains("Environment=PORT=5000\n"));
+        assert_eq!(without_environment_file(&new), None, "second run changes nothing");
+    }
+}

@@ -71,7 +71,23 @@ if has "$(code_of "$B/main.rs")" 'routes::crons::run_resync' \
   ok "lines are rewritten at start, periodically, on transfer and on role change"
 else bad "existing cron lines are not re-evaluated"; fi
 
-echo "5. negative control"
+echo "5. root does not read or write for a tenant on the way"
+U=$(code_of "$A/services/app_process.rs")
+if ! grep -q '^EnvironmentFile=' <<<"$U" && has "$U" '^ExecStart=\{AGENT_BIN\} \{env_flag\} ' \
+   && has "$(code_of "$A/main.rs")" 'migrate_env_file_units'; then
+  ok "an app's .env is loaded by the app's own user, and old units are rewritten at start"
+else bad "PID1 reads a file the site owner controls, or old units are left as they were"; fi
+if has "$(body "$A/services/env_exec.rs" 'pub fn run')" 'geteuid\(\) \} == 0'; then
+  ok "the .env loader refuses to run as root"
+else bad "the .env loader can run as root"; fi
+I=$(code_of "$A/services/image_optimize.rs")
+O=$(body "$A/routes/nginx.rs" 'async fn optimize_images')
+if has "$I" 'web_command\(tool\)' && has "$I" 'files::create_new_file' \
+   && ! has "$O" 'safe_command\("(cwebp|avifenc)"\)'; then
+  ok "images are converted as the web user and written through the pinned layer"
+else bad "image conversion runs or writes as root by path"; fi
+
+echo "6. negative control"
 if root_php 'safe_command(WP_CLI)' && root_php 'safe_command("php")'; then
   ok "the detector flags the old root invocations"
 else bad "the detector missed the defect it exists for"; fi
