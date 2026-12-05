@@ -438,6 +438,10 @@ async fn main() {
     let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
     spawn_supervised("metrics_collector", &shutdown_tx, move |rx| services::metrics_collector::run(s_db.clone(), s_agents.clone(), rx));
 
+    // Keeps every site cron running as the identity its owner is entitled to.
+    let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
+    spawn_supervised("cron_resync", &shutdown_tx, move |rx| routes::crons::run_resync(s_db.clone(), s_agents.clone(), rx));
+
     // The deploy scheduler queries EVERY server's cron deploys, so it gets the
     // registry: each row is deployed on the server that owns it. See
     // `trigger_deploy_task`.

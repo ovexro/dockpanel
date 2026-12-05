@@ -300,7 +300,7 @@ WPCLI_FILES=""
 while read -r f; do
   [ -n "$f" ] || continue
   WPCLI_FILES="${WPCLI_FILES}${f}"$'\n'
-done < <(grep -rlE 'safe_command(_sync|_unsandboxed)?\((WP_CLI|"wp")\)' panel/agent/src --include='*.rs' 2>/dev/null | sort)
+done < <(grep -rlE '(web|safe)_command(_sync|_unsandboxed)?\((WP_CLI|"wp")\)' panel/agent/src --include='*.rs' 2>/dev/null | sort)
 
 WPCLI_N=$(grep -c . <<< "$WPCLI_FILES" || true)
 if [ "${WPCLI_N:-0}" -lt 1 ]; then
@@ -322,13 +322,13 @@ fi
 
 # E2 — EVERY invocation carries --allow-root, asserted in both directions.
 # Each call site is bounded by the code's own punctuation — from the
-# `safe_command(...)` to that statement's `.output()` — never a fixed -A n (#172).
+# `wp_command().await` (the one builder) to that statement's `.output()`/`.spawn()` — never a fixed -A n (#172).
 WP_TOTAL=0; WP_ROOTED=0
 while read -r stmt; do
   [ -n "$stmt" ] || continue
   WP_TOTAL=$((WP_TOTAL+1))
   case "$stmt" in *'--allow-root'*) WP_ROOTED=$((WP_ROOTED+1));; esac
-done < <(code "$WP_SVC" | perl -0777 -ne 'while (/safe_command(?:_sync|_unsandboxed)?\((?:WP_CLI|"wp")\)(.*?)\.output\(\)/gs) { my $s=$1; $s =~ s/\s+/ /g; print "$s\n" }')
+done < <(code "$WP_SVC" | perl -0777 -ne 'while (/wp_command\(\)\s*\.await(.*?)\.(?:output|spawn)\(\)/gs) { my $s=$1; $s =~ s/\s+/ /g; print "$s\n" }')
 
 if [ "$WP_TOTAL" -eq 0 ]; then
   bad "E2 extracted no wp-cli call statements from services/wordpress.rs — this arm measures nothing"

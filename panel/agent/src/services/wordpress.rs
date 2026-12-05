@@ -1,5 +1,6 @@
 use std::process::Stdio;
-use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_unsandboxed};
+use crate::services::crontab::as_web_user;
+use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_unsandboxed, web_command};
 
 const WP_CLI: &str = "/usr/local/bin/wp";
 const WP_ROOT: &str = "/var/www";
@@ -60,6 +61,24 @@ async fn wp_inner(domain: &str, args: &[&str], skip_plugins: bool) -> Result<Str
     wp_at_root(&path, args, skip_plugins).await
 }
 
+/// wp-cli as the web user: it loads the site's `wp-config.php` and, for some
+/// verbs, its plugins and themes, all of which the site owner can write.
+async fn wp_command() -> Result<tokio::process::Command, String> {
+    ensure_cli().await?;
+    let mut cmd = web_command(WP_CLI).map_err(|e| format!("wp-cli: {e}"))?;
+    cmd.env("WP_CLI_CACHE_DIR", "/nonexistent");
+    Ok(cmd)
+}
+
+/// Give the docroot to the web user before wp-cli writes into it as that user.
+async fn hand_to_web_user(path: &str) {
+    safe_command("chown")
+        .args(["-R", "www-data:www-data", path])
+        .output()
+        .await
+        .ok();
+}
+
 /// Run a wp-cli command against an EXPLICIT filesystem root.
 ///
 /// `wp_inner` derives the root from the domain and always lands on `public/`;
@@ -80,8 +99,7 @@ pub(crate) async fn wp_at_root(
     args: &[&str],
     skip_plugins: bool,
 ) -> Result<String, String> {
-    ensure_cli().await?;
-    let mut cmd = safe_command(WP_CLI);
+    let mut cmd = wp_command().await?;
     cmd.args(args)
         .arg("--allow-root")
         .arg(format!("--path={root}"));
@@ -161,6 +179,7 @@ pub async fn themes(domain: &str) -> Result<serde_json::Value, String> {
 
 /// Update WordPress core.
 pub async fn update_core(domain: &str) -> Result<String, String> {
+    hand_to_web_user(&site_path(domain)?).await;
     let result = wp(domain, &["core", "update"]).await?;
     // Fix ownership after update
     safe_command("chown")
@@ -173,6 +192,7 @@ pub async fn update_core(domain: &str) -> Result<String, String> {
 
 /// Update all plugins.
 pub async fn update_all_plugins(domain: &str) -> Result<String, String> {
+    hand_to_web_user(&site_path(domain)?).await;
     let result = wp(domain, &["plugin", "update", "--all"]).await?;
     safe_command("chown")
         .args(["-R", "www-data:www-data", &site_path(domain)?])
@@ -184,6 +204,7 @@ pub async fn update_all_plugins(domain: &str) -> Result<String, String> {
 
 /// Update all themes.
 pub async fn update_all_themes(domain: &str) -> Result<String, String> {
+    hand_to_web_user(&site_path(domain)?).await;
     let result = wp(domain, &["theme", "update", "--all"]).await?;
     safe_command("chown")
         .args(["-R", "www-data:www-data", &site_path(domain)?])
@@ -208,6 +229,7 @@ pub async fn plugin_action(domain: &str, name: &str, action: &str) -> Result<Str
     if !is_valid_wp_slug(name) {
         return Err("Invalid plugin name. Only alphanumeric, hyphens, and underscores allowed.".into());
     }
+    hand_to_web_user(&site_path(domain)?).await;
     let result = match action {
         "activate" | "deactivate" | "update" | "delete" => {
             wp(domain, &["plugin", action, name]).await?
@@ -230,6 +252,7 @@ pub async fn theme_action(domain: &str, name: &str, action: &str) -> Result<Stri
     if !is_valid_wp_slug(name) {
         return Err("Invalid theme name. Only alphanumeric, hyphens, and underscores allowed.".into());
     }
+    hand_to_web_user(&site_path(domain)?).await;
     let result = match action {
         "activate" | "update" | "delete" => wp(domain, &["theme", action, name]).await?,
         "install" => wp(domain, &["theme", "install", name]).await?,
@@ -267,6 +290,7 @@ pub async fn install(
         .map_err(|e| format!("Failed to create site directory {path}: {e}"))?;
 
     // Download WordPress core files
+    hand_to_web_user(&path).await;
     wp(domain, &["core", "download", "--force"]).await?;
 
     // Create wp-config.php (--skip-plugins --skip-themes for safety)
@@ -282,7 +306,8 @@ pub async fn install(
     // widening this session's diff into a call-site migration).
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        safe_command(WP_CLI)
+        wp_command()
+            .await?
             .args([
                 "config",
                 "create",
@@ -314,7 +339,8 @@ pub async fn install(
     // Install WordPress (--skip-plugins --skip-themes for safety)
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        safe_command(WP_CLI)
+        wp_command()
+            .await?
             .args([
                 "core",
                 "install",
@@ -461,12 +487,15 @@ fn line_marked_for(line: &str, marker: &str) -> bool {
 pub async fn set_auto_update(domain: &str, enabled: bool) -> Result<(), String> {
     let path = site_path(domain)?;
     let marker = auto_update_marker(domain);
-    let cron_line = format!(
-        "0 3 * * * {WP_CLI} core update --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1 && \
+    let update = format!(
+        "{WP_CLI} core update --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1 && \
          {WP_CLI} plugin update --all --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1 && \
-         {WP_CLI} theme update --all --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1 \
-         {marker}"
+         {WP_CLI} theme update --all --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1"
     );
+    let cron_line = format!("0 3 * * * {} {marker}", as_web_user(&update));
+    if enabled {
+        hand_to_web_user(&path).await;
+    }
 
     // Get current crontab, FAIL-CLOSED.
     //
@@ -478,6 +507,7 @@ pub async fn set_auto_update(domain: &str, enabled: bool) -> Result<(), String> 
     // content — so a transient failure here rewrote root's entire crontab, every
     // tenant's jobs and every system entry, down to at most this one WordPress
     // line. Reached from an ordinary authenticated request naming ONE site.
+    let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
     let current = crate::services::crontab::read_crontab().await?;
 
     // Remove existing auto-update line for this domain — and ONLY this domain.
@@ -497,6 +527,40 @@ pub async fn set_auto_update(domain: &str, enabled: bool) -> Result<(), String> 
     }
 
     crate::services::crontab::write_crontab(&new_crontab).await
+}
+
+/// An auto-update line written by an earlier version runs wp-cli as root.
+/// `None` when the line is not one of those.
+fn rewrapped_auto_update_line(line: &str) -> Option<String> {
+    let (body, marker) = line.trim_end().split_once("# wp-auto-update-")?;
+    if body.starts_with("0 3 * * * setpriv ") {
+        return None;
+    }
+    let command = body.strip_prefix("0 3 * * * ")?.trim_end();
+    command
+        .starts_with(WP_CLI)
+        .then(|| format!("0 3 * * * {} # wp-auto-update-{marker}", as_web_user(command)))
+}
+
+/// Run at agent start: move existing auto-update lines off root.
+pub async fn migrate_auto_update_lines() -> Result<usize, String> {
+    let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
+    let current = crate::services::crontab::read_crontab().await?;
+    let mut changed = 0;
+    let lines: Vec<String> = current
+        .lines()
+        .map(|line| match rewrapped_auto_update_line(line) {
+            Some(new) => {
+                changed += 1;
+                new
+            }
+            None => line.to_string(),
+        })
+        .collect();
+    if changed > 0 {
+        crate::services::crontab::write_crontab(&lines.join("\n")).await?;
+    }
+    Ok(changed)
 }
 
 /// Check if auto-update cron is enabled for a domain.
@@ -548,8 +612,13 @@ pub async fn create_update_snapshot(domain: &str) -> Result<String, String> {
     let db_name_output = wp(domain, &["config", "get", "DB_NAME"]).await.unwrap_or_default();
     let db_name = db_name_output.trim();
     if !db_name.is_empty() {
+        // The snapshot folder is root's: root opens the file, wp-cli only
+        // writes to the descriptor.
         let db_path = format!("{snapshot_dir}/pre-update-{timestamp}.sql");
-        let _ = wp(domain, &["db", "export", &db_path, "--quiet"]).await;
+        if let Err(e) = export_database(domain, &db_path).await {
+            tracing::warn!("WP snapshot for {domain}: database export failed: {e}");
+            std::fs::remove_file(&db_path).ok();
+        }
     }
 
     // Cleanup old snapshots (keep last 5)
@@ -571,17 +640,55 @@ pub async fn create_update_snapshot(domain: &str) -> Result<String, String> {
     Ok(snapshot_path)
 }
 
+async fn export_database(domain: &str, dump: &str) -> Result<(), String> {
+    let file = std::fs::File::create(dump).map_err(|e| e.to_string())?;
+    run_web_stream(domain, &["db", "export", "-"], Stdio::null(), file.into()).await
+}
+
+async fn import_database(domain: &str, dump: &str) -> Result<(), String> {
+    let file = std::fs::File::open(dump).map_err(|e| e.to_string())?;
+    run_web_stream(domain, &["db", "import", "-"], file.into(), Stdio::null()).await
+}
+
+async fn run_web_stream(domain: &str, args: &[&str], stdin: Stdio, stdout: Stdio) -> Result<(), String> {
+    let path = site_path(domain)?;
+    let child = wp_command()
+        .await?
+        .args(args)
+        .args(["--allow-root", "--skip-plugins", "--skip-themes"])
+        .arg(format!("--path={path}"))
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("wp-cli: {e}"))?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait_with_output())
+        .await
+        .map_err(|_| "wp-cli timed out".to_string())?
+        .map_err(|e| format!("wp-cli: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Rollback a WordPress site to a snapshot.
 pub async fn rollback_from_snapshot(domain: &str, snapshot_path: &str) -> Result<(), String> {
     if !std::path::Path::new(snapshot_path).exists() {
         return Err("Snapshot file not found".to_string());
     }
 
-    // Extract tar over site directory
+    // Extract as the web user: the tree being written over is the tenant's, and
+    // a folder swapped for a symlink must not steer a root write elsewhere.
+    hand_to_web_user(&format!("/var/www/{domain}/public")).await;
+    let archive = std::fs::File::open(snapshot_path).map_err(|e| format!("Rollback: {e}"))?;
     let restore = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        safe_command("tar")
-            .args(["xzf", snapshot_path, "-C", "/var/www"])
+        web_command("tar")
+            .map_err(|e| format!("Rollback tar: {e}"))?
+            .args(["xzf", "-", "-C", "/var/www"])
+            .stdin(archive)
             .kill_on_drop(true)
             .output()
     ).await
@@ -595,7 +702,9 @@ pub async fn rollback_from_snapshot(domain: &str, snapshot_path: &str) -> Result
     // Restore DB if SQL dump exists
     let sql_path = snapshot_path.replace(".tar.gz", ".sql");
     if std::path::Path::new(&sql_path).exists() {
-        let _ = wp(domain, &["db", "import", &sql_path, "--quiet"]).await;
+        if let Err(e) = import_database(domain, &sql_path).await {
+            return Err(format!("Files restored, but the database import failed: {e}"));
+        }
     }
 
     // Fix ownership
@@ -613,12 +722,16 @@ pub async fn health_check(domain: &str) -> bool {
     // Check if WordPress responds to wp-cli
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        safe_command("sudo")
-            .args(["-u", "www-data", WP_CLI, "eval", "echo 'OK';",
-                   "--skip-plugins", "--skip-themes", "--allow-root",
-                   &format!("--path={}", site_path(domain).unwrap_or_default())])
-            .kill_on_drop(true)
-            .output()
+        async {
+            wp_command()
+                .await?
+                .args(["eval", "echo 'OK';", "--skip-plugins", "--skip-themes", "--allow-root",
+                       &format!("--path={}", site_path(domain).unwrap_or_default())])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| e.to_string())
+        }
     ).await;
 
     match result {
@@ -656,6 +769,7 @@ pub async fn update_with_rollback(domain: &str) -> Result<serde_json::Value, Str
     let core_before = wp(domain, &["core", "version"]).await.unwrap_or_default().trim().to_string();
 
     // 4. Run updates
+    hand_to_web_user(&site_path(domain)?).await;
     let core_ok = wp(domain, &["core", "update"]).await.is_ok();
     let plugins_ok = wp(domain, &["plugin", "update", "--all"]).await.is_ok();
     let themes_ok = wp(domain, &["theme", "update", "--all"]).await.is_ok();
@@ -783,5 +897,20 @@ mod canonical_url_tests {
     fn trailing_whitespace_does_not_hide_the_marker() {
         let line = format!("0 3 * * * wp core update {}   ", auto_update_marker("a.com"));
         assert!(line_marked_for(&line, &auto_update_marker("a.com")));
+    }
+}
+
+#[cfg(test)]
+mod auto_update_migration_tests {
+    use super::*;
+
+    #[test]
+    fn only_old_auto_update_lines_are_rewrapped() {
+        let old = format!("0 3 * * * {WP_CLI} core update --path=/var/www/a.test/public # wp-auto-update-a.test");
+        let new = rewrapped_auto_update_line(&old).unwrap();
+        assert!(new.starts_with("0 3 * * * setpriv --reuid=www-data "));
+        assert!(new.ends_with("# wp-auto-update-a.test"));
+        assert_eq!(rewrapped_auto_update_line(&new), None);
+        assert_eq!(rewrapped_auto_update_line("0 3 * * * /root/backup.sh"), None);
     }
 }

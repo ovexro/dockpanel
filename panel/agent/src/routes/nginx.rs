@@ -1,4 +1,5 @@
 use crate::safe_cmd::{safe_command, safe_command_sync};
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -2348,24 +2349,20 @@ async fn redis_enable(
             let dropin = format!("/var/www/{domain}/public/wp-content/object-cache.php");
             if !std::path::Path::new(&dropin).exists() {
                 // Use wp-cli to install the Redis Object Cache plugin
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    safe_command("sudo")
-                        .args(["-u", "www-data", "wp", "plugin", "install", "redis-cache",
-                               "--activate", "--skip-plugins", "--skip-themes",
-                               &format!("--path=/var/www/{domain}/public")])
-                        .output(),
-                ).await;
+                let _ = services::wordpress::wp_at_root(
+                    &format!("/var/www/{domain}/public"),
+                    &["plugin", "install", "redis-cache", "--activate"],
+                    true,
+                )
+                .await;
 
                 // Enable the Redis drop-in
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    safe_command("sudo")
-                        .args(["-u", "www-data", "wp", "redis", "enable",
-                               "--skip-plugins", "--skip-themes",
-                               &format!("--path=/var/www/{domain}/public")])
-                        .output(),
-                ).await;
+                let _ = services::wordpress::wp_at_root(
+                    &format!("/var/www/{domain}/public"),
+                    &["redis", "enable"],
+                    true,
+                )
+                .await;
             }
 
             tracing::info!("WordPress Redis configured for {domain} (db: {redis_db})");
@@ -2411,14 +2408,12 @@ async fn redis_disable(
         }
 
         // Disable the Redis drop-in
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            safe_command("sudo")
-                .args(["-u", "www-data", "wp", "redis", "disable",
-                       "--skip-plugins", "--skip-themes",
-                       &format!("--path=/var/www/{domain}/public")])
-                .output(),
-        ).await;
+        let _ = services::wordpress::wp_at_root(
+            &format!("/var/www/{domain}/public"),
+            &["redis", "disable"],
+            true,
+        )
+        .await;
     }
 
     tracing::info!("Redis object cache disabled for {domain}");

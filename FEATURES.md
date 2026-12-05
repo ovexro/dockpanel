@@ -100,7 +100,7 @@
 | **OAuth/SSO** | Google, GitHub, GitLab OAuth 2.0 with auto-create | `routes/oauth.rs` | (in Login) |
 | **Branding** | Public `/api/branding` with panel name, logo, colors, OAuth providers | `routes/settings.rs` | `BrandingContext.tsx` |
 
-## Background Services (17 supervised)
+## Background Services (18 supervised)
 
 | Service | Interval | Purpose |
 |---------|----------|---------|
@@ -112,6 +112,7 @@
 | `auto_healer` | 120s | Auto-fix crashed services, full disk, expiring SSL |
 | `metrics_collector` | 60s | Store CPU/mem/disk history, 7-day retention |
 | `deploy_scheduler` | 60s | Trigger cron-scheduled Git deploys |
+| `cron_resync` | 10min | Rewrite site cron lines so each runs as the identity its owner is entitled to |
 | `preview_cleanup` | 300s | Remove expired preview environments |
 | `backup_policy_executor` | per policy | Execute backup policies (retention, scheduling) |
 | `backup_verifier` | per policy | Verify backup integrity after creation |
@@ -243,10 +244,10 @@ honest:
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
 | HTTP routes | 842 (546 backend + 296 agent) | derived | every commit |
-| Regression-pin assertions | 4810 (157 suites) | derived | every commit |
+| Regression-pin assertions | 4820 (158 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
 | DB migrations | 140 | derived | every commit |
-| Supervised background services | 17 | derived | every commit |
+| Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of
 three, and one — the panel's own memory footprint, the headline claim of the

@@ -88,7 +88,7 @@ async fn get_site(state: &AppState, site_id: Uuid, claims: &Claims) -> Result<St
 /// caller, so an administrator editing someone else's site cannot create a
 /// script that the owner's own account then runs, and so the webhook path
 /// (which has no caller) gets the same answer as a manual deploy.
-async fn site_owner_is_admin(db: &sqlx::PgPool, site_id: Uuid) -> bool {
+pub(crate) async fn site_owner_is_admin(db: &sqlx::PgPool, site_id: Uuid) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT u.role = 'admin' FROM sites s JOIN users u ON u.id = s.user_id WHERE s.id = $1",
     )

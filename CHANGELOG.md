@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a site owner's own code no longer runs as root
+
+Several features ran, as root, something the owner of a site can write. Any account with a site could use them to
+take over the host. All of these now run as `www-data`, the identity the site's PHP and site terminal already use:
+
+- cron jobs (scheduled and "Run now") of sites **not owned by an administrator**;
+- the automatic `php artisan migrate` after a deployment of a Laravel site;
+- every wp-cli call, which loads the site's `wp-config.php`: the WordPress toolkit, updates and rollback, the
+  nightly auto-update line, the Redis object cache;
+- `artisan`, Drush and Joomla's CLI while a CMS is being installed.
+
+**What changes for you:** a cron job on a non-administrator's site that needs root (restarting a service, reading
+files outside the site) stops working. Transfer the site to an administrator if the job is yours and needs it.
+Existing cron lines are rewritten when the panel starts; auto-update lines when the agent starts. A site's files
+must be readable and, where a job writes, writable by `www-data`. On a multi-server install update the agents too:
+an older agent still schedules crons as root. All sites still share `www-data`, so this does not separate one
+tenant's files from another's. Pin: `tests/tenant-code-not-root-pin-e2e.sh`.
+
 ### Fixed — only an administrator's site can have a deploy script
 
 The agent runs a site's deploy script as root, and any panel account that owns a site could set one, so a regular

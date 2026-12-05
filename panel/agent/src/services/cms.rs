@@ -1,7 +1,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 use sha2::{Digest, Sha256};
-use crate::safe_cmd::safe_command;
+use crate::safe_cmd::{safe_command, web_command};
 
 const COMPOSER: &str = "/usr/local/bin/composer";
 const SITE_ROOT: &str = "/var/www";
@@ -46,13 +46,13 @@ async fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<Stri
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Run a shell command in a specific working directory.
+/// Run a program FROM a site's tree (artisan, drush, Joomla's CLI), as the web
+/// user: the owner of the site can replace any of those files.
 async fn run_cmd_in(dir: &str, program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let fut = safe_command(program)
+    let fut = web_command(program)
+        .map_err(|e| format!("Failed to execute {program}: {e}"))?
         .args(args)
         .current_dir(dir)
-        .env("HOME", "/root")
-        .env("COMPOSER_HOME", "/root/.composer")
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -271,6 +271,9 @@ pub async fn install_laravel(
         .await
         .map_err(|e| format!("Failed to write .env: {e}"))?;
 
+    // artisan runs as the web user from here on, so the tree must be its own.
+    chown_site(&site_dir).await;
+
     // Generate application key
     run_cmd_in(&site_dir, "php", &["artisan", "key:generate", "--force"], QUICK_TIMEOUT).await?;
 
@@ -350,6 +353,7 @@ pub async fn install_drupal(
     // urldecode()/rawurldecode() on the parsed components, so an encoded
     // '#'/'/' would reach the database driver as a literal "%23"/"%2F"
     // instead of decoding back to the real credential.
+    chown_site(&site_dir).await;
     let db_url = format!("mysql://{db_user}:{db_pass}@{db_host}/{db_name}");
     run_cmd_in(
         &site_dir,
@@ -458,9 +462,13 @@ pub async fn install_joomla(
     // Clean up zip
     tokio::fs::remove_file(&zip_path).await.ok();
 
-    // CLI install
+    // Joomla's CLI runs from the site's tree, so as the web user.
+    chown_site(&public_dir).await;
+    // It also creates configuration.php directly in the docroot.
+    safe_command("chown").args(["www-data:www-data", &public_dir]).output().await.ok();
     let install_php = format!("{public_dir}/installation/joomla.php");
-    run_cmd(
+    run_cmd_in(
+        &public_dir,
         "php",
         &[
             &install_php,

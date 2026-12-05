@@ -20,6 +20,10 @@
 use crate::safe_cmd::safe_command;
 use std::time::Duration;
 
+/// Held across a read-edit-write: two overlapping rewrites would each write
+/// back a copy that lacks the other's change.
+pub static CRONTAB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Read root's crontab, failing CLOSED.
 ///
 /// `Ok("")` means root genuinely has no crontab. Anything that merely *looks*
@@ -61,6 +65,19 @@ pub async fn read_crontab() -> Result<String, String> {
         )),
         Err(_) => Err("Refusing to rewrite the crontab: `crontab -l` timed out after 15s".to_string()),
     }
+}
+
+/// Rewrite a command so that its line in ROOT's crontab runs as the web user.
+///
+/// The whole command goes inside one quoted `sh -c`, so `&&`, `||` and
+/// redirections are all evaluated after the drop, never by root's shell.
+pub fn as_web_user(command: &str) -> String {
+    let quoted = command.replace('\'', "'\\''");
+    let user = crate::safe_cmd::WEB_USER;
+    format!(
+        "setpriv --reuid={user} --regid={user} --clear-groups -- \
+         env HOME=/nonexistent WP_CLI_CACHE_DIR=/nonexistent /bin/sh -c 'cd /; {quoted}'"
+    )
 }
 
 /// Replace root's crontab with `content`.
@@ -123,6 +140,17 @@ mod tests {
     #[test]
     fn absent_crontab_is_empty_not_an_error() {
         assert!(classify(false, "no crontab for root", 1).is_ok());
+    }
+
+    /// Run the wrapper's quoting through a real shell, with `setpriv` swapped
+    /// out, to prove the command arrives whole and as one argument.
+    #[test]
+    fn web_user_wrapper_keeps_the_command_inside_one_quoted_shell() {
+        let line = as_web_user("echo 'it''s' && echo \"two words\" > /dev/stdout");
+        let inner = &line[line.find("/bin/sh -c ").unwrap()..];
+        let out = std::process::Command::new("/bin/sh").args(["-c", inner]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "its\ntwo words\n");
+        assert!(line.starts_with("setpriv --reuid=www-data --regid=www-data --clear-groups -- "));
     }
 
     #[test]

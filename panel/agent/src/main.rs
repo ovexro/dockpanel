@@ -289,6 +289,15 @@ async fn main() {
     // unit. No-op when the bytes already match, which is every panel box.
     tokio::spawn(services::agent_unit::heal_agent_unit());
 
+    // Auto-update lines written by earlier versions run wp-cli as root.
+    tokio::spawn(async {
+        match services::wordpress::migrate_auto_update_lines().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Moved {n} WordPress auto-update cron line(s) off root"),
+            Err(e) => tracing::error!("Could not move WordPress auto-update cron lines off root: {e}"),
+        }
+    });
+
     // Start phone-home if configured (remote agent mode)
     if let Some(mut ph_config) = services::phone_home::PhoneHomeConfig::from_env() {
         ph_config.cert_fingerprint = Some(cert_fingerprint.clone());

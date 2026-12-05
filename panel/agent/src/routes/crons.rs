@@ -1,4 +1,4 @@
-use crate::safe_cmd::safe_command;
+use crate::safe_cmd::{safe_command, web_command};
 use axum::{
     extract::{Path, Json as AxumJson},
     http::StatusCode,
@@ -13,7 +13,7 @@ use crate::services::command_filter;
 // ONE fail-closed reader and ONE writer for the whole crate. These lived here
 // as private helpers, which is why the WordPress auto-update twin never got
 // them — see services/crontab.rs.
-use crate::services::crontab::{read_crontab, write_crontab};
+use crate::services::crontab::{self, read_crontab, write_crontab};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -35,6 +35,10 @@ pub struct CronRequest {
     /// than this field still schedules what it sends.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Run as root. The panel sets it only for a site an administrator owns.
+    /// Absent means no: a panel older than this field gets the web user.
+    #[serde(default)]
+    pub run_as_root: bool,
 }
 
 fn default_true() -> bool {
@@ -76,6 +80,7 @@ pub fn router() -> Router<AppState> {
 async fn sync_crons(
     AxumJson(crons): AxumJson<Vec<CronRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
     // Read the existing crontab. A read that FAILED must not be mistaken for an
     // empty crontab — that is how a transient `crontab -l` timeout used to
     // replace root's entire crontab, operator entries included, with one site's
@@ -142,10 +147,15 @@ async fn sync_crons(
         }
 
         let label = cron.label.as_deref().unwrap_or("");
+        let command = if cron.run_as_root {
+            cron.command.clone()
+        } else {
+            crontab::as_web_user(&cron.command)
+        };
         lines.push(format!(
             "{} {} {}{} {}",
             cron.schedule,
-            cron.command,
+            command,
             CRONTAB_MARKER,
             cron.id,
             label
@@ -182,9 +192,15 @@ async fn run_cron(
         return Err(err(StatusCode::BAD_REQUEST, "Command contains disallowed characters or patterns"));
     }
 
+    let mut shell = if body.run_as_root {
+        safe_command("bash")
+    } else {
+        web_command("bash")
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    };
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        safe_command("bash")
+        shell
             .arg("-c")
             .arg(&body.command)
             .output(),
@@ -253,6 +269,7 @@ async fn list_crons() -> Result<Json<Vec<serde_json::Value>>, ApiErr> {
 async fn remove_cron(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
     let existing = read_crontab()
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;

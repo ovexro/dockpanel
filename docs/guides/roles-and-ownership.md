@@ -50,6 +50,12 @@ is administrator-only, deliberately, and is the subject of the v2.75.0 security
 fix. Before v2.77.0 the Terminal page dialled the *server* shell by default, so a
 client met a refusal on a page they were in fact entitled to use.
 
+## What runs as root
+
+Cron jobs run as root only on a site whose **owner** is an administrator; on every other site they run as
+`www-data`. Deploy scripts can exist only on an administrator's site. wp-cli and `artisan` run as `www-data` on
+every site. Changing an owner or a role rewrites the affected cron lines.
+
 ## Giving a client a domain
 
 1. **Users → New User**, role **Client**. (Or edit an existing account's role.)

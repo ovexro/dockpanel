@@ -6,6 +6,8 @@ use axum::{
 use uuid::Uuid;
 
 use crate::auth::{AuthUser, Claims};
+use crate::routes::deploy::site_owner_is_admin;
+use crate::services::agent::AgentRegistry;
 use crate::error::{internal_error, err, agent_error, paginate, ApiError};
 use crate::services::activity;
 use crate::services::agent::AgentHandle;
@@ -78,14 +80,18 @@ async fn get_site_domain(state: &AppState, site_id: Uuid, claims: &Claims) -> Re
 /// line on the box — every other site's jobs with them. The `enabled` flag now
 /// carries that information explicitly, so the agent can remove exactly this
 /// site's disabled lines and touch nothing else.
-async fn sync_crons_to_agent(state: &AppState, agent: &AgentHandle, site_id: Uuid) -> Result<(), ApiError> {
+async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, site_id: Uuid) -> Result<(), ApiError> {
     let crons: Vec<Cron> = sqlx::query_as(
         "SELECT * FROM crons WHERE site_id = $1",
     )
     .bind(site_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await
     .map_err(|e| internal_error("unknown", e))?;
+
+    // A cron line goes into root's crontab. Only an administrator's own site
+    // may have it run as root; everybody else's runs as the web user.
+    let run_as_root = site_owner_is_admin(db, site_id).await;
 
     let agent_crons: Vec<serde_json::Value> = crons
         .iter()
@@ -96,6 +102,7 @@ async fn sync_crons_to_agent(state: &AppState, agent: &AgentHandle, site_id: Uui
                 "schedule": c.schedule,
                 "label": c.label,
                 "enabled": c.enabled,
+                "run_as_root": run_as_root,
             })
         })
         .collect();
@@ -106,6 +113,55 @@ async fn sync_crons_to_agent(state: &AppState, agent: &AgentHandle, site_id: Uui
         .map_err(|e| agent_error("Cron sync", e))?;
 
     Ok(())
+}
+
+/// Rewrite the crontab lines of every site that has crons, so each carries the
+/// identity its CURRENT owner is entitled to. This is what moves lines written
+/// by an earlier version off root, and what catches a role change, a transfer,
+/// or an agent that was updated or unreachable at the time.
+pub async fn resync_all(db: &sqlx::PgPool, agents: &AgentRegistry) {
+    let sites: Vec<(Uuid, Option<Uuid>, String)> = match sqlx::query_as(
+        "SELECT id, server_id, domain FROM sites s \
+         WHERE EXISTS (SELECT 1 FROM crons c WHERE c.site_id = s.id)",
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("Cron resync: cannot list sites: {e}");
+            return;
+        }
+    };
+
+    for (site_id, server_id, domain) in sites {
+        let Some(server_id) = server_id else { continue };
+        let agent = match agents.for_server(server_id).await {
+            Ok(agent) => agent,
+            Err(e) => {
+                tracing::warn!("Cron resync for {domain}: server unreachable: {e}");
+                continue;
+            }
+        };
+        if sync_crons_to_agent(db, &agent, site_id).await.is_err() {
+            tracing::warn!("Cron resync for {domain} failed; will retry");
+        }
+    }
+}
+
+/// Periodic [`resync_all`]; the first pass runs at startup.
+pub async fn run_resync(
+    db: sqlx::PgPool,
+    agents: AgentRegistry,
+    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => return,
+            _ = every.tick() => resync_all(&db, &agents).await,
+        }
+    }
 }
 
 /// GET /api/sites/{id}/crons — List crons for a site.
@@ -170,7 +226,7 @@ pub async fn create(
     .map_err(|e| internal_error("create crons", e))?;
 
     // Sync to agent
-    sync_crons_to_agent(&state, &agent, id).await?;
+    sync_crons_to_agent(&state.db, &agent, id).await?;
 
     tracing::info!("Cron created: {} for {domain}", cron.schedule);
     activity::log_activity(
@@ -242,7 +298,7 @@ pub async fn update(
     .map_err(|e| internal_error("update crons", e))?;
 
     // Sync to agent (re-syncs all enabled crons)
-    sync_crons_to_agent(&state, &agent, id).await?;
+    sync_crons_to_agent(&state.db, &agent, id).await?;
 
     tracing::info!("Cron updated: {cron_id} for {domain}");
     activity::log_activity(
@@ -277,7 +333,7 @@ pub async fn remove(
     let _ = agent.delete(&format!("/crons/remove/{cron_id}")).await;
 
     // Re-sync remaining crons
-    sync_crons_to_agent(&state, &agent, id).await?;
+    sync_crons_to_agent(&state.db, &agent, id).await?;
 
     tracing::info!("Cron deleted: {cron_id} for {domain}");
     let ip = crate::routes::client_ip(&headers);
@@ -320,6 +376,7 @@ pub async fn run_now(
                 "id": cron.id.to_string(),
                 "command": cron.command,
                 "schedule": cron.schedule,
+                "run_as_root": site_owner_is_admin(&state.db, id).await,
             })),
         )
         .await

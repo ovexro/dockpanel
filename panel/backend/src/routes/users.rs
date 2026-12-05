@@ -274,6 +274,8 @@ pub async fn update(
             // Role change must take effect immediately — actually revoke the victim's live
             // token(s). A plain DELETE of user_sessions is a no-op against the stateless JWT.
             crate::routes::auth::revoke_all_user_sessions(&state, id).await;
+            // A demoted administrator's crons must stop running as root now.
+            crate::routes::crons::resync_all(&state.db, &state.agents).await;
         }
     }
 

@@ -4532,6 +4532,9 @@ pub async fn transfer(
         .await
         .map_err(|e| internal_error("commit transfer", e))?;
 
+    // The new owner may not be entitled to the identity the old one's crons had.
+    crate::routes::crons::resync_all(&state.db, &state.agents).await;
+
     crate::services::activity::log_activity(
         &state.db,
         claims.sub,

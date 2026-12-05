@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Anything that EXECUTES content a site owner can write must not run as root:
+# a PHP file in the site tree (wp-config.php, artisan, a CMS installer), or a
+# cron line of a site no administrator owns. Each of these ran as root once, and
+# each handed the host to whoever could edit that one file or add that one line.
+#
+# Pure source analysis: no box, no network, no build.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+PASS=0 FAIL=0
+ok()  { PASS=$((PASS+1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
+
+A=panel/agent/src
+B=panel/backend/src
+code_of() {
+  awk '/^#\[cfg\((.*[^A-Za-z0-9_])?test([^A-Za-z0-9_].*)?\)\]/ { exit }
+       { sub(/^[[:space:]]*\/\/.*$/, ""); print }' "$1"
+}
+has() { grep -qE -- "$2" <<<"$1"; }
+body() { awk "/^$2/,/^}/" <<<"$(code_of "$1")"; }
+
+# A command built to run wp-cli, php or sudo-to-wp with root's identity.
+root_php() { grep -qE 'safe_command(_sync|_unsandboxed)?\((WP_CLI|"wp"|"php"|"sudo")\)' <<<"$1"; }
+
+echo "1. the drop itself"
+H=$(body "$A/safe_cmd.rs" 'pub fn web_command')
+if has "$H" '\.uid\(uid\)\.gid\(gid\)' && has "$H" 'web_ids\(\)\?'; then
+  ok "web_command sets uid and gid, and fails when the web user is missing"
+else bad "web_command does not drop privileges or does not fail closed"; fi
+
+echo "2. wp-cli and artisan"
+HITS=""
+for f in "$A/services/wordpress.rs" "$A/services/wp_vulnerability.rs" "$A/routes/nginx.rs" "$A/routes/deploy.rs" "$A/routes/wordpress.rs"; do
+  if root_php "$(code_of "$f")"; then HITS="$HITS $f"; fi
+done
+if [ -z "$HITS" ]; then ok "no wp-cli or php command is built with root's identity"
+else bad "root wp-cli/php in:$HITS"; fi
+if has "$(body "$A/routes/deploy.rs" 'async fn laravel_migrate')" 'web_command\("php"\)'; then
+  ok "laravel-migrate runs the repository's artisan as the web user"
+else bad "laravel-migrate does not run as the web user"; fi
+if has "$(body "$A/services/cms.rs" 'async fn run_cmd_in')" 'web_command\(program\)'; then
+  ok "CMS installers run programs from the site tree as the web user"
+else bad "run_cmd_in runs a program from the site tree as root"; fi
+
+echo "3. scheduled commands"
+W=$(code_of "$A/services/wordpress.rs")
+if has "$W" 'as_web_user\(&update\)' && has "$(code_of "$A/main.rs")" 'migrate_auto_update_lines'; then
+  ok "the auto-update line drops to the web user, and old lines are rewritten at start"
+else bad "an auto-update cron line can run wp-cli as root"; fi
+C=$(code_of "$A/routes/crons.rs")
+if has "$(grep -B2 'pub run_as_root: bool' <<<"$C")" '#\[serde\(default\)\]'; then
+  ok "a cron without the flag does not run as root"
+else bad "run_as_root does not default to false"; fi
+if has "$(body "$A/routes/crons.rs" 'async fn sync_crons')" 'as_web_user\(&cron\.command\)' \
+   && has "$(body "$A/routes/crons.rs" 'async fn run_cron')" 'web_command\("bash"\)'; then
+  ok "both the scheduled line and run-now honour the flag"
+else bad "a cron path ignores run_as_root"; fi
+
+echo "4. who gets root"
+P=$(code_of "$B/routes/crons.rs")
+if has "$P" 'let run_as_root = site_owner_is_admin\(db, site_id\)' \
+   && has "$P" '"run_as_root": site_owner_is_admin\(&state\.db, id\)'; then
+  ok "the panel grants root by the site owner's role"
+else bad "the panel does not derive run_as_root from the owner"; fi
+if has "$(code_of "$B/main.rs")" 'routes::crons::run_resync' \
+   && has "$(code_of "$B/routes/sites.rs")" 'crons::resync_all' \
+   && has "$(code_of "$B/routes/users.rs")" 'crons::resync_all'; then
+  ok "lines are rewritten at start, periodically, on transfer and on role change"
+else bad "existing cron lines are not re-evaluated"; fi
+
+echo "5. negative control"
+if root_php 'safe_command(WP_CLI)' && root_php 'safe_command("php")'; then
+  ok "the detector flags the old root invocations"
+else bad "the detector missed the defect it exists for"; fi
+
+echo
+echo "tenant-code-not-root: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

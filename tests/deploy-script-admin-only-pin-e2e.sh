@@ -32,7 +32,7 @@ has() { grep -qE -- "$2" <<<"$1"; }
 line() { grep -nE -- "$2" <<<"$1" | head -1 | cut -d: -f1; }
 
 CODE=$(code_of "$SRC")
-HELPER=$(awk '/^async fn site_owner_is_admin/,/^}/' <<<"$CODE")
+HELPER=$(awk '/^pub\(crate\) async fn site_owner_is_admin/,/^}/' <<<"$CODE")
 SET=$(awk '/^pub async fn set_config/,/^}/' <<<"$CODE")
 EXEC=$(awk '/^async fn execute_deploy/,/^}/' <<<"$CODE")
 

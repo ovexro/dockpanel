@@ -33,6 +33,42 @@ pub const DOCKER_CONFIG_DIR: &str = "/var/lib/dockpanel/docker";
 ///
 /// Callers that need additional env vars (e.g. `PGPASSWORD`) should add them
 /// via `.env("KEY", "value")` **after** calling this function.
+/// The identity every site's PHP-FPM pool and site shell already run as.
+pub const WEB_USER: &str = "www-data";
+
+fn web_ids() -> std::io::Result<(u32, u32)> {
+    let name = std::ffi::CString::new(WEB_USER).expect("constant without NUL");
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer refers to a live local of the size passed.
+    let rc = unsafe {
+        libc::getpwnam_r(name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found)
+    };
+    if rc != 0 || found.is_null() {
+        return Err(std::io::Error::other(format!("user {WEB_USER} not found")));
+    }
+    Ok((pwd.pw_uid, pwd.pw_gid))
+}
+
+/// [`safe_command`] run as the web user, for anything that EXECUTES content a
+/// site owner can write (PHP in a site tree, a tenant's cron line). Run as
+/// root, such a command hands the host to whoever can edit that one file.
+///
+/// Fails closed: without the web user there is no command at all. Dropping is
+/// done with setuid on the child, not `sudo`, which the unit's
+/// `NoNewPrivileges=` is entitled to refuse; std also clears root's
+/// supplementary groups when a uid is set.
+pub fn web_command(binary: &str) -> std::io::Result<tokio::process::Command> {
+    let (uid, gid) = web_ids()?;
+    let mut cmd = safe_command(binary);
+    cmd.env("HOME", "/nonexistent");
+    cmd.env_remove("DOCKER_CONFIG");
+    cmd.current_dir("/");
+    cmd.uid(uid).gid(gid);
+    Ok(cmd)
+}
+
 pub fn safe_command(binary: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(binary);
     cmd.env_clear();

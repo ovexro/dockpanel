@@ -232,10 +232,10 @@ windowHasKillOnDrop "$WORDPRESS_SVC" '&format!("--admin_password={admin_pass}")'
 # looked like it would stop it.
 windowHasKillOnDrop "$WORDPRESS_SVC" '"czf", &snapshot_path, "-C", "/var/www"' \
   "wordpress.rs's create_update_snapshot tar czf carries kill_on_drop(true)"
-windowHasKillOnDrop "$WORDPRESS_SVC" '"xzf", snapshot_path, "-C", "/var/www"' \
+windowHasKillOnDrop "$WORDPRESS_SVC" '"xzf", "-", "-C", "/var/www"' \
   "wordpress.rs's rollback_from_snapshot tar xzf carries kill_on_drop(true)"
-windowHasKillOnDrop "$WORDPRESS_SVC" '"-u", "www-data", WP_CLI, "eval"' \
-  "wordpress.rs's health_check sudo wp-cli eval carries kill_on_drop(true)"
+windowHasKillOnDrop "$WORDPRESS_SVC" '"eval", "echo '\''OK'\'';"' \
+  "wordpress.rs's health_check wp-cli eval carries kill_on_drop(true)"
 
 echo
 echo "== J. backups.rs (services): the 4 sites the s452 fix to THIS SAME FILE (site D above) did not cover are annotated (s453 dockpanel-fanout run wf_a5d044b9-fa0, rotation target services/backups.rs + routes/backups.rs) =="
