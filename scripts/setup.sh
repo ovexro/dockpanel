@@ -493,8 +493,8 @@ configure_selinux() {
             || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
         semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
             || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
-        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null \
-            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?' 2>/dev/null || true
     fi
 
     if command -v restorecon &> /dev/null; then
@@ -752,6 +752,22 @@ gpgkey=https://download.docker.com/linux/centos/gpg
 REPOEOF
 }
 
+# EL10 ships neither the iptables command nor, in the base kernel packages, the
+# `addrtype` match Docker's NAT rules use: dockerd exits at start without them.
+docker_el_netfilter() {
+    if ! command -v iptables > /dev/null 2>&1; then
+        run "Installing iptables (needed by Docker)" dnf install -y iptables-nft
+    fi
+    modinfo xt_addrtype > /dev/null 2>&1 && return 0
+    run "Installing kernel-modules-extra (needed by Docker)" \
+        dnf install -y "kernel-modules-extra-$(uname -r)" || true
+    if ! modinfo xt_addrtype > /dev/null 2>&1; then
+        error "Docker needs the xt_addrtype kernel module, and there is none for the running kernel $(uname -r)."
+        error "Run: dnf upgrade -y kernel && dnf install -y kernel-modules-extra && reboot — then run the installer again."
+        exit 1
+    fi
+}
+
 install_docker() {
     header "Docker"
 
@@ -778,13 +794,22 @@ install_docker() {
                     bash -c 'curl -fsSL https://get.docker.com | sh'
                 ;;
         esac
-        systemctl enable --now docker > /dev/null 2>&1
         if ! command -v docker &> /dev/null; then
             error "Docker installation failed — see $INSTALL_LOG"
             exit 1
         fi
         log "Docker installed: $(docker --version | head -1)"
     fi
+    # Outside the branch above: a re-run after a daemon that would not start
+    # finds the docker command already there.
+    case "$(. /etc/os-release 2>/dev/null && echo "${ID:-}")" in
+        rocky|almalinux|centos|rhel|ol)
+            docker_el_netfilter
+            systemctl reset-failed docker.service docker.socket > /dev/null 2>&1 || true
+            ;;
+    esac
+    # After the repair above: starting first would end the install under set -e.
+    systemctl enable --now docker > /dev/null 2>&1
     local dv
     dv=$(docker --version 2>/dev/null | sed -n 's/^Docker version \([0-9.]*\).*/\1/p')
     svc_ok "Docker${dv:+ $dv}"
@@ -1953,7 +1978,7 @@ install_php() {
         # rather than packages of their own, and dnf resolves those, so this
         # list is not the all-or-nothing hazard the apt side has to guard
         # against. Verified against a real dnf at s266.
-        if run "Installing PHP (distro packages)" pkg_install php-fpm php-cli php-common php-mysqlnd php-pgsql php-xml php-mbstring php-curl php-zip php-gd; then
+        if run "Installing PHP (distro packages)" pkg_install php-fpm php-cli php-common php-mysqlnd php-pgsql php-xml php-mbstring php-curl php-zip php-gd php-intl; then
             if id nginx >/dev/null 2>&1 && [ -f /etc/php-fpm.d/www.conf ]; then
                 sed -i -E 's/^(listen\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\1,nginx/' /etc/php-fpm.d/www.conf
             fi

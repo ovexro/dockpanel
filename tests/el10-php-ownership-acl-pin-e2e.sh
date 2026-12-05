@@ -154,8 +154,8 @@ else
   bad "label_php_writable_dirs symlink guard, chcon -R -P -h, or symlink rejection test missing"
 fi
 
-if has "$SETUP_CODE" '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' \
-   && has "$UPDATE_CODE" '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?'; then
+if has "$SETUP_CODE" '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?' \
+   && has "$UPDATE_CODE" '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?'; then
   ok "setup.sh and update.sh install a single static wildcard fcontext rule for PHP writable subdirs"
 else
   bad "setup.sh or update.sh missing wildcard fcontext rule for PHP writable subdirs"

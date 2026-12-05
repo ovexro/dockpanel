@@ -139,6 +139,11 @@ async fn install(
         }
     };
 
+    // The site was labelled when it had none of the folders the CMS just made.
+    if result.is_ok() {
+        crate::services::host_env::label_php_writable_dirs(&format!("/var/www/{domain}")).await;
+    }
+
     result
         .map(|msg| {
             (

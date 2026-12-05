@@ -641,8 +641,8 @@ configure_selinux() {
             || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
         semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
             || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
-        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null \
-            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content|var|writable|public/sites/default/files|public/administrator/cache|public/administrator/logs|public/cache|public/images|public/media|public/tmp)(/.*)?' 2>/dev/null || true
     fi
 
     if command -v restorecon &> /dev/null; then
@@ -734,6 +734,35 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# ── RHEL family: repairs for PHP sites ────────────────────────────────────
+if command -v rpm > /dev/null 2>&1 && rpm -q php-fpm > /dev/null 2>&1; then
+    # Several one-click apps need intl, which the first installers left out.
+    if ! rpm -q php-intl > /dev/null 2>&1; then
+        if dnf install -y php-intl > /dev/null 2>&1; then
+            systemctl try-restart php-fpm > /dev/null 2>&1 || true
+            log "Installed php-intl"
+        else
+            warn "Could not install php-intl (CodeIgniter needs it): dnf install php-intl"
+        fi
+    fi
+    # Older releases wrote Debian's socket into vhosts here, so they answered 502.
+    if [ -S /run/php-fpm/www.sock ] && [ ! -e /run/php/php-fpm.sock ]; then
+        for conf in /etc/nginx/conf.d/*.conf; do
+            grep -q 'fastcgi_pass unix:/run/php/php-fpm\.sock;' "$conf" 2>/dev/null || continue
+            cp -p "$conf" "$conf.dp-bak"
+            sed -i 's|fastcgi_pass unix:/run/php/php-fpm\.sock;|fastcgi_pass unix:/run/php-fpm/www.sock;|' "$conf"
+            if nginx -t > /dev/null 2>&1; then
+                rm -f "$conf.dp-bak"
+                log "Pointed $conf at this server's PHP-FPM socket"
+                nginx -s reload > /dev/null 2>&1 || true
+            else
+                mv -f "$conf.dp-bak" "$conf"
+                warn "nginx rejected the PHP socket repair in $conf — left unchanged"
+            fi
+        done
+    fi
+fi
 
 # ── Update nginx frontend path if needed ──────────────────────────────────
 if [ "$INSTALL_FROM_RELEASE" = "1" ]; then
@@ -1365,7 +1394,8 @@ else
 fi
 
 # CLI health check (non-fatal)
-if ! dockpanel --version > /dev/null 2>&1; then
+# By full path: sudo's PATH on the RHEL family has no /usr/local/bin.
+if ! /usr/local/bin/dockpanel --version > /dev/null 2>&1; then
     warn "CLI health check failed (non-fatal)"
 fi
 

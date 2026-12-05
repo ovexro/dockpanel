@@ -142,6 +142,16 @@ async fn put_site(
         }
     }
 
+    // A caller that names no PHP version gets the template's default socket,
+    // which only Debian has. Name the RPM family's own one instead.
+    if config.runtime == "php"
+        && config.php_socket.is_none()
+        && let Some(version) = services::pkg::installed_php_version().await
+    {
+        // The panel's wire form: resolved to the real path just below.
+        config.php_socket = Some(format!("unix:/run/php/php{version}-fpm.sock"));
+    }
+
     // Check PHP-FPM socket exists before creating a PHP site
     if config.runtime == "php" {
         if let Some(ref socket) = config.php_socket {

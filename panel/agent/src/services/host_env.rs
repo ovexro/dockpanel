@@ -305,6 +305,16 @@ const PHP_WRITABLE_SUBDIRS: &[&str] = &[
     "database",
     "wp-content",
     "public/wp-content",
+    // Symfony, CodeIgniter, Drupal, Joomla.
+    "var",
+    "writable",
+    "public/sites/default/files",
+    "public/administrator/cache",
+    "public/administrator/logs",
+    "public/cache",
+    "public/images",
+    "public/media",
+    "public/tmp",
 ];
 
 /// Return existing standard writable subdirectories under `site_dir` without

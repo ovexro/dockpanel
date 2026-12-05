@@ -610,6 +610,16 @@ pub async fn install_symfony(domain: &str, title: &str) -> Result<String, String
     })
     .await?;
 
+    // Made on the first request otherwise, too late to be labelled for SELinux.
+    let make_var = || -> std::io::Result<()> {
+        let var = files::PinnedDir::open(Path::new(SITE_ROOT))?
+            .child(domain, false)?
+            .child("var", true)?;
+        let (uid, gid) = files::web_user().ok_or_else(|| std::io::Error::other("no web user"))?;
+        std::os::unix::fs::chown(var.proc_path(), Some(uid), Some(gid))
+    };
+    make_var().map_err(|e| format!("Failed to prepare var/: {e}"))?;
+
     let _ = title; // title noted for future use; Symfony skeleton has no site-name concept
 
     Ok("Symfony installed successfully".into())
