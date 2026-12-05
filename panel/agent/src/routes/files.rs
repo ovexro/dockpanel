@@ -33,6 +33,11 @@ struct WriteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct BulkPathsBody {
+    paths: Vec<String>,
+}
+
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err(status: StatusCode, msg: &str) -> ApiErr {
@@ -186,6 +191,23 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// POST /files/{domain}/bulk/delete
+async fn bulk_delete(
+    Path(domain): Path<String>,
+    Json(body): Json<BulkPathsBody>,
+) -> Result<Json<files::BulkResult>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    if body.paths.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "paths is required"));
+    }
+    let res = files::bulk_delete(&domain, &body.paths)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(res))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +276,5 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/bulk/delete", post(bulk_delete))
 }

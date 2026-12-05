@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use cap_fs_ext::DirExt;
+use cap_std::fs::Dir;
 use tokio::fs;
 
 const WEBROOT: &str = "/var/www";
@@ -17,6 +19,18 @@ pub struct FileContent {
     pub content: String,
     pub size: u64,
     pub modified: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BulkResult {
+    pub succeeded: Vec<String>,
+    pub failed: Vec<BulkFailure>,
 }
 
 /// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
@@ -297,6 +311,146 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a user-supplied relative path into safe single-segment components,
+/// rejecting traversal, leading slashes, backslashes, and NUL bytes.
+fn parse_safe_components(rel: &str, allow_root: bool) -> Result<Vec<String>, String> {
+    if rel.contains('\0') || rel.contains('\\') {
+        return Err("Invalid path".into());
+    }
+    let trimmed = rel.trim();
+    if !allow_root && (trimmed.is_empty() || trimmed == ".") {
+        return Err("Refusing to operate on the site root itself".into());
+    }
+    if trimmed == "." || trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('/') {
+        return Err("Invalid path".into());
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("Path traversal denied".into());
+        }
+        parts.push(seg.to_string());
+    }
+    if !allow_root && parts.is_empty() {
+        return Err("Refusing to operate on the site root itself".into());
+    }
+    Ok(parts)
+}
+
+fn open_dir_nofollow_parts(root: &Dir, parts: &[String]) -> Result<Dir, String> {
+    let mut cur = root
+        .try_clone()
+        .map_err(|e| format!("Failed to clone site root handle: {e}"))?;
+    for part in parts {
+        cur = cur.open_dir_nofollow(part).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "Path does not exist".to_string()
+            } else {
+                format!("Refusing to traverse symbolic link or invalid directory '{part}': {e}")
+            }
+        })?;
+    }
+    Ok(cur)
+}
+
+fn remove_dir_all_nofollow(parent: &Dir, name: &Path) -> Result<(), String> {
+    let dir = parent.open_dir_nofollow(name).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "Path does not exist".to_string()
+        } else {
+            format!("Refusing to traverse symbolic link or invalid directory: {e}")
+        }
+    })?;
+
+    let entries = dir
+        .entries()
+        .map_err(|e| format!("Failed to list directory during deletion: {e}"))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let child_name = entry.file_name();
+        let child_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to stat directory entry: {e}"))?;
+        if child_type.is_dir() && !child_type.is_symlink() {
+            remove_dir_all_nofollow(&dir, Path::new(&child_name))?;
+        } else {
+            dir.remove_file(Path::new(&child_name))
+                .map_err(|e| format!("Failed to delete entry: {e}"))?;
+        }
+    }
+
+    parent
+        .remove_dir(name)
+        .map_err(|e| format!("Failed to remove directory: {e}"))
+}
+
+fn delete_rel_nofollow(root: &Dir, rel: &str) -> Result<(), String> {
+    let parts = parse_safe_components(rel, false)?;
+    let (leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| "Refusing to operate on the site root itself".to_string())?;
+    let parent = open_dir_nofollow_parts(root, parents)?;
+    let meta = parent.symlink_metadata(leaf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "Path does not exist".to_string()
+        } else {
+            format!("Failed to stat path: {e}")
+        }
+    })?;
+
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        remove_dir_all_nofollow(&parent, Path::new(leaf))
+    } else {
+        // Regular file, or a symlink itself: unlink without following symlink target.
+        parent
+            .remove_file(leaf)
+            .map_err(|e| format!("Failed to delete file: {e}"))
+    }
+}
+
+/// Delete multiple files or directories inside `/var/www/{domain}/`.
+/// Each target is resolved via `cap-std` no-follow traversal so symlinks and
+/// the site root itself can never be traversed or deleted outside root.
+pub async fn bulk_delete(domain: &str, paths: &[String]) -> Result<BulkResult, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    bulk_delete_at(&base, paths).await
+}
+
+/// Core of [`bulk_delete`], parameterized on the site root for unit testing.
+pub(crate) async fn bulk_delete_at(base: &Path, paths: &[String]) -> Result<BulkResult, String> {
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let paths_owned = paths.to_vec();
+
+    tokio::task::spawn_blocking(move || -> Result<BulkResult, String> {
+        let root = Dir::open_ambient_dir(&canon_base, cap_std::ambient_authority())
+            .map_err(|e| format!("Failed to open site root: {e}"))?;
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+
+        for rel in &paths_owned {
+            match delete_rel_nofollow(&root, rel) {
+                Ok(()) => succeeded.push(rel.clone()),
+                Err(e) => failed.push(BulkFailure {
+                    path: rel.clone(),
+                    error: e,
+                }),
+            }
+        }
+
+        Ok(BulkResult { succeeded, failed })
+    })
+    .await
+    .map_err(|e| format!("Bulk delete task failed: {e}"))?
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -379,5 +533,53 @@ mod tests {
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_at_deletes_children_and_refuses_root_and_traversal() {
+        let base = tmpbase();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/b.txt"), "b").unwrap();
+
+        let paths = vec![
+            "a.txt".to_string(),
+            "sub".to_string(),
+            "missing.txt".to_string(),
+            ".".to_string(),
+            "../etc/passwd".to_string(),
+        ];
+        let res = bulk_delete_at(&base, &paths).await.unwrap();
+        assert_eq!(res.succeeded, vec!["a.txt", "sub"]);
+        assert_eq!(res.failed.len(), 3);
+        assert!(!base.join("a.txt").exists());
+        assert!(!base.join("sub").exists());
+        assert!(base.exists(), "site root must never be deleted");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_at_refuses_to_follow_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = tmpbase();
+        let outside = tmpbase();
+        std::fs::write(outside.join("precious.txt"), "keep-me").unwrap();
+        symlink(&outside, base.join("escape_dir")).unwrap();
+
+        let paths = vec![
+            "escape_dir/precious.txt".to_string(),
+            "escape_dir".to_string(),
+        ];
+        let res = bulk_delete_at(&base, &paths).await.unwrap();
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].path, "escape_dir/precious.txt");
+        // Unlinking the symlink itself leaves the outside target untouched.
+        assert_eq!(res.succeeded, vec!["escape_dir"]);
+        assert!(outside.join("precious.txt").exists());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }
