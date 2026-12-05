@@ -188,19 +188,22 @@ fn discard_repo_we_do_not_own(site_dir: &str, output_buf: &mut String) {
 /// and taking `.git` back would leave a window in which the application can
 /// write a file that root then owns and executes.
 async fn hand_tree_to_web_user(dir: &str) {
+    let (u, g) = crate::services::host_env::php_site_owner();
+    let owner = format!("{u}:{g}");
+    let root_group = format!("root:{g}");
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_name() == std::ffi::OsStr::new(".git") {
                 continue;
             }
             let _ = safe_command("chown")
-                .args(["-R", "www-data:www-data", &entry.path().to_string_lossy()])
+                .args(["-R", &owner, &entry.path().to_string_lossy()])
                 .output()
                 .await;
         }
     }
 
-    let _ = safe_command("chown").args(["root:www-data", dir]).output().await;
+    let _ = safe_command("chown").args([&root_group, dir]).output().await;
     let _ = safe_command("chmod").args(["3775", dir]).output().await;
 
     let git_dir = format!("{dir}/.git");
@@ -214,6 +217,8 @@ async fn hand_tree_to_web_user(dir: &str) {
             .output()
             .await;
     }
+
+    crate::services::host_env::label_php_writable_dirs(dir).await;
 }
 
 /// Clone or pull a git repository to the site's webroot.

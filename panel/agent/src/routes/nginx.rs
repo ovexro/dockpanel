@@ -260,8 +260,10 @@ async fn put_site(
             ));
         }
         // Ensure nginx can write to it
+        let (u, g) = crate::services::host_env::nginx_owner();
+        let owner = format!("{u}:{g}");
         let _ = safe_command_sync("chown")
-            .args(["www-data:www-data", &cache_dir])
+            .args([&owner, &cache_dir])
             .output();
     }
 
@@ -337,6 +339,12 @@ async fn put_site(
                 &index_path,
                 crate::services::nginx::placeholder_page(&domain),
             );
+        }
+        if config.runtime == "php" {
+            if let Err(e) = services::host_env::hand_docroot_to_php(&actual_root) {
+                tracing::warn!("Could not hand {actual_root} to the PHP user: {e}");
+            }
+            services::host_env::label_php_writable_dirs(doc_root).await;
         }
     }
 
@@ -2243,8 +2251,10 @@ async fn purge_cache(
         Ok(_) => {
             // Recreate the empty directory
             std::fs::create_dir_all(&cache_dir).ok();
+            let (u, g) = crate::services::host_env::nginx_owner();
+            let owner = format!("{u}:{g}");
             let _ = safe_command_sync("chown")
-                .args(["www-data:www-data", &cache_dir])
+                .args([&owner, &cache_dir])
                 .output();
             tracing::info!("FastCGI cache purged for {domain}");
             Ok(Json(NginxResponse {

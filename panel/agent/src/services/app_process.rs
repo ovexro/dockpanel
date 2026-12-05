@@ -56,8 +56,15 @@ fn without_environment_file(unit: &str) -> Option<String> {
         .to_string();
     let flag = crate::services::env_exec::FLAG;
     let mut out = String::new();
+    let web_user = crate::safe_cmd::web_user_name();
     for line in unit.lines() {
         if line.starts_with("EnvironmentFile=") {
+            continue;
+        }
+        // Units written for the RHEL family named a user it does not have.
+        if line == "User=www-data" || line == "Group=www-data" {
+            let key = line.split('=').next().unwrap_or_default();
+            out.push_str(&format!("{key}={web_user}\n"));
             continue;
         }
         match line.strip_prefix("ExecStart=") {
@@ -165,6 +172,7 @@ pub fn create_app_service(
         _ => command.to_string(),
     };
 
+    let web_user = crate::safe_cmd::web_user_name();
     let unit = format!(
         r#"[Unit]
 Description=DockPanel App: {domain}
@@ -172,8 +180,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=www-data
-Group=www-data
+User={web_user}
+Group={web_user}
 WorkingDirectory={working_dir}
 ExecStart={AGENT_BIN} {env_flag} /var/www/{domain}/.env -- {exec_start}
 Restart=always

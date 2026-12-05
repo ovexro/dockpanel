@@ -73,7 +73,7 @@ pub async fn read_crontab() -> Result<String, String> {
 /// redirections are all evaluated after the drop, never by root's shell.
 pub fn as_web_user(command: &str) -> String {
     let quoted = command.replace('\'', "'\\''");
-    let user = crate::safe_cmd::WEB_USER;
+    let user = crate::safe_cmd::web_user_name();
     format!(
         "setpriv --reuid={user} --regid={user} --clear-groups -- \
          env HOME=/nonexistent WP_CLI_CACHE_DIR=/nonexistent /bin/sh -c 'cd /; {quoted}'"

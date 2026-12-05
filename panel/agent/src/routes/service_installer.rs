@@ -233,9 +233,15 @@ async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
     // The UNIT name is a separate translation from the PACKAGE name — on the
     // RHEL family the package set is unversioned and so is the unit, so
     // enabling `php8.3-fpm` there would enable nothing at all.
+    if pkg::manager().await == pkg::PkgMgr::Rpm {
+        if let Err(e) = crate::routes::php::ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf").await {
+            tracing::warn!("PHP-FPM nginx socket ACL patch failed: {e}");
+        }
+    }
+
     let unit = pkg::service_name(&format!("php{version}-fpm")).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", &unit]).output()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["start", &unit]).output()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["restart", &unit]).output()).await;
 
     tracing::info!("PHP {version} installed (unit {unit})");
     Ok(ok(&format!("PHP {version} with FPM installed and started")))

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — the web user is chosen per distribution
+
+Everything that runs a site's code or hands it a file now uses `www-data` on Debian and Ubuntu and `apache` on the
+RHEL family. EL10/RPM support builds on the work of @bakiyuku (#148, #149, #150).
+
 ### Fixed — installing Joomla could give a site owner root-owned files
 
 The Joomla installer unpacked the package as root into the new site's `public/` and then changed the ownership of
@@ -85,6 +90,22 @@ could have that file handed to `www-data`, the identity every site's PHP runs as
 written through the same symlink. They now refuse a `wp-config.php` that leaves the site and say so in the result.
 Found while reviewing the same class of problem; not reported by anyone. Pin:
 `tests/file-manager-pinned-paths-pin-e2e.sh`.
+### Fixed — EL10 PHP-FPM nginx socket ACLs, cross-distro PHP/Laravel/WordPress ownership, and symlink-safe SELinux writable-dir labels
+
+- **RPM/Remi PHP-FPM socket ACLs (`routes/php.rs`, `routes/service_installer.rs`, `setup.sh`).** Shared `ensure_fpm_nginx_acl()` patches `listen.acl_users = apache` to `apache,nginx` across stock RPM, Remi SCL, service installer, and `setup.sh` so Nginx no longer hits 502 Permission denied on FPM sockets.
+- **Cross-distro site ownership (`host_env.rs`, `routes/nginx.rs`, `cms.rs`, `deploy.rs`, `wordpress.rs`).** Replaces hardcoded `www-data:www-data` with `host_env::php_site_owner()` (`apache:nginx` on RPM so Nginx can read `0640`/`0750` files owned by PHP-FPM) and `host_env::nginx_owner()`.
+- **Symlink-safe SELinux writable-dir labeling (`host_env.rs`, `setup.sh`, `update.sh`).** `label_php_writable_dirs()` validates every path component via `symlink_metadata` + `canonicalize` (refusing symlinks) and applies `chcon -R -P -h -t httpd_sys_rw_content_t` in milliseconds without per-site `semanage` policy-recompilation bloat, backed by a single static wildcard fcontext rule in `setup.sh`/`update.sh`. Pin: `tests/el10-php-ownership-acl-pin-e2e.sh`.
+
+### Fixed — EL10 SELinux agent socket policy, shared Docker `:z` bind mounts, and Roundcube DB labels
+
+- **SELinux agent socket and container data contexts (`setup.sh`, `update.sh`, `install-agent.sh`, `dockpanel-agent.service`).** Applies SELinux configuration in both `Enforcing` and `Permissive` modes, labels `/run/dockpanel(/.*)?` (`httpd_var_run_t`) and `/var/lib/dockpanel/apps(/.*)?` (`container_file_t`) (building on v2.245.0's `/var/www/acme` labeling), installs the `dockpanel-agent` policy module permitting Nginx (`httpd_t`) to connect to `agent.sock`, and runs `restorecon /var/run/dockpanel/agent.sock` in `ExecStartPost`.
+- **Shared Docker bind mounts (`host_env.rs`, `docker_apps.rs`, `git_build.rs`, `routes/mail.rs`).** Adds `host_env::format_docker_bind()` appending lowercase `z` (merging `:ro` → `:ro,z` cleanly when mount options are already present, never uppercase `:Z`) and labels Roundcube's SQLite DB dir (`33:33`, `container_file_t`). Pin: `tests/el10-selinux-agent-docker-pin-e2e.sh`.
+
+### Fixed — EL10 Postfix LMDB maps, SELinux mail contexts, and cross-distro SMTP relay
+
+- **Postfix map type and submission chroot on EL10 (`routes/mail.rs`).** Queries `postconf -h default_database_type` (`lmdb` on EL10+, `hash` on Debian/EL9), heals existing `virtual_mailbox_maps` / `virtual_alias_maps` via `postconf -e`, cleans both `.db` and `.lmdb` `sasl_passwd` maps on relay removal, resolves the system CA bundle dynamically, and configures `submission` unchrooted (`n`).
+- **Postfix runtime directory and SELinux relabelling (`routes/mail.rs`, `services/host_env.rs`).** Creates `/var/lib/postfix` owned by `postfix:postfix` unsandboxed and restores SELinux labels across `/etc/postfix`, `/var/spool/postfix`, `/var/lib/postfix`, and `/etc/dovecot` via `services::host_env`.
+- **Cross-distro msmtp SMTP relay (`services/smtp.rs`, `routes/smtp.rs`).** Makes `smtp::configure` async and installs `msmtp` through serialized `pkg::install` (respecting the package-manager lock on both Apt and RPM), resolves `tls_trust_file` from the host CA bundle, writes `99-msmtp.ini` unsandboxed across Debian, RPM, and Remi PHP ini directories (gated on `php.ini`), and assigns `/var/log/msmtp.log` to the host web/PHP group. Pin: `tests/el10-postfix-lmdb-smtp-pin-e2e.sh`.
 
 ### Fixed — after removing PHP, another version could not be installed on EL9
 

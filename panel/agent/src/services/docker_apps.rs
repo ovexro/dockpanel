@@ -4130,7 +4130,7 @@ pub async fn deploy_app(
                 ),
             }
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        binds.push(crate::services::host_env::format_docker_bind(&resolved_str, vol));
     }
 
     // NOTE: the one-click catalogue deliberately never mounts the host Docker
@@ -4845,7 +4845,7 @@ pub(crate) async fn migrate_unmounted_volumes(
                 ),
             }
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        binds.push(crate::services::host_env::format_docker_bind(&resolved_str, vol));
         migrated.push((*vol).to_string());
         tracing::info!("Migrated {name}{vol} onto {resolved_str} — it now survives recreates");
     }

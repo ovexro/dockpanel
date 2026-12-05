@@ -430,12 +430,14 @@ pub enum WriteAs {
 
 /// The uid and gid of the web user the sites run as.
 pub fn web_user() -> Option<(u32, u32)> {
-    // SAFETY: getpwnam reads a static passwd entry, used at once on this thread.
-    let pw = unsafe { libc::getpwnam(c"www-data".as_ptr()) };
-    if pw.is_null() {
+    let (user, group) = crate::services::host_env::php_site_owner();
+    let (user, group) = (std::ffi::CString::new(user).ok()?, std::ffi::CString::new(group).ok()?);
+    // SAFETY: getpwnam and getgrnam read static entries, used at once on this thread.
+    let (pw, gr) = unsafe { (libc::getpwnam(user.as_ptr()), libc::getgrnam(group.as_ptr())) };
+    if pw.is_null() || gr.is_null() {
         None
     } else {
-        Some(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+        Some(unsafe { ((*pw).pw_uid, (*gr).gr_gid) })
     }
 }
 
