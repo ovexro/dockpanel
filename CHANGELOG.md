@@ -24,7 +24,13 @@ the folder it holds open. Symlinks inside a site keep working. Reported privatel
 The same fix covers three other places where the agent, as root, read or wrote a file the site's own user can replace
 with a symlink: the site's `.env` (read, write and ownership change), the Laravel log shown on the PHP errors page,
 and `wp-config.php` when the Redis object cache is switched on or off. A rewritten `.env` or `wp-config.php` now keeps
-its owner and mode. The diagnostics "create document root" fix also refuses `..` in the path. Pin:
+its owner and mode. The diagnostics "create document root" fix also refuses `..` in the path.
+
+The WordPress security check and hardening use the same layer. "Harden" changed the mode and owner of `wp-config.php`
+(and the uploads `.htaccess`) by name, so a site's own user who made `wp-config.php` a symlink to a root-only file
+could have that file handed to `www-data`, the identity every site's PHP runs as; the wp-cli based fixes would have
+written through the same symlink. They now refuse a `wp-config.php` that leaves the site and say so in the result.
+Found while reviewing the same class of problem; not reported by anyone. Pin:
 `tests/file-manager-pinned-paths-pin-e2e.sh`.
 
 ### Fixed — after removing PHP, another version could not be installed on EL9

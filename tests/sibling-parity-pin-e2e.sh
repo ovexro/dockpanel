@@ -399,6 +399,10 @@ fi
 # installed site — the moment an operator hardens one. Creating it is only half
 # the fix: a root-owned uploads directory stops WordPress writing media at all,
 # so the chown is asserted with it.
+# Since the pinned-path change the helper writes through `write_file_as` (which creates the
+# missing parents, one directory at a time, refusing symlinks) and hands the directory over
+# with `chown_dir`; both are asserted by name, as `create_dir_all` and a chown by path are
+# exactly what a symlinked `uploads` would have redirected.
 # Subject is the extracted helper, not `apply_hardening` — extracting a helper
 # moves the subject of every pin that measured it (#555), and this arm was
 # written against the inline version one commit earlier.
@@ -408,9 +412,9 @@ UPLOADS=$(fnbody "$(code "$WP_VULN")" "block_php_uploads")
 UPLOADS_FLAT=$(tr '\n' ' ' <<< "$UPLOADS" | tr -s ' ')
 if [ -z "$UPLOADS" ]; then
   bad "E7 could not extract block_php_uploads — this arm measures nothing"
-elif ! has "$UPLOADS" 'create_dir_all'; then
+elif ! has "$UPLOADS" 'write_file_as'; then
   bad "E7 the uploads hardening writes .htaccess without creating wp-content/uploads — ENOENT on every fresh install, which is exactly when a site is hardened"
-elif ! has "$UPLOADS_FLAT" 'safe_command\("chown"\)[^;]*uploads_dir'; then
+elif ! has "$UPLOADS_FLAT" 'chown_dir\(&dir'; then
   # Anchored on the invocation AND its argument, not on the bare word: `chown`
   # as a substring survives a rename to `chownX` and the arm reads green (#564).
   bad "E7 the uploads directory is created but never handed to the web user — a root-owned uploads dir stops WordPress writing media, which is worse than skipping the hardening"

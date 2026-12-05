@@ -471,6 +471,56 @@ pub async fn tail_lines(target: &SitePath, lines: usize) -> Result<Option<String
     Ok((!tail.trim().is_empty()).then_some(tail))
 }
 
+/// The mode bits of an existing file, read through the pinned path layer: a
+/// symlink swapped in for it is refused at resolution, never followed here.
+pub async fn mode_of(target: &SitePath) -> Result<u32, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = target
+        .open_file()
+        .map_err(|e| format!("Cannot open {}: {e}", target.path().display()))?;
+    file.metadata()
+        .map(|m| m.permissions().mode() & 0o777)
+        .map_err(|e| format!("Cannot stat {}: {e}", target.path().display()))
+}
+
+/// Change the mode of an existing file through the pinned path layer. The file
+/// is opened `O_NOFOLLOW` and `fchmod`'d by descriptor, so a symlink swapped in
+/// between the resolve and this call is refused at the open, never chmod'd by
+/// following it to whatever it now points at.
+pub async fn chmod_existing(target: &SitePath, mode: u32) -> Result<(), String> {
+    let file = target
+        .open_file()
+        .map_err(|e| format!("Cannot open {}: {e}", target.path().display()))?;
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+/// Change the owner of an existing file through the pinned path layer. Same
+/// reasoning as [`chmod_existing`]: `fchown` by descriptor, never by path.
+pub async fn chown_existing(target: &SitePath, owner: (u32, u32)) -> Result<(), String> {
+    let file = target
+        .open_file()
+        .map_err(|e| format!("Cannot open {}: {e}", target.path().display()))?;
+    if unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+/// Change the owner of an existing directory through the pinned path layer: the
+/// directory is reached by the symlink-refusing walk and `fchown`'d by descriptor.
+pub async fn chown_dir(target: &SitePath, owner: (u32, u32)) -> Result<(), String> {
+    let dir = target
+        .open_dir()
+        .map_err(|e| format!("Cannot open {}: {e}", target.path().display()))?;
+    if unsafe { libc::fchown(dir.as_raw_fd(), owner.0, owner.1) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 /// Create a file or directory.
 pub async fn create_entry(target: &SitePath, is_dir: bool) -> Result<(), String> {
     if target.path().exists() {

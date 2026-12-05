@@ -100,6 +100,35 @@ else
   bad "php_errors tails a path inside /var/www by name again"
 fi
 
+# The WordPress hardening and security check: wp-config.php and uploads/.htaccess are
+# touched through the pinned-path layer, never chmod/chown/read by name.
+WPV=panel/agent/src/services/wp_vulnerability.rs
+# This file has a cfg(test) helper above its code, so cut at the first test MODULE instead.
+WPV_CODE=$(awk '/^mod [a-z_]+_tests/ { exit } { sub(/\/\/.*$/, ""); print }' "$WPV")
+harden_body=$(awk '/^pub async fn apply_hardening\(/,/^}/' <<<"$WPV_CODE")
+if has "$harden_body" 'wp_site_path\(domain, wp_config_rel\)' \
+   && has "$harden_body" 'chmod_existing' && has "$harden_body" 'chown_existing' \
+   && ! has "$harden_body" '"chmod"|"chown"|wp-config\.php"\)\)'; then
+  ok "apply_hardening chmods/chowns wp-config.php through the pinned-path layer"
+else
+  bad "apply_hardening touches wp-config.php by name again (chmod/chown follow a symlink)"
+fi
+
+if has "$harden_body" '"disable-file-editing" \| "wp-config-perms" \| "debug-disabled" \| "force-ssl" \| "auto-updates"' \
+   && has "$harden_body" 'wp_config_path\.is_err\(\)'; then
+  ok "every wp-cli wp-config fix is refused when wp-config.php leaves the site"
+else
+  bad "a wp-config fix can run wp-cli against a symlinked wp-config.php"
+fi
+
+check_body=$(awk '/^pub async fn check_security\(/,/^}/' <<<"$WPV_CODE")
+if has "$check_body" 'wp_site_path\(domain, wp_config_rel\)' \
+   && ! has "$check_body" 'std::fs::(read_to_string|metadata)'; then
+  ok "check_security reads wp-config.php and the uploads .htaccess through the pinned-path layer"
+else
+  bad "check_security reads wp-config.php by name again"
+fi
+
 PLANT=$'let safe = files::resolve_safe_path(&domain, rel)?;\nlet content = tokio::fs::read_to_string(&safe).await?;'
 if opens_by_checked_path "$PLANT"; then
   ok "opening the checked path by name is rejected (negative control fired)"
