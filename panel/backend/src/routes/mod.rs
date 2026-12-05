@@ -1136,7 +1136,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/sftp/enable", post(sites::enable_sftp))
         .route("/api/sites/{id}/sftp/disable", post(sites::disable_sftp))
         .route("/api/sites/{id}/sftp/reset-password", post(sites::reset_sftp_password))
-        .route("/api/sites/{id}/waf", put(sites::toggle_waf))
+        .route("/api/sites/{id}/waf", get(sites::waf_status).put(sites::toggle_waf))
         .route("/api/sites/{id}/waf/logs", get(sites::waf_logs))
         .route("/api/sites/{id}/optimize-images", post(sites::optimize_images))
         .route("/api/sites/{id}/security-headers", put(sites::update_security_headers))

@@ -3995,6 +3995,56 @@ pub async fn reset_sftp_password(
 }
 
 /// PUT /api/sites/{id}/waf — Toggle WAF and set mode for a site.
+/// GET /api/sites/{id}/waf — Report whether ModSecurity WAF is installed and
+/// available on the site's host server. Scoped to the site's owner so non-admin
+/// clients can see host WAF readiness without accessing admin-only service status.
+pub async fn waf_status(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let site: crate::models::Site = sqlx::query_as(
+        SITE_FOR_CALLER_ALL.as_str(),
+    )
+    .bind(id)
+    .bind(claims.sub)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("waf status", e))?
+    .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+
+    let status = agent
+        .get("/services/install-status")
+        .await
+        .map_err(|e| agent_error("WAF status", e))?;
+    let waf = status.get("waf");
+    let installed = waf
+        .and_then(|w| w.get("installed"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let available = waf.and_then(|w| w.get("available")).and_then(|v| v.as_bool());
+    let availability = waf
+        .and_then(|w| w.get("availability"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(match available {
+            Some(true) => "available",
+            Some(false) => "unavailable",
+            None => "unknown",
+        });
+    let unavailable_reason = waf
+        .and_then(|w| w.get("unavailable_reason"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    Ok(Json(serde_json::json!({
+        "installed": installed,
+        "available": available,
+        "availability": availability,
+        "unavailable_reason": unavailable_reason,
+    })))
+}
+
 pub async fn toggle_waf(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,

@@ -141,6 +141,12 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let waf_installed = std::path::Path::new("/etc/modsecurity/modsecurity.conf").exists()
         && (is_installed("libmodsecurity3").await
             || is_installed("libmodsecurity3t64").await);
+    let (waf_avail_state, waf_unavailable_reason) = waf_availability_cached(waf_installed).await;
+    let (waf_available, waf_availability_label) = match waf_avail_state {
+        crate::services::pkg::PackageAvailability::Available => (Some(true), "available"),
+        crate::services::pkg::PackageAvailability::NotAvailable => (Some(false), "unavailable"),
+        crate::services::pkg::PackageAvailability::Unknown => (None, "unknown"),
+    };
 
     let cloudflared_installed = which("cloudflared").await;
     let cloudflared_running = is_active("cloudflared").await;
@@ -157,7 +163,12 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
         "redis": { "installed": redis_installed, "running": redis_running },
         "nodejs": { "installed": nodejs_installed },
         "composer": { "installed": composer_installed },
-        "waf": { "installed": waf_installed },
+        "waf": {
+            "installed": waf_installed,
+            "available": waf_available,
+            "availability": waf_availability_label,
+            "unavailable_reason": waf_unavailable_reason,
+        },
         "cloudflared": { "installed": cloudflared_installed, "running": cloudflared_running },
         "sshpass": { "installed": sshpass_installed },
     })))
@@ -1297,6 +1308,94 @@ async fn detect_php_version() -> Option<String> {
 
 // ── WAF (ModSecurity3 + OWASP CRS) installer ───────────────────────
 
+const WAF_AVAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+const WAF_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+type WafAvailCacheEntry = (
+    std::time::Instant,
+    crate::services::pkg::PackageAvailability,
+    Option<String>,
+);
+
+static WAF_AVAIL_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<WafAvailCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn waf_avail_cache() -> &'static tokio::sync::RwLock<Option<WafAvailCacheEntry>> {
+    WAF_AVAIL_CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+async fn clear_waf_avail_cache() {
+    *waf_avail_cache().write().await = None;
+}
+
+fn waf_unavailable_reason_for(
+    pkg_mgr: crate::services::pkg::PkgMgr,
+    epel_present: bool,
+) -> &'static str {
+    match (pkg_mgr, epel_present) {
+        (crate::services::pkg::PkgMgr::Rpm, false) => {
+            "nginx-mod-modsecurity (ModSecurity v3 for Nginx) is not available in the enabled repositories. On EL9 (Rocky/AlmaLinux 9), enabling EPEL provides it; on EL10 it is not packaged in AppStream or EPEL."
+        }
+        (crate::services::pkg::PkgMgr::Rpm, true) => {
+            "nginx-mod-modsecurity (ModSecurity v3 for Nginx) is not available in this OS's repositories (including EPEL)."
+        }
+        _ => {
+            "libnginx-mod-http-modsecurity (ModSecurity v3 for Nginx) is not available in this OS's repositories."
+        }
+    }
+}
+
+async fn probe_waf_availability(
+    timeout: Duration,
+) -> (crate::services::pkg::PackageAvailability, Option<String>) {
+    use crate::services::pkg::{self, PackageAvailability};
+    if let Some(why) = pkg::no_installer_reason("Installing the WAF").await {
+        return (PackageAvailability::NotAvailable, Some(why));
+    }
+    match pkg::check_availability("libnginx-mod-http-modsecurity", timeout).await {
+        PackageAvailability::Available => (PackageAvailability::Available, None),
+        PackageAvailability::NotAvailable => {
+            let mgr = pkg::manager().await;
+            let epel = if mgr == pkg::PkgMgr::Rpm {
+                pkg::epel_repo_present().await
+            } else {
+                false
+            };
+            (
+                PackageAvailability::NotAvailable,
+                Some(waf_unavailable_reason_for(mgr, epel).to_string()),
+            )
+        }
+        PackageAvailability::Unknown => (PackageAvailability::Unknown, None),
+    }
+}
+
+async fn waf_availability_cached(
+    waf_installed: bool,
+) -> (crate::services::pkg::PackageAvailability, Option<String>) {
+    if waf_installed {
+        return (crate::services::pkg::PackageAvailability::Available, None);
+    }
+    {
+        let guard = waf_avail_cache().read().await;
+        if let Some((at, state, reason)) = guard.as_ref()
+            && at.elapsed() < WAF_AVAIL_CACHE_TTL
+        {
+            return (*state, reason.clone());
+        }
+    }
+    let (state, reason) = probe_waf_availability(WAF_STATUS_PROBE_TIMEOUT).await;
+    let store_at = if state == crate::services::pkg::PackageAvailability::Unknown {
+        std::time::Instant::now()
+            .checked_sub(WAF_AVAIL_CACHE_TTL - Duration::from_secs(30))
+            .unwrap_or_else(std::time::Instant::now)
+    } else {
+        std::time::Instant::now()
+    };
+    *waf_avail_cache().write().await = Some((store_at, state, reason.clone()));
+    (state, reason)
+}
+
 async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
     use crate::services::pkg;
 
@@ -1310,7 +1409,13 @@ async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
     // pulls the library in, so both Debian spellings collapse onto it — which
     // is why passing both here is correct on either family rather than a
     // duplicate. (Only one of the two was translated before s266.)
+    clear_waf_avail_cache().await;
     pkg::refresh_index().await;
+    if let (pkg::PackageAvailability::NotAvailable, Some(reason)) =
+        probe_waf_availability(Duration::from_secs(30)).await
+    {
+        return Err(err(StatusCode::NOT_IMPLEMENTED, &reason));
+    }
     pkg::install(&["libmodsecurity3", "libnginx-mod-http-modsecurity"])
         .await
         .map_err(|e| {
@@ -1454,6 +1559,7 @@ SecStatusEngine Off
 }
 
 async fn uninstall_waf() -> Result<Json<serde_json::Value>, ApiErr> {
+    clear_waf_avail_cache().await;
     use crate::services::pkg;
 
     if let Some(why) = pkg::no_installer_reason("Removing the WAF").await {
@@ -1708,4 +1814,20 @@ async fn detect_available_php() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod waf_availability_tests {
+    use super::*;
+    use crate::services::pkg::PkgMgr;
+
+    #[test]
+    fn waf_unavailable_reason_names_family_module_and_epel_on_rpm() {
+        let rpm_no_epel = waf_unavailable_reason_for(PkgMgr::Rpm, false);
+        let rpm_epel = waf_unavailable_reason_for(PkgMgr::Rpm, true);
+        let dpkg = waf_unavailable_reason_for(PkgMgr::Dpkg, false);
+        assert!(rpm_no_epel.contains("nginx-mod-modsecurity") && rpm_no_epel.contains("EPEL"));
+        assert!(rpm_epel.contains("nginx-mod-modsecurity") && rpm_epel.contains("EPEL"));
+        assert!(dpkg.contains("libnginx-mod-http-modsecurity"));
+    }
 }

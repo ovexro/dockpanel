@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — tri-state WAF (ModSecurity) availability reporting and UI gating
+
+- **Agent (`panel/agent/src/services/pkg.rs`, `routes/service_installer.rs`)**: added a tri-state `pkg::check_availability` (`Available` / `NotAvailable` / `Unknown`) backed by pure parsers (`parse_dnf_repoquery_availability`, `parse_apt_policy_availability`) and a short-timeout (`8 s`) cached probe in `GET /services/install-status` (`5 min` TTL for definite results, `30 s` for `Unknown`, invalidated on install/uninstall). Metadata/network errors and empty `/var/lib/apt/lists` return `Unknown` (`available: null`) instead of claiming the package does not exist; RPM messages note EPEL availability on EL9 vs. absence on EL10; `POST /services/install/waf` returns HTTP `501` only on confirmed `NotAvailable`.
+- **Backend (`panel/backend/src/routes/sites.rs`, `routes/mod.rs`)**: added owner-scoped `GET /api/sites/{id}/waf` (`SITE_FOR_CALLER_ALL` + `agent_for_site_server`) returning `{ installed, available, availability, unavailable_reason }`.
+- **Frontend (`Settings.tsx`, `SiteDetail.tsx`)**: Settings → Services shows an `Unavailable` badge and reason only on confirmed `available === false` (keeping `Install` active on `Unknown`); SiteDetail disables `Enable WAF` only on a confirmed `!installed` response and keeps it usable with a status note if the probe errors or is still loading. Pin: `tests/waf-availability-and-ui-gating-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with
