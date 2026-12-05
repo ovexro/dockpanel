@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — after removing PHP, another version could not be installed on EL9
+
+Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with
+"switching of module stream". The stream is now reset before a new one is enabled, only when no PHP package from
+it is installed. This also repairs hosts where PHP was removed earlier.
+
 ### Fixed — two package operations at once could fail
 
 Installing or removing two things at the same time (two PHP versions, an uninstall during an install) could fail

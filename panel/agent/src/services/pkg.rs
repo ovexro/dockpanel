@@ -229,6 +229,26 @@ pub async fn enable_php_stream(version: &str) -> Result<(), String> {
     if inst.is_apt() {
         return Ok(());
     }
+    // Removing PHP leaves its stream enabled, and dnf then refuses to enable any
+    // other one. Reset it first, but only with no PHP from the module left:
+    // `reset` also succeeds with packages installed and would drop their stream.
+    // Exit 1 is rpm's "not installed"; a query that did not run proves nothing.
+    let common = safe_command("rpm")
+        .args(["-q", "php-common"])
+        .output()
+        .await
+        .map_err(|e| format!("Checking for an installed PHP failed: {e}"))?;
+    if common.status.code() == Some(1) {
+        let reset = safe_command_unsandboxed(inst.bin(), &[])
+            .args(["-y", "module", "reset", "php"])
+            .output_with_timeout(INSTALL_TIMEOUT)
+            .await
+            .map_err(|e| format!("Resetting the PHP module stream failed: {e}"))?;
+        if !reset.status.success() {
+            let stderr = String::from_utf8_lossy(&reset.stderr);
+            return Err(stderr.chars().take(300).collect::<String>());
+        }
+    }
     let out = safe_command_unsandboxed(inst.bin(), &[])
         .args(["-y", "module", "enable", &format!("php:{version}")])
         .output_with_timeout(INSTALL_TIMEOUT)

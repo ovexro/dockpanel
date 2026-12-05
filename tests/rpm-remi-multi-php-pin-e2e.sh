@@ -298,6 +298,36 @@ else
   ok "install_version_remi without remove_repo rollback is rejected (negative control fired)"
 fi
 
+# A stale module stream is reset before enabling, only with no php-common left.
+has_gated_stream_reset() {
+  local gate reset enable
+  gate=$(grep -nE -- "$2" <<<"$1" | head -1 | cut -d: -f1)
+  reset=$(grep -nE -- 'module.{1,4}reset' <<<"$1" | head -1 | cut -d: -f1)
+  enable=$(grep -nE -- 'module.{1,4}enable' <<<"$1" | head -1 | cut -d: -f1)
+  [ -n "$gate" ] && [ -n "$reset" ] && [ -n "$enable" ] && [ "$gate" -lt "$reset" ] && [ "$reset" -lt "$enable" ]
+}
+AGENT_GATE='code\(\) == Some\(1\)'
+SETUP_GATE='if ! rpm -q php-common'
+
+if has_gated_stream_reset "$(fnbody "$PKG" enable_php_stream)" "$AGENT_GATE"; then
+  ok "enable_php_stream resets a stale module stream, only when php-common is not installed"
+else
+  bad "enable_php_stream does not reset the module stream behind a php-common check"
+fi
+
+if has_gated_stream_reset "$(sed -n '/^install_php() {/,/^}/p' scripts/setup.sh)" "$SETUP_GATE"; then
+  ok "setup.sh resets a stale module stream, only when php-common is not installed"
+else
+  bad "setup.sh does not reset the module stream behind a php-common check"
+fi
+
+PLANT_STREAM=$'.args(["-y", "module", "reset", "php"])\n.args(["-y", "module", "enable", &stream])'
+if has_gated_stream_reset "$PLANT_STREAM" "$AGENT_GATE"; then
+  bad "the stream-reset check accepted an ungated reset — it cannot fail"
+else
+  ok "an ungated module reset is rejected (negative control fired)"
+fi
+
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

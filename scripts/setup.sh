@@ -1877,6 +1877,11 @@ install_php() {
         php_stream=$(dnf -q module list php 2>/dev/null \
                      | awk '$1=="php" && $2 ~ /^[0-9]/ {print $2}' | sort -Vr | head -1)
         if [ -n "$php_stream" ]; then
+            # A removed PHP leaves its stream enabled and dnf refuses to switch.
+            # Reset only with no PHP from the module left on the box.
+            if ! rpm -q php-common > /dev/null 2>&1; then
+                dnf -y module reset php > /dev/null 2>&1 || true
+            fi
             if dnf -y module enable "php:${php_stream}" > /dev/null 2>&1; then
                 info "Selected PHP ${php_stream} (module stream)"
             else

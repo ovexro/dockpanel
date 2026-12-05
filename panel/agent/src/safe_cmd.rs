@@ -788,6 +788,7 @@ mod tests {
             ("dnf", &["install", "-y", "php-fpm"][..]),
             ("yum", &["remove", "-y", "php-fpm"]),
             ("dnf", &["-y", "module", "enable", "php:8.3"]),
+            ("dnf", &["-y", "module", "reset", "php"]),
             ("apt-get", &["update"]),
             ("apt-get", &["autoremove", "-y"]),
             ("sh", &["-c", "dnf remove -y 'php-*'"]),

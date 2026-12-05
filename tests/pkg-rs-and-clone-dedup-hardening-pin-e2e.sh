@@ -169,10 +169,10 @@ echo
 echo "── 3. F2: every safe_command_unsandboxed(...) call site in pkg.rs routes through output_with_timeout ──"
 USC_COUNT=$(code "$PKG" | grep -Fc 'safe_command_unsandboxed(')
 OWT_COUNT=$(code "$PKG" | grep -Fc 'output_with_timeout(')
-if [ "$USC_COUNT" -eq 7 ] && [ "$OWT_COUNT" -eq 7 ]; then
-  ok "7 safe_command_unsandboxed(...) call sites, 7 output_with_timeout(...) call sites — 1:1"
+if [ "$USC_COUNT" -eq 8 ] && [ "$OWT_COUNT" -eq 8 ]; then
+  ok "8 safe_command_unsandboxed(...) call sites, 8 output_with_timeout(...) call sites — 1:1"
 else
-  bad "safe_command_unsandboxed count=$USC_COUNT, output_with_timeout count=$OWT_COUNT (expected 7/7) — a call site may have been added, removed, or left on the old external-timeout pattern"
+  bad "safe_command_unsandboxed count=$USC_COUNT, output_with_timeout count=$OWT_COUNT (expected 8/8) — a call site may have been added, removed, or left on the old external-timeout pattern"
 fi
 # Control: no leftover instance of the OLD pattern (an external
 # tokio::time::timeout directly wrapping a safe_command_unsandboxed(...)
