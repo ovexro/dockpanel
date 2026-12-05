@@ -153,7 +153,7 @@ if ! hasre "$CMS" 'safe_command\("chown"\)|fn chown_site'; then
 else
   bad "cms.rs chowns by path again"
 fi
-if bodyhas "$CMS" "fn install_joomla" 'run_cmd_in(&public_dir, "unzip"'; then
+if bodyhas "$CMS" "fn install_joomla" 'run_cmd_in(&public_dir, "php", &["-r", PHP_UNZIP'; then
   ok "install_joomla unpacks as the web user"
 else
   bad "install_joomla unpacks as root"

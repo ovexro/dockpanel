@@ -15,6 +15,9 @@ const COMPOSER_GLOBAL: &str = "/usr/local/bin/composer";
 /// to be able to read it without being able to replace it.
 const COMPOSER_DIR: &str = "/var/www/.dockpanel-composer";
 const SITE_ROOT: &str = "/var/www";
+/// Unpack `$argv[1]` into `$argv[2]` with PHP's own ZipArchive: `unzip` is not
+/// installed on a minimal server, PHP's zip extension is.
+const PHP_UNZIP: &str = "$z = new ZipArchive; exit($z->open($argv[1]) === true && $z->extractTo($argv[2]) ? 0 : 1);";
 
 /// `composer create-project`/`composer require`: full dependency resolution
 /// plus a network fetch of every package. The heaviest operation this file runs.
@@ -435,7 +438,9 @@ pub async fn install_drupal(
         &site_dir,
         "php",
         &[
-            "vendor/bin/drush",
+            // Not `vendor/bin/drush`: that is a shell script, which `php` only
+            // prints before exiting successfully.
+            "vendor/drush/drush/drush.php",
             "site:install",
             "standard",
             &format!("--db-url={db_url}"),
@@ -449,6 +454,9 @@ pub async fn install_drupal(
     )
     .await?;
 
+    if !Path::new(&format!("{site_dir}/public/sites/default/settings.php")).is_file() {
+        return Err("drush finished without writing settings.php".into());
+    }
     secure_credential_file(domain, "public/sites/default/settings.php").await;
 
     Ok("Drupal installed successfully".into())
@@ -546,7 +554,7 @@ pub async fn install_joomla(
     std::fs::set_permissions(&zip_path, Permissions::from_mode(0o644))
         .map_err(|e| format!("Failed to open up the package for extraction: {e}"))?;
     let extracted =
-        run_cmd_in(&public_dir, "unzip", &["-o", "-q", &zip_path, "-d", &public_dir], DOWNLOAD_TIMEOUT).await;
+        run_cmd_in(&public_dir, "php", &["-r", PHP_UNZIP, "--", &zip_path, &public_dir], DOWNLOAD_TIMEOUT).await;
 
     // Clean up zip, whether or not it extracted
     tokio::fs::remove_file(&zip_path).await.ok();

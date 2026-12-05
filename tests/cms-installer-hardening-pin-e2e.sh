@@ -331,7 +331,7 @@ fi
 JOOMLA_BODY_FILE=$(mktemp)
 fnbody "$CMS" "^pub async fn install_joomla" > "$JOOMLA_BODY_FILE"
 MISMATCH_LINE=$(grep -n 'checksum mismatch' "$JOOMLA_BODY_FILE" | head -1 | cut -d: -f1)
-UNZIP_LINE=$(grep -n '"unzip"' "$JOOMLA_BODY_FILE" | head -1 | cut -d: -f1)
+UNZIP_LINE=$(grep -n 'PHP_UNZIP' "$JOOMLA_BODY_FILE" | head -1 | cut -d: -f1)
 rm -f "$JOOMLA_BODY_FILE"
 if [ -n "$MISMATCH_LINE" ] && [ -n "$UNZIP_LINE" ] && [ "$MISMATCH_LINE" -lt "$UNZIP_LINE" ]; then
   ok "the checksum-mismatch check appears BEFORE unzip in source order (fails closed)"

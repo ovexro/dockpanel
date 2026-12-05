@@ -20,6 +20,9 @@ work: a new site already has a `public/` folder, which makes `composer create-pr
 built as `www-data` in a private folder and then moved into the new site, replacing only the placeholder page.
 Laravel is set up for MySQL with debug pages off.
 
+Two more faults that kept these from working: Drupal reported success without installing anything (drush was never
+actually run), and Joomla failed on a server without the `unzip` command.
+
 ### Fixed — a Node or Python site could read any file on the host through its `.env`
 
 The app's systemd unit loaded `.env` with `EnvironmentFile=`, which systemd reads as root. The site's owner controls

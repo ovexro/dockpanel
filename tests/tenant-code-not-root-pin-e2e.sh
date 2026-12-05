@@ -88,7 +88,7 @@ if has "$I" 'web_command\(tool\)' && has "$I" 'files::create_new_file' \
 else bad "image conversion runs or writes as root by path"; fi
 
 J=$(body "$A/services/cms.rs" 'pub async fn install_joomla')
-if has "$J" 'hand_docroot_to_web_user' && has "$J" 'run_cmd_in\(&public_dir, "unzip"' \
+if has "$J" 'hand_docroot_to_web_user' && has "$J" 'run_cmd_in\(&public_dir, "php", &\["-r", PHP_UNZIP' \
    && ! has "$J" 'chown_site|run_cmd\("unzip"|safe_command\("ch(own|mod)"\)'; then
   ok "Joomla is unpacked as the web user and root never chowns inside the document root"
 else bad "root writes or chowns by path in a document root the site owner can replace"; fi
