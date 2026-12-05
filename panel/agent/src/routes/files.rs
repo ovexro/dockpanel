@@ -33,6 +33,14 @@ struct WriteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct ExtractBody {
+    archive: String,
+    target_dir: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err(status: StatusCode, msg: &str) -> ApiErr {
@@ -77,14 +85,34 @@ fn file_status(e: String) -> ApiErr {
     let status = if e.starts_with("File not found")
         || e == "Source does not exist"
         || e == "Path does not exist"
+        || e == "Archive file does not exist"
     {
         StatusCode::NOT_FOUND
     } else if e == "Path already exists" || e == "Destination already exists" {
         StatusCode::CONFLICT
-    } else if e == "File too large (max 2MB)" {
+    } else if e == "File too large (max 2MB)"
+        || e.contains("uncompressed size limit")
+    {
         StatusCode::PAYLOAD_TOO_LARGE
-    } else if e == "File is binary or not readable as text" {
+    } else if e == "File is binary or not readable as text"
+        || e.starts_with("Unsupported archive format")
+    {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e.starts_with("Refusing to extract")
+        || e.starts_with("Refusing to traverse")
+        || e.starts_with("Refusing to write through")
+        || e.starts_with("Refusing to follow")
+        || e.starts_with("Refusing to open")
+        || e.starts_with("Refusing to operate")
+        || e == "Archive path is a directory"
+        || e.starts_with("Destination '")
+        || e.starts_with("Failed to read tar ")
+        || e.starts_with("Failed to read ZIP ")
+        || e.starts_with("Invalid tar entry")
+        || e.starts_with("Path traversal")
+        || e.starts_with("Invalid ")
+    {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +214,21 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// POST /files/{domain}/extract
+async fn extract_archive(
+    Path(domain): Path<String>,
+    Json(body): Json<ExtractBody>,
+) -> Result<Json<files::ExtractResult>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let target_dir = body.target_dir.as_deref().unwrap_or(".");
+    let res = files::extract_archive(&domain, &body.archive, target_dir, body.overwrite)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(res))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +297,5 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/extract", post(extract_archive))
 }
