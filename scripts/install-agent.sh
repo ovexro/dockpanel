@@ -173,7 +173,11 @@ fi
 # it. `setup.sh` has installed it on the panel host since v2.48.6; a server added
 # through this script never got it, so the same destination worked from one box
 # and failed from another with no difference the operator could see. Issue #93.
-pkg_install curl openssl sshpass
+if [ "$PKG_MGR" = "apt" ]; then
+    pkg_install curl openssl sshpass sqlite3
+else
+    pkg_install curl openssl sshpass sqlite
+fi
 
 # Create directories
 echo "[3/7] Creating directories..."
