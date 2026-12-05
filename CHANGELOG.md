@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — PowerDNS config path, SELinux labels, and schema lookup on RPM distros
+
+- **RPM `/etc/pdns/pdns.conf` path & sandbox entry (`dockpanel-agent.service`, `routes/service_installer.rs`).** Maps PowerDNS config writes by package-manager family (`/etc/pdns` on RPM, `/etc/powerdns` on Debian/Ubuntu — never by probing directory existence), adds optional `-/etc/pdns` to `ReadWritePaths`, restores SELinux context on `pdns.conf`, labels `/var/lib/powerdns` (`pdns_var_lib_t`, fallback `named_cache_t`), probes RPM PostgreSQL schema doc paths, and cleans both config paths on uninstall. Pin: `tests/el10-powerdns-rpm-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with
