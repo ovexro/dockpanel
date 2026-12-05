@@ -164,14 +164,14 @@ fi
 # forwarding loses the right to send as itself and the forward target gains it —
 # and a tenant could grant another tenant send-as rights by creating an alias.
 for wrong in POSTFIX_VIRTUAL_MAILBOX POSTFIX_VIRTUAL_ALIAS; do
-  if hasre "$AGENT_PROD" "smtpd_sender_login_maps=hash:\{$wrong\}"; then
+  if hasre "$AGENT_PROD" "smtpd_sender_login_maps=(\{[^}]+\}|hash):\{$wrong\}"; then
     bad "smtpd_sender_login_maps points at $wrong — that map's VALUES are not login names"
   else
     ok "smtpd_sender_login_maps does not borrow $wrong"
   fi
 done
 
-if hasre "$AGENT_PROD" 'smtpd_sender_login_maps=hash:\{POSTFIX_SENDER_LOGIN\}'; then
+if hasre "$AGENT_PROD" 'smtpd_sender_login_maps=(\{[^}]+\}|hash):\{POSTFIX_SENDER_LOGIN\}'; then
   ok "the restriction reads the purpose-built map"
 else
   bad "the sender-login map is not the one the restriction names"

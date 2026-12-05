@@ -1,4 +1,4 @@
-use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_sync_unsandboxed};
+use crate::safe_cmd::{safe_command, safe_command_sync};
 
 /// msmtp's own default config path is `/etc/msmtprc` — a BARE FILE at the top of
 /// `/etc`, which `ProtectSystem=strict` makes read-only. `ReadWritePaths` names
@@ -22,39 +22,54 @@ const MSMTP_CONFIG: &str = "/etc/dockpanel/msmtprc";
 /// Test Email spawned msmtp and reported a failed spawn as a 5xx, which the
 /// panel replaces with an incident id — so an operator whose host simply has no
 /// msmtp concluded their credentials or their relay were wrong and went to debug
-/// the mail provider. Two things make it ordinary rather than exotic: the binary
-/// is installed only by `ensure_msmtp` below, which runs on `configure`, so a
-/// member that was offline when SMTP was saved never got it; and that installer
-/// is **apt-get only**, so on the RHEL family it is never installed at all. The
-/// panel's own precondition check reads a panel-global setting, not per-host
-/// state, so it passes while this host has nothing.
-pub const MSMTP_MISSING: &str =
-    "This server has no msmtp binary, so it cannot send mail yet — your SMTP \
+/// the mail provider. Because `ensure_msmtp` runs only during `configure`, a
+/// fleet member that was offline when SMTP was saved (or an EL9/EL10 host
+/// without EPEL enabled yet) may not have `msmtp` installed while the panel's
+/// global SMTP setting still passes its own precondition check.
+pub const MSMTP_MISSING: &str = "This server has no msmtp binary, so it cannot send mail yet — your SMTP \
      settings are not the problem. Save the SMTP settings again while this server \
-     is online to install and configure it. On RHEL-family systems the panel \
-     cannot install msmtp automatically; install it with your package manager.";
+     is online to install and configure it (on EL9/EL10 ensure EPEL is enabled), \
+     or install msmtp with your package manager.";
 
-/// Install msmtp if not already present.
-fn ensure_msmtp() -> Result<(), String> {
-    let status = safe_command_sync("which")
-        .arg("msmtp")
-        .output()
-        .map_err(|e| format!("Failed to check msmtp: {e}"))?;
-
-    if !status.status.success() {
-        tracing::info!("Installing msmtp...");
-        let install = safe_command_sync_unsandboxed("apt-get", &[])
-            .args(["install", "-y", "msmtp", "msmtp-mta"])
-            .output()
-            .map_err(|e| format!("Failed to install msmtp: {e}"))?;
-
-        if !install.status.success() {
-            return Err(format!(
-                "msmtp installation failed: {}",
-                String::from_utf8_lossy(&install.stderr)
-            ));
+async fn has_bin(name: &str) -> bool {
+    for dir in [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ] {
+        if std::path::Path::new(dir).join(name).is_file() {
+            return true;
         }
     }
+    safe_command("which")
+        .arg(name)
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Install msmtp if not already present, routed through `services::pkg::install`
+/// so it acquires the agent's package-manager serialization lock and supports
+/// both Debian/Ubuntu (`apt-get`) and RHEL-family (`dnf`/`yum`) hosts.
+async fn ensure_msmtp() -> Result<(), String> {
+    if has_bin("msmtp").await {
+        return Ok(());
+    }
+    tracing::info!("Installing msmtp...");
+    let pkgs: &[&str] = match crate::services::pkg::manager().await {
+        crate::services::pkg::PkgMgr::Dpkg => &["msmtp", "msmtp-mta"],
+        crate::services::pkg::PkgMgr::Rpm => &["msmtp"],
+        crate::services::pkg::PkgMgr::Unknown => {
+            return Err("No supported package manager (apt-get, dnf, yum) found to install msmtp".to_string());
+        }
+    };
+    crate::services::pkg::install(pkgs)
+        .await
+        .map_err(|e| format!("msmtp installation failed: {e}"))?;
     Ok(())
 }
 
@@ -65,7 +80,7 @@ fn is_safe_config_value(s: &str) -> bool {
 }
 
 /// Configure msmtp system-wide so PHP mail() and sendmail work.
-pub fn configure(
+pub async fn configure(
     host: &str,
     port: u16,
     username: &str,
@@ -87,7 +102,7 @@ pub fn configure(
         }
     }
 
-    ensure_msmtp()?;
+    ensure_msmtp().await?;
 
     let tls = match encryption {
         "none" => "off",
@@ -112,13 +127,14 @@ pub fn configure(
         format!("from_full_name  {from_name}\n")
     };
 
+    let ca_bundle = crate::services::host_env::detect_ca_bundle();
     let config = format!(
         r#"# DockPanel SMTP configuration — managed automatically
 defaults
 auth           on
 tls            {tls}
 tls_starttls   {tls_starttls}
-tls_trust_file /etc/ssl/certs/ca-certificates.crt
+tls_trust_file {ca_bundle}
 logfile        /var/log/msmtp.log
 
 account        default
@@ -169,27 +185,10 @@ password       {password}
     // Also configure PHP to use msmtp as sendmail. The config no longer lives at
     // msmtp's default path, so every reader has to be told where it is — PHP
     // included, or `mail()` silently falls back to a file that is not there.
+    // Writes across Debian (/etc/php/*), system RPM (/etc/php.d), and Remi SCL
+    // (/etc/opt/remi/php*/php.d) via the shared unsandboxed drop-in writer.
     let php_ini_content = format!("sendmail_path = /usr/bin/msmtp -t --file={MSMTP_CONFIG}\n");
-    let msmtp_ini_dir = "/etc/php/mods-available";
-    if std::path::Path::new(msmtp_ini_dir).exists() {
-        let ini_path = format!("{msmtp_ini_dir}/msmtp.ini");
-        std::fs::write(&ini_path, &php_ini_content).ok();
-        // Enable for all PHP versions
-        if let Ok(entries) = std::fs::read_dir("/etc/php") {
-        for entry in entries {
-            if let Ok(e) = entry {
-                let ver = e.file_name();
-                let ver_str = ver.to_string_lossy();
-                if ver_str.starts_with('8') || ver_str.starts_with('7') {
-                    let fpm_conf = format!("/etc/php/{ver_str}/fpm/conf.d/99-msmtp.ini");
-                    let cli_conf = format!("/etc/php/{ver_str}/cli/conf.d/99-msmtp.ini");
-                    std::fs::write(&fpm_conf, &php_ini_content).ok();
-                    std::fs::write(&cli_conf, &php_ini_content).ok();
-                }
-            }
-        }
-        }
-    }
+    crate::services::host_env::write_php_ini_dropin("99-msmtp.ini", &php_ini_content).await;
 
     // Create the relay log named by `logfile` above. msmtp writes it as whoever
     // sent the mail: root for the panel's own Test Email, `www-data` for anything
@@ -217,8 +216,10 @@ password       {password}
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let log_group = crate::services::host_env::web_log_group();
+        let owner_spec = format!("root:{log_group}");
         let grouped = safe_command_sync("chown")
-            .args(["root:www-data", "/var/log/msmtp.log"])
+            .args([&owner_spec, "/var/log/msmtp.log"])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
@@ -227,9 +228,9 @@ password       {password}
                 .ok();
         } else {
             tracing::warn!(
-                "SMTP: no www-data group to own /var/log/msmtp.log, so it stays \
-                 world-writable — PHP relays keep logging, but envelope metadata in \
-                 it is readable by any local account on this host."
+                "SMTP: no {log_group} group to own /var/log/msmtp.log, so it keeps its \
+                 existing permissions — PHP relays keep logging, but envelope metadata in \
+                 it may be readable by other local accounts on this host."
             );
         }
     }

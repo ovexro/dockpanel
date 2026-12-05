@@ -975,7 +975,7 @@ async fn build_fresh_volume_binds(
                  unable to write its data directory."
             );
         }
-        binds.push(format!("{resolved_str}:{vol}"));
+        binds.push(crate::services::host_env::format_docker_bind(&resolved_str, vol));
     }
     Ok(binds)
 }

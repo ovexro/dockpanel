@@ -1,0 +1,543 @@
+//! Host-environment detection and cross-distro primitives shared across the agent.
+//!
+//! Debian/Ubuntu and RHEL-family systems (AlmaLinux, Rocky, CentOS Stream,
+//! Fedora) disagree on five host facts that used to be hardcoded at individual
+//! call sites:
+//!
+//! 1. **SELinux state and labelling** — `/sys/fs/selinux/enforce` exists in
+//!    both Enforcing and Permissive modes, and files written outside their
+//!    default directory or installed before relabelling need `semanage
+//!    fcontext` + `restorecon -RF` (with `chcon` fallback).
+//! 2. **CA certificate bundle path** — Debian ships
+//!    `/etc/ssl/certs/ca-certificates.crt`, while RHEL-family ships
+//!    `/etc/pki/tls/certs/ca-bundle.crt`.
+//! 3. **Web / PHP-FPM service accounts and log groups** — `www-data` on
+//!    Debian/Ubuntu vs `apache` / `nginx` on RHEL-family.
+//! 4. **PHP `conf.d` / `php.d` drop-in directories** — Debian uses
+//!    `/etc/php/{ver}/{fpm,cli}/conf.d`, system RPM PHP uses `/etc/php.d`, and
+//!    Remi SCL installs use `/etc/opt/remi/php{XY}/php.d`. Writes run through
+//!    the unsandboxed escape so the agent unit's `ReadWritePaths` never has to
+//!    be widened for distro-specific PHP paths.
+
+use crate::safe_cmd::{safe_command, safe_command_unsandboxed};
+use base64::Engine;
+use std::path::{Path, PathBuf};
+
+/// Standard CA bundle paths in preference order across supported distros.
+const CA_BUNDLE_CANDIDATES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-bundle.crt",
+];
+
+/// Fallback CA bundle path when none of [`CA_BUNDLE_CANDIDATES`] exists.
+const DEFAULT_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// Shell snippet used inside `systemd-run` to write a PHP ini drop-in
+/// atomically to every discovered directory in a single transient unit.
+///
+/// Base64-encoded payload in `$1` avoids newlines, quotes, `$`, and `%`
+/// specifier hazards inside `systemd-run`'s `ExecStart=` handling.
+const WRITE_PHP_INI_SCRIPT: &str = r#"b64="$1"; shift; for p in "$@"; do base64 -d <<< "$b64" > "$p.tmp" && chmod 0644 "$p.tmp" && mv -f "$p.tmp" "$p"; done"#;
+
+/// Returns `true` when SELinux is active on this host (both Enforcing and
+/// Permissive modes expose `/sys/fs/selinux/enforce`).
+pub fn is_selinux_enabled() -> bool {
+    is_selinux_enabled_at(Path::new("/sys/fs/selinux/enforce"))
+}
+
+fn is_selinux_enabled_at(enforce_path: &Path) -> bool {
+    enforce_path.exists()
+}
+
+/// Format a Docker bind mount `host:container[:opts]`, adding lowercase `z`
+/// (shared `container_file_t` label — never private uppercase `Z`) when
+/// SELinux is active. Merges cleanly into existing options (`:ro` -> `:ro,z`)
+/// and leaves specs that already declare `z` or `Z` untouched.
+pub fn format_docker_bind(host: &str, container_spec: &str) -> String {
+    format_docker_bind_for(host, container_spec, is_selinux_enabled())
+}
+
+fn format_docker_bind_for(host: &str, container_spec: &str, selinux_enabled: bool) -> String {
+    if !selinux_enabled {
+        return format!("{host}:{container_spec}");
+    }
+    if let Some((target, opts)) = container_spec.split_once(':') {
+        let has_label = opts.split(',').any(|o| o == "z" || o == "Z");
+        if has_label {
+            format!("{host}:{container_spec}")
+        } else if opts.is_empty() {
+            format!("{host}:{target}:z")
+        } else {
+            format!("{host}:{target}:{opts},z")
+        }
+    } else {
+        format!("{host}:{container_spec}:z")
+    }
+}
+
+/// Async SELinux check combining the fast `/sys/fs/selinux/enforce` probe with
+/// a `selinuxenabled` binary fallback.
+async fn selinux_active() -> bool {
+    if is_selinux_enabled() {
+        return true;
+    }
+    safe_command("selinuxenabled")
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Record a persistent SELinux `fcontext` rule for `path` (and everything
+/// underneath it) and apply it immediately with `restorecon -RF`, falling back
+/// to `chcon -R -t` if `semanage`/`restorecon` are unavailable.
+///
+/// No-op when SELinux is disabled (Debian/Ubuntu or `selinux=0`).
+pub async fn selinux_label_path(path: &str, fcontext_type: &str) {
+    if !selinux_active().await {
+        return;
+    }
+
+    if safe_command("semanage")
+        .arg("--help")
+        .output()
+        .await
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        let _ = crate::services::pkg::install_available(&["policycoreutils-python-utils"]).await;
+    }
+
+    let spec = format!("{path}(/.*)?");
+    let add_out = safe_command_unsandboxed("semanage", &[])
+        .args(["fcontext", "-a", "-t", fcontext_type, &spec])
+        .output()
+        .await;
+
+    match add_out {
+        Ok(o) if o.status.success() => {
+            tracing::info!("SELinux: {path} recorded as {fcontext_type}");
+        }
+        Ok(o) => {
+            let add_err = String::from_utf8_lossy(&o.stderr);
+            // Rule may already exist (e.g. re-install or previous custom type);
+            // try modifying it in place so the target type stays accurate.
+            let mod_out = safe_command_unsandboxed("semanage", &[])
+                .args(["fcontext", "-m", "-t", fcontext_type, &spec])
+                .output()
+                .await;
+            match mod_out {
+                Ok(mo) if mo.status.success() => {
+                    tracing::info!("SELinux: {path} fcontext updated to {fcontext_type}");
+                }
+                Ok(mo) => {
+                    let mod_err = String::from_utf8_lossy(&mo.stderr);
+                    tracing::warn!(
+                        "SELinux: could not set fcontext for {path} (-a: {}; -m: {})",
+                        add_err.trim(),
+                        mod_err.trim()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "SELinux: semanage -m unavailable ({e}) after -a failed ({})",
+                        add_err.trim()
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("SELinux: semanage unavailable ({e}) — falling back to chcon");
+        }
+    }
+
+    let restored = safe_command_unsandboxed("restorecon", &[])
+        .args(["-RF", path])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !restored {
+        let _ = safe_command_unsandboxed("chcon", &[])
+            .args(["-R", "-t", fcontext_type, path])
+            .output()
+            .await;
+    }
+}
+
+/// Restore default SELinux contexts on every existing path in `paths` via
+/// `restorecon -RF`.
+///
+/// No-op when SELinux is disabled or none of the supplied paths exist.
+pub async fn selinux_restorecon(paths: &[&str]) {
+    if paths.is_empty() || !selinux_active().await {
+        return;
+    }
+
+    let existing: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    if existing.is_empty() {
+        return;
+    }
+
+    let out = safe_command_unsandboxed("restorecon", &[])
+        .arg("-RF")
+        .args(&existing)
+        .output()
+        .await;
+
+    match out {
+        Ok(o) if o.status.success() => {
+            tracing::info!("SELinux: restored contexts for {}", existing.join(", "));
+        }
+        Ok(o) => {
+            tracing::warn!(
+                "SELinux: restorecon -RF failed for {}: {}",
+                existing.join(", "),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("SELinux: restorecon unavailable ({e})");
+        }
+    }
+}
+
+/// Return the first CA certificate bundle present on this host, defaulting to
+/// Debian's `/etc/ssl/certs/ca-certificates.crt`.
+pub fn detect_ca_bundle() -> &'static str {
+    detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |p| Path::new(p).exists())
+}
+
+fn detect_ca_bundle_from(
+    candidates: &[&'static str],
+    exists: impl Fn(&str) -> bool,
+) -> &'static str {
+    for &candidate in candidates {
+        if exists(candidate) {
+            return candidate;
+        }
+    }
+    DEFAULT_CA_BUNDLE
+}
+
+#[cfg(unix)]
+fn group_exists(name: &str) -> bool {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
+    !grp.is_null()
+}
+
+#[cfg(not(unix))]
+fn group_exists(_name: &str) -> bool {
+    false
+}
+
+/// Resolve the group that web/PHP worker processes belong to for shared log
+/// files such as `/var/log/msmtp.log`.
+///
+/// Prefers `www-data` (Debian/Ubuntu), then `apache` (RHEL-family PHP-FPM),
+/// then `nginx`.
+pub fn web_log_group() -> &'static str {
+    resolve_web_log_group(group_exists)
+}
+
+fn resolve_web_log_group(has_group: impl Fn(&str) -> bool) -> &'static str {
+    if has_group("www-data") {
+        "www-data"
+    } else if has_group("apache") {
+        "apache"
+    } else {
+        "nginx"
+    }
+}
+
+/// Validate a PHP ini drop-in filename (plain basename ending in `.ini`).
+fn is_valid_ini_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.starts_with('.')
+        && !filename.contains("..")
+        && filename.ends_with(".ini")
+        && filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+}
+
+/// Discover genuine PHP ini drop-in directories under `root`.
+///
+/// Never trusts a bare `/etc/php.d` existence check on its own (an empty
+/// pre-created directory would look like an installed RPM PHP). Every family
+/// is gated on its corresponding `php.ini` file actually existing:
+///
+/// - **Debian/Ubuntu**: `/etc/php/{ver}/fpm/conf.d` when `{ver}/fpm/php.ini`
+///   exists, `/etc/php/{ver}/cli/conf.d` when `{ver}/cli/php.ini` exists, plus
+///   `/etc/php/mods-available` when present as a directory.
+/// - **System RPM**: `/etc/php.d` only when `/etc/php.ini` is a file and
+///   `/etc/php.d` is a directory.
+/// - **Remi SCL**: `/etc/opt/remi/php{XY}/php.d` only when
+///   `/etc/opt/remi/php{XY}/php.ini` is a file and `php.d` is a directory.
+fn discover_php_ini_dirs_from(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    // 1. Debian/Ubuntu layout under /etc/php
+    let deb_php_root = root.join("etc/php");
+    if let Ok(entries) = std::fs::read_dir(&deb_php_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "mods-available" {
+                dirs.push(path);
+                continue;
+            }
+            for sapi in ["fpm", "cli"] {
+                let sapi_dir = path.join(sapi);
+                let ini = sapi_dir.join("php.ini");
+                let conf_d = sapi_dir.join("conf.d");
+                if ini.is_file() && conf_d.is_dir() {
+                    dirs.push(conf_d);
+                }
+            }
+        }
+    }
+
+    // 2. System RPM PHP layout under /etc/php.d (gated on /etc/php.ini)
+    let rpm_php_ini = root.join("etc/php.ini");
+    let rpm_php_d = root.join("etc/php.d");
+    if rpm_php_ini.is_file() && rpm_php_d.is_dir() {
+        dirs.push(rpm_php_d);
+    }
+
+    // 3. Remi SCL layout under /etc/opt/remi/php{XY}/php.d (gated on php.ini)
+    let remi_root = root.join("etc/opt/remi");
+    if let Ok(entries) = std::fs::read_dir(&remi_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("php") {
+                continue;
+            }
+            let ini = path.join("php.ini");
+            let php_d = path.join("php.d");
+            if ini.is_file() && php_d.is_dir() {
+                dirs.push(php_d);
+            }
+        }
+    }
+
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Build the `bash` argv (`-c <script> _ <base64> <targets...>`) and target
+/// count for a validated PHP ini drop-in across all discovered directories.
+fn php_ini_dropin_argv(filename: &str, content: &str) -> Option<(Vec<String>, usize)> {
+    if !is_valid_ini_filename(filename) {
+        tracing::warn!("Refusing invalid PHP ini drop-in filename: {filename:?}");
+        return None;
+    }
+    if content.contains('\0') {
+        tracing::warn!("Refusing PHP ini drop-in {filename} containing NUL byte");
+        return None;
+    }
+
+    let dirs = discover_php_ini_dirs_from(Path::new("/"));
+    if dirs.is_empty() {
+        return None;
+    }
+
+    let count = dirs.len();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+    let mut argv = Vec::with_capacity(count + 4);
+    argv.push("-c".to_string());
+    argv.push(WRITE_PHP_INI_SCRIPT.to_string());
+    argv.push("_".to_string());
+    argv.push(encoded);
+    for dir in dirs {
+        argv.push(dir.join(filename).to_string_lossy().into_owned());
+    }
+    Some((argv, count))
+}
+
+fn log_php_ini_write_result(
+    filename: &str,
+    count: usize,
+    result: std::io::Result<std::process::Output>,
+) {
+    match result {
+        Ok(o) if o.status.success() => {
+            tracing::info!("Wrote PHP ini drop-in {filename} to {count} director(ies)");
+        }
+        Ok(o) => {
+            tracing::warn!(
+                "Failed to write PHP ini drop-in {filename}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Failed to execute PHP ini drop-in writer for {filename}: {e}");
+        }
+    }
+}
+
+/// Write a PHP ini drop-in file to every real PHP configuration directory
+/// discovered on this host (Debian `/etc/php/*`, RPM `/etc/php.d`, and Remi
+/// `/etc/opt/remi/php*/php.d`).
+///
+/// Runs through `safe_command_unsandboxed` so writing `/etc/php.d` or
+/// `/etc/opt/remi/...` succeeds under `ProtectSystem=strict` without widening
+/// `ReadWritePaths`.
+pub async fn write_php_ini_dropin(filename: &str, content: &str) {
+    let Some((argv, count)) = php_ini_dropin_argv(filename, content) else {
+        return;
+    };
+
+    let mut cmd = safe_command_unsandboxed("bash", &[]);
+    cmd.args(&argv);
+    log_php_ini_write_result(filename, count, cmd.output().await);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_ca_bundle_picks_first_present_and_falls_back() {
+        // Debian/Ubuntu path present
+        assert_eq!(
+            detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |p| {
+                p == "/etc/ssl/certs/ca-certificates.crt"
+            }),
+            "/etc/ssl/certs/ca-certificates.crt"
+        );
+        // RHEL / EL10 path present
+        assert_eq!(
+            detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |p| {
+                p == "/etc/pki/tls/certs/ca-bundle.crt"
+            }),
+            "/etc/pki/tls/certs/ca-bundle.crt"
+        );
+        // Generic third candidate present
+        assert_eq!(
+            detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |p| {
+                p == "/etc/ssl/certs/ca-bundle.crt"
+            }),
+            "/etc/ssl/certs/ca-bundle.crt"
+        );
+        // Nothing present -> default Debian path
+        assert_eq!(
+            detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |_| false),
+            "/etc/ssl/certs/ca-certificates.crt"
+        );
+    }
+
+    #[test]
+    fn resolve_web_log_group_follows_distro_precedence() {
+        assert_eq!(
+            resolve_web_log_group(|g| g == "www-data" || g == "apache"),
+            "www-data"
+        );
+        assert_eq!(resolve_web_log_group(|g| g == "apache"), "apache");
+        assert_eq!(resolve_web_log_group(|_| false), "nginx");
+    }
+
+    #[test]
+    fn ini_filename_validation_rejects_traversal_and_junk() {
+        assert!(is_valid_ini_filename("99-msmtp.ini"));
+        assert!(is_valid_ini_filename("dockpanel_limits.ini"));
+
+        assert!(!is_valid_ini_filename(""));
+        assert!(!is_valid_ini_filename(".hidden.ini"));
+        assert!(!is_valid_ini_filename("../escape.ini"));
+        assert!(!is_valid_ini_filename("a/b.ini"));
+        assert!(!is_valid_ini_filename("a\\b.ini"));
+        assert!(!is_valid_ini_filename("99-msmtp.conf"));
+        assert!(!is_valid_ini_filename("99-msmtp.ini;rm -rf /"));
+        assert!(!is_valid_ini_filename("99-msmtp.ini\n"));
+    }
+
+    #[test]
+    fn format_docker_bind_merges_shared_z_option_cleanly() {
+        assert_eq!(format_docker_bind_for("/h", "/data", false), "/h:/data");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro", false), "/h:/data:ro");
+        assert_eq!(format_docker_bind_for("/h", "/data", true), "/h:/data:z");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro", true), "/h:/data:ro,z");
+        assert_eq!(format_docker_bind_for("/h", "/data:ro,z", true), "/h:/data:ro,z");
+        assert_eq!(format_docker_bind_for("/h", "/data:Z", true), "/h:/data:Z");
+    }
+
+    #[test]
+    fn selinux_enabled_probe_tracks_enforce_file_existence() {
+        let dir = std::env::temp_dir().join(format!(
+            "dockpanel-host-env-selinux-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let enforce = dir.join("enforce");
+        assert!(!is_selinux_enabled_at(&enforce));
+
+        // Even "0" (Permissive mode) means SELinux is enabled and labelling matters.
+        std::fs::write(&enforce, "0").unwrap();
+        assert!(is_selinux_enabled_at(&enforce));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_php_ini_dirs_ignores_bare_dirs_without_php_ini() {
+        let root = std::env::temp_dir().join(format!(
+            "dockpanel-host-env-php-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        // Bare /etc/php.d WITHOUT /etc/php.ini must NOT be selected (pre-created dir trap).
+        std::fs::create_dir_all(root.join("etc/php.d")).unwrap();
+        // Debian conf.d WITHOUT fpm/php.ini must NOT be selected.
+        std::fs::create_dir_all(root.join("etc/php/8.3/fpm/conf.d")).unwrap();
+        // Remi php84/php.d WITHOUT php84/php.ini must NOT be selected.
+        std::fs::create_dir_all(root.join("etc/opt/remi/php84/php.d")).unwrap();
+        // Non-php dir under remi must be ignored even with php.ini.
+        std::fs::create_dir_all(root.join("etc/opt/remi/other/php.d")).unwrap();
+        std::fs::write(root.join("etc/opt/remi/other/php.ini"), "").unwrap();
+
+        assert!(
+            discover_php_ini_dirs_from(&root).is_empty(),
+            "empty pre-created PHP dirs without php.ini must be ignored"
+        );
+
+        // Now place real php.ini files + Debian mods-available.
+        std::fs::write(root.join("etc/php.ini"), "; rpm php").unwrap();
+        std::fs::write(root.join("etc/php/8.3/fpm/php.ini"), "; deb fpm").unwrap();
+        std::fs::create_dir_all(root.join("etc/php/8.3/cli/conf.d")).unwrap();
+        std::fs::write(root.join("etc/php/8.3/cli/php.ini"), "; deb cli").unwrap();
+        std::fs::create_dir_all(root.join("etc/php/mods-available")).unwrap();
+        std::fs::write(root.join("etc/opt/remi/php84/php.ini"), "; remi 8.4").unwrap();
+
+        let found = discover_php_ini_dirs_from(&root);
+        let mut expected = vec![
+            root.join("etc/opt/remi/php84/php.d"),
+            root.join("etc/php.d"),
+            root.join("etc/php/8.3/cli/conf.d"),
+            root.join("etc/php/8.3/fpm/conf.d"),
+            root.join("etc/php/mods-available"),
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
