@@ -228,10 +228,10 @@ fi
 # measured it, so both halves are pinned: the callers reach it, and it still
 # hands the tree over.
 if [ "$CHOWN_N" -ge 3 ] \
-   && grep -qE 'args\(\["-R", "www-data:www-data"' <<< "$SHIPPED"; then
-  ok "and hand_tree_to_web_user still chowns the tree to www-data"
+   && grep -qE 'args\(\["-R", (&owner|"www-data:www-data")' <<< "$SHIPPED"; then
+  ok "and hand_tree_to_web_user still chowns the tree to the web/PHP-FPM user"
 else
-  bad "hand_tree_to_web_user no longer chowns to www-data — every caller is now a no-op"
+  bad "hand_tree_to_web_user no longer chowns to the web/PHP-FPM user — every caller is now a no-op"
 fi
 
 # THE ESCALATION ARM. v2.64.0 chowned the whole checkout, `.git` included, and

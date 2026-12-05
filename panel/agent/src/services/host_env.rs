@@ -227,6 +227,20 @@ fn detect_ca_bundle_from(
 }
 
 #[cfg(unix)]
+fn user_exists(name: &str) -> bool {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
+    !pw.is_null()
+}
+
+#[cfg(not(unix))]
+fn user_exists(_name: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn group_exists(name: &str) -> bool {
     let Ok(cname) = std::ffi::CString::new(name) else {
         return false;
@@ -238,6 +252,136 @@ fn group_exists(name: &str) -> bool {
 #[cfg(not(unix))]
 fn group_exists(_name: &str) -> bool {
     false
+}
+
+/// Resolve the `(user, group)` pair for PHP site trees (`storage/`, `wp-content/`,
+/// `.env`, etc.).
+///
+/// On Debian/Ubuntu both PHP-FPM and Nginx run as `www-data:www-data`. On
+/// RHEL-family hosts PHP-FPM runs as `apache` while Nginx runs as `nginx`, so
+/// owning sites as `apache:nginx` gives PHP-FPM write access while letting
+/// Nginx read/traverse `0640`/`0750` paths without world-readable modes.
+pub fn php_site_owner() -> (&'static str, &'static str) {
+    resolve_php_site_owner(user_exists, group_exists)
+}
+
+fn resolve_php_site_owner(
+    has_user: impl Fn(&str) -> bool,
+    has_group: impl Fn(&str) -> bool,
+) -> (&'static str, &'static str) {
+    if has_user("www-data") {
+        ("www-data", "www-data")
+    } else if has_user("apache") {
+        if has_group("nginx") {
+            ("apache", "nginx")
+        } else {
+            ("apache", "apache")
+        }
+    } else {
+        ("nginx", "nginx")
+    }
+}
+
+/// Resolve the `(user, group)` pair that runs Nginx workers on this host.
+pub fn nginx_owner() -> (&'static str, &'static str) {
+    resolve_nginx_owner(user_exists)
+}
+
+fn resolve_nginx_owner(has_user: impl Fn(&str) -> bool) -> (&'static str, &'static str) {
+    if has_user("www-data") {
+        ("www-data", "www-data")
+    } else {
+        ("nginx", "nginx")
+    }
+}
+
+/// Standard PHP/CMS writable subdirectories relative to a site root that need
+/// `httpd_sys_rw_content_t` under SELinux so PHP-FPM / Nginx can write caches,
+/// logs, uploads, and SQLite databases without `EACCES`.
+const PHP_WRITABLE_SUBDIRS: &[&str] = &[
+    "storage",
+    "bootstrap/cache",
+    "database",
+    "wp-content",
+    "public/wp-content",
+];
+
+/// Return existing standard writable subdirectories under `site_dir` without
+/// ever following symlinks at `site_dir` or any intermediate component, and
+/// confirming each canonical target stays strictly inside `site_dir`.
+fn existing_php_writable_dirs(site_dir: &Path) -> Vec<PathBuf> {
+    let Ok(root_meta) = std::fs::symlink_metadata(site_dir) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = std::fs::canonicalize(site_dir) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for sub in PHP_WRITABLE_SUBDIRS {
+        let mut cur = site_dir.to_path_buf();
+        let mut ok = true;
+        for comp in Path::new(sub).components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if let Ok(canon_target) = std::fs::canonicalize(&cur)
+            && canon_target.starts_with(&canon_root)
+            && canon_target != canon_root
+        {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Label existing PHP/Laravel/WordPress writable subdirectories under
+/// `site_dir` with `httpd_sys_rw_content_t` when SELinux is active.
+///
+/// Uses `chcon -R -P -h` directly on symlink-verified directories (milliseconds
+/// per deploy, zero symlink traversal, and zero per-site `semanage fcontext`
+/// policy-recompilation bloat; a single static wildcard fcontext rule in
+/// `setup.sh`/`update.sh` covers full filesystem relabels).
+pub async fn label_php_writable_dirs(site_dir: &str) {
+    if !selinux_active().await {
+        return;
+    }
+
+    let dirs = existing_php_writable_dirs(Path::new(site_dir));
+    if dirs.is_empty() {
+        return;
+    }
+
+    let dir_args: Vec<String> = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect();
+    let out = safe_command_unsandboxed("chcon", &[])
+        .args(["-R", "-P", "-h", "-t", "httpd_sys_rw_content_t"])
+        .args(&dir_args)
+        .output()
+        .await;
+    if let Ok(o) = out
+        && !o.status.success()
+    {
+        tracing::warn!(
+            "SELinux: chcon httpd_sys_rw_content_t failed for {}: {}",
+            dir_args.join(", "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
 }
 
 /// Resolve the group that web/PHP worker processes belong to for shared log
@@ -444,6 +588,56 @@ mod tests {
             detect_ca_bundle_from(CA_BUNDLE_CANDIDATES, |_| false),
             "/etc/ssl/certs/ca-certificates.crt"
         );
+    }
+
+    #[test]
+    fn resolve_php_site_owner_and_nginx_owner_follow_distro_precedence() {
+        assert_eq!(
+            resolve_php_site_owner(|u| u == "www-data", |g| g == "www-data"),
+            ("www-data", "www-data")
+        );
+        assert_eq!(
+            resolve_php_site_owner(|u| u == "apache", |g| g == "nginx"),
+            ("apache", "nginx")
+        );
+        assert_eq!(
+            resolve_php_site_owner(|u| u == "apache", |_| false),
+            ("apache", "apache")
+        );
+        assert_eq!(
+            resolve_php_site_owner(|_| false, |_| false),
+            ("nginx", "nginx")
+        );
+        assert_eq!(resolve_nginx_owner(|u| u == "www-data"), ("www-data", "www-data"));
+        assert_eq!(resolve_nginx_owner(|u| u == "apache"), ("nginx", "nginx"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_php_writable_dirs_rejects_symlinks_and_files() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "dockpanel-host-env-php-rw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let site = base.join("site");
+        let outside = base.join("outside-secret");
+        std::fs::create_dir_all(site.join("bootstrap/cache")).unwrap();
+        std::fs::create_dir_all(site.join("public/wp-content")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Plant a malicious symlink at `storage` pointing outside the site root.
+        symlink(&outside, site.join("storage")).unwrap();
+        // Regular file named `database` must be skipped.
+        std::fs::write(site.join("database"), "not-a-dir").unwrap();
+
+        let found = existing_php_writable_dirs(&site);
+        assert_eq!(
+            found,
+            vec![site.join("bootstrap/cache"), site.join("public/wp-content")]
+        );
+        assert!(!found.contains(&site.join("storage")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

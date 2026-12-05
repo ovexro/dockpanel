@@ -641,6 +641,8 @@ configure_selinux() {
             || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
         semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
             || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null || true
     fi
 
     if command -v restorecon &> /dev/null; then

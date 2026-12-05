@@ -219,8 +219,9 @@ if bodyhas "$WORDPRESS" "^pub async fn install\(" "chmod" && \
 else
   bad "install() no longer tightens wp-config.php's permissions"
 fi
-if bodyhas "$WORDPRESS" "^pub async fn install\(" "www-data:www-data"; then
-  ok "install() still chowns the site to www-data:www-data (positive control — the chown wasn't replaced, only supplemented)"
+if bodyhas "$WORDPRESS" "^pub async fn install\(" "chown_wp_tree" || \
+   bodyhas "$WORDPRESS" "^pub async fn install\(" "www-data:www-data"; then
+  ok "install() still chowns the site to the host PHP-FPM owner (positive control — the chown wasn't replaced, only supplemented)"
 else
   bad "install() no longer chowns the site at all — unrelated regression"
 fi

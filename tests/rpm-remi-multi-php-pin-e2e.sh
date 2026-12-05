@@ -152,7 +152,8 @@ else
 fi
 
 B=$(fnbody "$PHP" install_version_remi)
-if has "$B" 'Repo::Remi' && has "$B" 'remi_php_pkg_name' && has_remi_acl_patch "$B" && has_remi_rollback_on_install_err "$B"; then
+B_ACL=$(fnbody "$PHP" ensure_fpm_nginx_acl)
+if has "$B" 'Repo::Remi' && has "$B" 'remi_php_pkg_name' && has "$B" 'ensure_fpm_nginx_acl' && has_remi_acl_patch "$B"$'\n'"$B_ACL" && has_remi_rollback_on_install_err "$B"; then
   ok "install_version_remi configures Remi with rollback on failure, maps SCL extensions, and patches nginx socket ACL"
 else
   bad "install_version_remi is missing Repo::Remi, rollback, extension mapping, or nginx ACL patch (502 risk)"

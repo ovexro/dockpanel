@@ -493,6 +493,8 @@ configure_selinux() {
             || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
         semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
             || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null || true
     fi
 
     if command -v restorecon &> /dev/null; then
@@ -1952,7 +1954,11 @@ install_php() {
         # list is not the all-or-nothing hazard the apt side has to guard
         # against. Verified against a real dnf at s266.
         if run "Installing PHP (distro packages)" pkg_install php-fpm php-cli php-common php-mysqlnd php-pgsql php-xml php-mbstring php-curl php-zip php-gd; then
+            if id nginx >/dev/null 2>&1 && [ -f /etc/php-fpm.d/www.conf ]; then
+                sed -i -E 's/^(listen\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\1,nginx/' /etc/php-fpm.d/www.conf
+            fi
             systemctl enable --now php-fpm > /dev/null 2>&1
+            systemctl restart php-fpm > /dev/null 2>&1 || true
             log "PHP installed with FPM"
             svc_ok "PHP $(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null) (FPM)"
         else

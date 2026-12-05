@@ -171,6 +171,36 @@ async fn list_versions() -> Json<PhpListResponse> {
     Json(PhpListResponse { versions })
 }
 
+/// Grant `nginx` socket ACL access in a RHEL/Remi PHP-FPM `www.conf` file.
+///
+/// Both stock RPM `php-fpm` (`/etc/php-fpm.d/www.conf`) and Remi SCL pools
+/// (`/etc/opt/remi/php{XY}/php-fpm.d/www.conf`) default to
+/// `listen.acl_users = apache`, leaving Nginx unable to connect to the FPM
+/// Unix socket (502 Permission denied). Patch it to `apache,nginx` whenever
+/// the `nginx` user and target config exist.
+pub(crate) async fn ensure_fpm_nginx_acl(www_conf_path: &str) -> Result<(), String> {
+    let acl_script = "set -e; if id nginx >/dev/null 2>&1 && [ -f \"$1\" ]; then \
+         sed -i -E 's/^(listen\\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\\1,nginx/' \"$1\"; \
+         if ! awk -F= '/^[[:space:]]*listen[.]acl_users[[:space:]]*=/{found=1; if ($2 ~ /(^|[[:space:],])nginx([[:space:],]|$)/) ok=1} END{exit (found && !ok)}' \"$1\"; then \
+           echo \"listen.acl_users in $1 does not grant nginx access after patch\" >&2; \
+           exit 1; \
+         fi; \
+       fi";
+    let acl_out = safe_command_unsandboxed("bash", &[])
+        .args(["-c", acl_script, "_", www_conf_path])
+        .output_with_timeout(std::time::Duration::from_secs(30))
+        .await
+        .map_err(|e| format!("Failed to configure nginx socket ACL for {www_conf_path}: {e}"))?;
+    if !acl_out.status.success() {
+        let stderr = String::from_utf8_lossy(&acl_out.stderr);
+        return Err(format!(
+            "Failed to configure nginx socket ACL for {www_conf_path}: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Install a PHP version from the distro's own RPM repositories (selecting a
 /// module stream on EL9, or installing directly on non-modular EL10/Fedora).
 async fn install_version_rpm(
@@ -215,6 +245,8 @@ async fn install_version_rpm(
     if !skipped.is_empty() {
         tracing::info!("PHP {version}: no candidate for {}", skipped.join(" "));
     }
+
+    ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf").await.map_err(fail)?;
 
     let unit = pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["enable", &unit]).output().await;
@@ -285,30 +317,10 @@ async fn install_version_remi(
 
     // Remi SCL's default www.conf sets `listen.acl_users = apache`, which leaves
     // nginx unable to connect to `/var/opt/remi/php{XY}/run/php-fpm/www.sock`
-    // (502 Permission denied). Grant nginx socket ACL access when the nginx user
-    // exists before starting the pool.
-    let acl_cmd = format!(
-        "set -e; if id nginx >/dev/null 2>&1 && [ -f /etc/opt/remi/{prefix}/php-fpm.d/www.conf ]; then \
-           sed -i -E 's/^(listen\\.acl_users[[:space:]]*=[[:space:]]*apache)[[:space:]]*$/\\1,nginx/' \
-             /etc/opt/remi/{prefix}/php-fpm.d/www.conf; \
-         fi"
-    );
-    let acl_out = safe_command_unsandboxed("bash", &[])
-        .args(["-c", &acl_cmd])
-        .output_with_timeout(std::time::Duration::from_secs(30))
+    // (502 Permission denied). Grant nginx socket ACL access before starting.
+    ensure_fpm_nginx_acl(&format!("/etc/opt/remi/{prefix}/php-fpm.d/www.conf"))
         .await
-        .map_err(|e| {
-            fail(format!(
-                "Failed to configure nginx socket ACL for PHP {version}: {e}"
-            ))
-        })?;
-    if !acl_out.status.success() {
-        let stderr = String::from_utf8_lossy(&acl_out.stderr);
-        return Err(fail(format!(
-            "Failed to configure nginx socket ACL for PHP {version}: {}",
-            stderr.trim()
-        )));
-    }
+        .map_err(fail)?;
 
     let _ = safe_command("systemctl")
         .args(["enable", &unit])

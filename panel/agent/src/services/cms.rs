@@ -96,13 +96,15 @@ fn validate_domain(domain: &str) -> Result<(), String> {
 /// becoming a route to root (see `deploy.rs::hand_tree_to_web_user`, and
 /// `deploy.rs::clone_or_pull`, which is what would run `.git`'s hooks as root).
 async fn chown_site(path: &str) {
+    let (u, g) = crate::services::host_env::php_site_owner();
+    let owner = format!("{u}:{g}");
     if let Ok(mut entries) = tokio::fs::read_dir(path).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             if entry.file_name() == std::ffi::OsStr::new(".git") {
                 continue;
             }
             safe_command("chown")
-                .args(["-R", "www-data:www-data", &entry.path().to_string_lossy()])
+                .args(["-R", &owner, &entry.path().to_string_lossy()])
                 .output()
                 .await
                 .ok();
@@ -113,6 +115,7 @@ async fn chown_site(path: &str) {
         safe_command("chown").args(["-R", "root:root", &git_dir]).output().await.ok();
         safe_command("chmod").args(["-R", "go-rwx", &git_dir]).output().await.ok();
     }
+    crate::services::host_env::label_php_writable_dirs(path).await;
 }
 
 /// Tighten a freshly-written DB-credential file (an app's .env/settings.php/
