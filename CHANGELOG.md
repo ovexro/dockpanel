@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — live-site backups: unprivileged SQLite `VACUUM INTO` snapshots and strict GNU `tar` exit-1 handling
+
+- **`create_backup` (`panel/agent/src/services/backups.rs`)**: detects live SQLite databases in the site webroot by their 16-byte `SQLite format 3\0` header via `O_NOFOLLOW` (covering `.sqlite`, `.sqlite3`, `.db`, and extensionless files up to depth 32, failing closed past the limit), stages consistent online snapshots using `PRAGMA busy_timeout=30000; VACUUM INTO` executed as the unprivileged file/directory owner via `setpriv --reuid --regid --clear-groups --no-new-privs` inside a per-snapshot `0700` temp directory under `PrivateTmp`, copies the untrusted output into root-only `STAGING_ROOT` via `O_NOFOLLOW` while verifying the SQLite header and preserving the original file mode (e.g. `0660`), verifies `statvfs` free disk space before writing the temporary two-pass tar, and fails closed if `sqlite3` is missing or any snapshot fails (never silently archiving a live SQLite database with raw `tar`).
+- **Strict GNU `tar` exit-1 handling**: accepts exit code `1` (with a `WARN` log) only when every stderr line is a known transient live-file warning (`file changed as we read it`, `file removed before we read it`, `File shrank by`, `socket ignored`) and none of the warned paths is a SQLite database file; continues to fail hard on database changes, exit code `>= 2`, or read/permission/disk errors.
+- **Installers (`scripts/setup.sh`, `scripts/update.sh`, `scripts/install-agent.sh`)**: declare and install `sqlite3` (Debian/Ubuntu) / `sqlite` (RPM) on fresh installs, upgrades, and fleet agents. Pin: `tests/backup-live-sqlite-and-tar-exit1-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with
