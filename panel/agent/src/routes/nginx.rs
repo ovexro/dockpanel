@@ -1923,11 +1923,16 @@ impl TrafficDeltaQuery {
     }
 }
 
+const LARAVEL_LOG: &str = "laravel.log (inside the site)";
+
 /// GET /nginx/php-errors/{domain} — Get PHP-FPM error log for a site.
 async fn php_errors(
     Path(domain): Path<String>,
     axum::extract::Query(params): axum::extract::Query<LogQuery>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
     let lines = params.lines.unwrap_or(100).min(500);
 
     // PHP error log locations to check
@@ -1935,7 +1940,8 @@ async fn php_errors(
     let log_candidates = [
         format!("/var/log/php-fpm/{pool_name}.error.log"),
         format!("/var/log/php-fpm/{domain}.error.log"),
-        format!("/var/www/{domain}/storage/logs/laravel.log"),
+        // Inside the site: read through the pinned-path layer below, never by name.
+        LARAVEL_LOG.to_string(),
         "/var/log/php8.3-fpm.log".to_string(),
         "/var/log/php8.2-fpm.log".to_string(),
     ];
@@ -1944,6 +1950,17 @@ async fn php_errors(
     let mut found_file = String::new();
 
     for candidate in &log_candidates {
+        if candidate == LARAVEL_LOG {
+            // The site's own user owns storage/logs and can make the log a symlink.
+            if let Ok(target) = services::files::resolve_safe_path(&domain, "storage/logs/laravel.log")
+                && let Ok(Some(text)) = services::files::tail_lines(&target, lines).await
+            {
+                content = text;
+                found_file = format!("/var/www/{domain}/storage/logs/laravel.log");
+                break;
+            }
+            continue;
+        }
         if std::path::Path::new(candidate).exists() {
             let output = safe_command("tail")
                 .args(["-n", &lines.to_string(), candidate])
@@ -2025,8 +2042,14 @@ async fn get_env(Path(domain): Path<String>) -> Result<Json<serde_json::Value>, 
     if !is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let env_path = format!("/var/www/{domain}/.env");
-    let content = std::fs::read_to_string(&env_path).unwrap_or_default();
+    // Through the pinned-path layer: the site's own user can plant a symlink at
+    // `.env`, and this runs as root.
+    let target = services::files::resolve_safe_path(&domain, ".env")
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, &e))?;
+    let content = services::files::read_text_optional(&target)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, &e))?
+        .unwrap_or_default();
 
     let vars: Vec<serde_json::Value> = content.lines()
         .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
@@ -2065,12 +2088,18 @@ async fn set_env(Path(domain): Path<String>, Json(body): Json<serde_json::Value>
         None => body.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string(),
     };
 
-    let env_path = format!("/var/www/{domain}/.env");
-    std::fs::write(&env_path, &content)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
-
-    // Fix ownership
-    let _ = safe_command("chown").args(["www-data:www-data", &env_path]).output().await;
+    // Replaces the file by rename, so a symlink planted at `.env` is replaced, not
+    // followed; an existing file keeps its owner and mode (a tightened 640 stays),
+    // a new one is handed to the web user.
+    let target = services::files::resolve_safe_path(&domain, ".env")
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, &e))?;
+    services::files::write_file_as(
+        &target,
+        &content,
+        services::files::WriteAs::Keep { new_owner: services::files::web_user() },
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     // Restart the app service if it's a Node/Python site — if the unit at that
     // name is in fact this site's. The name is not injective.
@@ -2272,11 +2301,15 @@ async fn redis_enable(
 
     // For WordPress sites, configure wp-config.php
     if body.php_preset.as_deref() == Some("wordpress") {
-        let wp_config = format!("/var/www/{domain}/public/wp-config.php");
-        if std::path::Path::new(&wp_config).exists() {
-            // Read current wp-config
-            let content = std::fs::read_to_string(&wp_config)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("Read wp-config: {e}")}))))?;
+        // The site's own user owns public/, so wp-config.php may be a planted symlink:
+        // read and rewrite it only through the pinned-path layer.
+        let wp_err = |m: String| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": m})));
+        let wp_config = services::files::resolve_safe_path(&domain, "public/wp-config.php")
+            .map_err(|e| wp_err(format!("Read wp-config: {e}")))?;
+        let current = services::files::read_text_optional(&wp_config)
+            .await
+            .map_err(|e| wp_err(format!("Read wp-config: {e}")))?;
+        if let Some(content) = current {
 
             // Remove any existing Redis config lines
             let cleaned: Vec<&str> = content.lines()
@@ -2303,8 +2336,13 @@ async fn redis_enable(
                 format!("{redis_config}\n{joined}")
             };
 
-            std::fs::write(&wp_config, new_content)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("Write wp-config: {e}")}))))?;
+            services::files::write_file_as(
+                &wp_config,
+                &new_content,
+                services::files::WriteAs::Keep { new_owner: None },
+            )
+            .await
+            .map_err(|e| wp_err(format!("Write wp-config: {e}")))?;
 
             // Install Redis Object Cache drop-in if not present
             let dropin = format!("/var/www/{domain}/public/wp-content/object-cache.php");
@@ -2350,9 +2388,13 @@ async fn redis_disable(
     }
 
     // For WordPress, remove Redis config from wp-config.php
-    let wp_config = format!("/var/www/{domain}/public/wp-config.php");
-    if std::path::Path::new(&wp_config).exists() {
-        if let Ok(content) = std::fs::read_to_string(&wp_config) {
+    let wp_config = services::files::resolve_safe_path(&domain, "public/wp-config.php").ok();
+    let current = match &wp_config {
+        Some(target) => services::files::read_text_optional(target).await.ok().flatten(),
+        None => None,
+    };
+    if let (Some(wp_config), Some(content)) = (wp_config, current) {
+        {
             let cleaned: Vec<&str> = content.lines()
                 .filter(|l| {
                     !l.contains("WP_REDIS_") &&
@@ -2360,7 +2402,12 @@ async fn redis_disable(
                     !l.contains("// Redis Object Cache (managed by DockPanel)")
                 })
                 .collect();
-            let _ = std::fs::write(&wp_config, cleaned.join("\n"));
+            let _ = services::files::write_file_as(
+                &wp_config,
+                &cleaned.join("\n"),
+                services::files::WriteAs::Keep { new_owner: None },
+            )
+            .await;
         }
 
         // Disable the Redis drop-in

@@ -9,7 +9,8 @@
 #   2. the routes hand a SitePath to the service and open nothing by name
 #   3. no service verb takes a bare path, so a caller cannot skip the walk
 #   4. the swap-after-check unit tests exist
-#   5. negative control: the detector fails on the real defect
+#   5. the .env, wp-config and PHP-log handlers use the same layer
+#   6. negative control: the detector fails on the real defect
 #
 # Pure source analysis: no box, no network, no build.
 
@@ -20,6 +21,7 @@ PASS=0 FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
 
+NGX=panel/agent/src/routes/nginx.rs
 SVC=panel/agent/src/services/files.rs
 RT=panel/agent/src/routes/files.rs
 UP=panel/agent/src/routes/server_utils.rs
@@ -71,6 +73,31 @@ if has "$TESTS" 'fn a_folder_swapped_after_the_check_is_never_followed' \
   ok "the swap-after-check unit tests are present"
 else
   bad "a swap-after-check unit test was removed"
+fi
+
+# Handlers that run as root on files the site's own user can replace with a symlink.
+NGX_CODE=$(code_of "$NGX")
+env_body=$(awk '/^async fn (get_env|set_env)\(/,/^}/' <<<"$NGX_CODE")
+if has "$env_body" 'resolve_safe_path\(&domain, ".env"\)' \
+   && ! has "$env_body" 'std::fs::(read_to_string|write)|format!\("/var/www/\{domain\}/\.env"\)|"chown"'; then
+  ok "the .env handlers go through the pinned-path layer (no read/write/chown by name)"
+else
+  bad "a .env handler reads, writes or chowns /var/www/<domain>/.env by name again"
+fi
+
+wp_body=$(awk '/^async fn (redis_enable|redis_disable)\(/,/^}/' <<<"$NGX_CODE")
+if has "$wp_body" 'resolve_safe_path\(&domain, "public/wp-config.php"\)' \
+   && ! has "$wp_body" 'std::fs::(read_to_string|write)\(&wp_config'; then
+  ok "the Redis wp-config handlers go through the pinned-path layer"
+else
+  bad "a Redis handler reads or writes wp-config.php by name again"
+fi
+
+log_body=$(awk '/^async fn php_errors\(/,/^}/' <<<"$NGX_CODE")
+if has "$log_body" 'tail_lines' && ! has "$log_body" '^[[:space:]]*format!\("/var/www/[^"]*laravel[.]log"\),'; then
+  ok "php_errors reads the in-site log through the pinned-path layer"
+else
+  bad "php_errors tails a path inside /var/www by name again"
 fi
 
 PLANT=$'let safe = files::resolve_safe_path(&domain, rel)?;\nlet content = tokio::fs::read_to_string(&safe).await?;'

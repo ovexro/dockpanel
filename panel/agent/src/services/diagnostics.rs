@@ -797,7 +797,12 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
                 return Err("No path specified".into());
             }
             // Validate path starts with expected prefix
-            if !target.starts_with("/var/www/") && !target.starts_with("/etc/dockpanel/sites/") {
+            if (!target.starts_with("/var/www/") && !target.starts_with("/etc/dockpanel/sites/"))
+                || std::path::Path::new(target)
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::RootDir))
+            {
+                // `/var/www/../etc` starts with the prefix too, and gets chowned below.
                 return Err("Path must be under /var/www/ or /etc/dockpanel/sites/".into());
             }
             tokio::fs::create_dir_all(target)

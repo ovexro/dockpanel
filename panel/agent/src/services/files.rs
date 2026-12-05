@@ -334,19 +334,72 @@ pub async fn read_file(target: &SitePath) -> Result<FileContent, String> {
 
 /// Write file content. Creates parent directories if needed.
 pub async fn write_file(target: &SitePath, content: &str) -> Result<(), String> {
+    write_file_as(target, content, WriteAs::Plain).await
+}
+
+/// Who owns a rewritten file, and with which mode.
+#[derive(Clone, Copy, Debug)]
+pub enum WriteAs {
+    /// A new file with the process defaults (what the file manager has always done).
+    Plain,
+    /// Keep the owner and mode of the file being replaced. A file that is not
+    /// there yet gets `new_owner` (uid, gid) when given.
+    Keep { new_owner: Option<(u32, u32)> },
+}
+
+/// The uid and gid of the web user the sites run as.
+pub fn web_user() -> Option<(u32, u32)> {
+    // SAFETY: getpwnam reads a static passwd entry, used at once on this thread.
+    let pw = unsafe { libc::getpwnam(c"www-data".as_ptr()) };
+    if pw.is_null() {
+        None
+    } else {
+        Some(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+    }
+}
+
+/// [`write_file`] with a say over ownership. The file is rewritten by renaming a
+/// finished sibling over it, so a symlink put in its place is replaced, never followed.
+pub async fn write_file_as(target: &SitePath, content: &str, as_who: WriteAs) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     let (dir, leaf) = target
         .open_parent(true)
         .map_err(|e| format!("Failed to create directory: {e}"))?;
+    let keep = match as_who {
+        WriteAs::Plain => None,
+        WriteAs::Keep { new_owner } => Some(
+            match std::fs::symlink_metadata(at(&dir, &leaf)).ok().filter(|m| m.is_file()) {
+                Some(m) => (m.mode() & 0o7777, Some((m.uid(), m.gid()))),
+                None => (0o644, new_owner),
+            },
+        ),
+    };
     // Write atomically via a collision-free temp sibling in the same held
     // directory, then rename over the target. The temp name is a FIXED short
     // length: embedding the real filename could push it past NAME_MAX, and
     // replacing its extension could clobber a real sibling. Clean up on failure.
     let tmp = at(&dir, format!(".dptmp.{}", uuid::Uuid::new_v4()));
-    let staged = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(content.as_bytes()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if keep.is_some() {
+        // Closed to everyone until owner and mode are final.
+        options.mode(0o600);
+    }
+    let staged = options.open(&tmp).and_then(|mut f| {
+        f.write_all(content.as_bytes())?;
+        if let Some((mode, owner)) = keep {
+            let fd = f.as_raw_fd();
+            if let Some((uid, gid)) = owner {
+                if unsafe { libc::fchown(fd, uid, gid) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if unsafe { libc::fchmod(fd, mode) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    });
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed to write: {e}"));
@@ -376,6 +429,46 @@ pub async fn upload_file(target: &SitePath, bytes: &[u8]) -> Result<(), String> 
     file.flush()
         .await
         .map_err(|e| format!("Failed to write file: {e}"))
+}
+
+/// A small text file read through the pinned path, or `None` when there is none.
+/// A symlink swapped in after the check is an error, never followed.
+pub async fn read_text_optional(target: &SitePath) -> Result<Option<String>, String> {
+    let file = match target.open_file() {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot read {}: {e}", target.path().display())),
+    };
+    let mut content = String::new();
+    fs::File::from_std(file)
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_string(&mut content)
+        .await
+        .map_err(|e| format!("Cannot read {}: {e}", target.path().display()))?;
+    if content.len() as u64 > MAX_TEXT_BYTES {
+        return Err("File too large (max 2MB)".into());
+    }
+    Ok(Some(content))
+}
+
+/// The last `lines` lines of a log inside a site, read through the pinned path.
+/// `None` when the file is not there or empty.
+pub async fn tail_lines(target: &SitePath, lines: usize) -> Result<Option<String>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match target.open_file() {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot read {}: {e}", target.path().display())),
+    };
+    const WINDOW: u64 = 256 * 1024;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(WINDOW))).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(WINDOW).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw);
+    let all: Vec<&str> = text.lines().collect();
+    let tail = all[all.len().saturating_sub(lines)..].join("\n");
+    Ok((!tail.trim().is_empty()).then_some(tail))
 }
 
 /// Create a file or directory.
@@ -596,6 +689,46 @@ mod tests {
         symlink(&outside, site.join("d/f")).unwrap();
         delete_entry(&file).await.unwrap();
         assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "secret");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    // The three small helpers other routes use: a symlink planted as the file itself.
+    #[tokio::test]
+    async fn a_symlinked_env_or_log_is_refused_not_followed() {
+        let (top, site, outside) = race_fixture();
+        std::fs::write(outside.join("api.env"), "JWT_SECRET=hunter2").unwrap();
+        symlink(outside.join("api.env"), site.join(".env")).unwrap();
+        symlink(outside.join("api.env"), site.join("d/laravel.log")).unwrap();
+        // Refused at the check, before anything is opened.
+        assert!(SitePath::new(&site, ".env").is_err());
+        assert!(SitePath::new(&site, "d/laravel.log").is_err());
+        // And if it is planted after the check, the open refuses it.
+        let env = SitePath::new(&site, "d/f").unwrap();
+        std::fs::remove_file(site.join("d/f")).unwrap();
+        symlink(outside.join("api.env"), site.join("d/f")).unwrap();
+        assert!(read_text_optional(&env).await.is_err());
+        assert!(tail_lines(&env, 5).await.is_err());
+        // A write replaces the link and leaves the target alone.
+        write_file_as(&env, "KEY=1\n", WriteAs::Keep { new_owner: None }).await.unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("api.env")).unwrap(), "JWT_SECRET=hunter2");
+        assert_eq!(std::fs::read_to_string(site.join("d/f")).unwrap(), "KEY=1\n");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[tokio::test]
+    async fn keep_preserves_mode_and_reads_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let (top, site, _) = race_fixture();
+        let f = SitePath::new(&site, "d/f").unwrap();
+        std::fs::set_permissions(site.join("d/f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_file_as(&f, "A=1\n", WriteAs::Keep { new_owner: None }).await.unwrap();
+        let mode = std::fs::metadata(site.join("d/f")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(read_text_optional(&f).await.unwrap().as_deref(), Some("A=1\n"));
+        assert_eq!(read_text_optional(&SitePath::new(&site, "d/none").unwrap()).await.unwrap(), None);
+        std::fs::write(site.join("d/log"), (1..=50).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let tail = tail_lines(&SitePath::new(&site, "d/log").unwrap(), 3).await.unwrap().unwrap();
+        assert_eq!(tail, "line 48\nline 49\nline 50");
         std::fs::remove_dir_all(&top).ok();
     }
 

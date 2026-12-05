@@ -11,7 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 The agent checked a file-manager path and opened it a moment later, so a site's own user who swapped a folder for a
 symlink in between could make the agent read or write outside the site. Every file-manager operation (list, read,
 download, write, upload, create, rename, delete) now walks from the site root without following symlinks and works on
-the folder it holds open. Symlinks inside a site keep working. Reported privately. Pin:
+the folder it holds open. Symlinks inside a site keep working. Reported privately.
+
+The same fix covers three other places where the agent, as root, read or wrote a file the site's own user can replace
+with a symlink: the site's `.env` (read, write and ownership change), the Laravel log shown on the PHP errors page,
+and `wp-config.php` when the Redis object cache is switched on or off. A rewritten `.env` or `wp-config.php` now keeps
+its owner and mode. The diagnostics "create document root" fix also refuses `..` in the path. Pin:
 `tests/file-manager-pinned-paths-pin-e2e.sh`.
 
 ### Fixed — after removing PHP, another version could not be installed on EL9

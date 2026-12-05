@@ -404,7 +404,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-fifty-six suites, **4798 assertions**, all green at the current commit:
+survivable. One-hundred-fifty-six suites, **4801 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -562,7 +562,7 @@ survivable. One-hundred-fifty-six suites, **4798 assertions**, all green at the 
 | `security-scanner-fp-pin-e2e.sh` | 28 |
 | `docker-bollard-reads-pin-e2e.sh` | 25 |
 | `rpm-remi-multi-php-pin-e2e.sh` | 31 |
-| `file-manager-pinned-paths-pin-e2e.sh` | 6 |
+| `file-manager-pinned-paths-pin-e2e.sh` | 9 |
 | `rpm-ssl-and-acme-pin-e2e.sh` | 7 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
