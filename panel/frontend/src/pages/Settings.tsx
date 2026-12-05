@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -2925,6 +2925,12 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
             const installed = status ? svc.checkInstalled(status) : null;
             const running = status ? svc.checkRunning(status) : null;
             const extra = status ? svc.extra(status) : null;
+            // Only hide Install on a positive "unavailable" answer; keep Install
+            // enabled when availability is unknown (null/undefined) so real errors surface.
+            const unavailable = installed === false && svc.id === "waf" && status?.waf?.available === false;
+            const unavailableReason = unavailable
+              ? (status?.waf?.unavailable_reason || "Not available on this OS")
+              : null;
 
             return (
               <div key={svc.id} className="border border-dark-500 bg-dark-900/50 p-4 flex items-center justify-between">
@@ -2937,6 +2943,9 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                     )}
                   </div>
                   <p className="text-[10px] text-dark-300 mt-0.5">{svc.desc}</p>
+                  {unavailableReason && (
+                    <p className="text-[10px] text-warn-400 mt-1">{unavailableReason}</p>
+                  )}
                   {svc.id === "powerdns" && !installed && (
                     <div className="flex items-center gap-1.5 mt-2">
                       <span className="text-[10px] text-dark-400 uppercase tracking-wider">Backend</span>
@@ -2959,6 +2968,12 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                   <div className="flex items-center gap-2 shrink-0 ml-3">
                     <span className="px-2.5 py-1 bg-dark-700 text-dark-200 border border-dark-500 rounded-lg text-[10px] font-medium uppercase tracking-wider">
                       System
+                    </span>
+                  </div>
+                ) : unavailable ? (
+                  <div className="flex items-center gap-2 shrink-0 ml-3" title={unavailableReason || undefined}>
+                    <span className="px-2.5 py-1 bg-dark-700 text-dark-300 border border-dark-500 rounded-lg text-[10px] font-medium uppercase tracking-wider">
+                      Unavailable
                     </span>
                   </div>
                 ) : installed ? (
