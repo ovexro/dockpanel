@@ -8,6 +8,29 @@ interface FileEntry {
   is_dir: boolean;
   size: number;
   modified: string;
+  permissions?: string;
+  owner?: string;
+  group?: string;
+}
+
+interface FileStat {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  symlink_target?: string;
+  size: number;
+  mime_type: string;
+  permissions_octal: string;
+  permissions_symbolic: string;
+  owner: string;
+  group: string;
+  uid: number;
+  gid: number;
+  created: string;
+  modified: string;
+  accessed: string;
+  sha256?: string;
 }
 
 interface Site {
@@ -53,6 +76,17 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Permissions (chmod/chown) & Properties (stat)
+  const [permTarget, setPermTarget] = useState<FileEntry | null>(null);
+  const [permMode, setPermMode] = useState(0o644);
+  const [permOctalInput, setPermOctalInput] = useState("0644");
+  const [permRecursive, setPermRecursive] = useState(false);
+  const [permOwner, setPermOwner] = useState("");
+  const [permGroup, setPermGroup] = useState("");
+  const [savingPerm, setSavingPerm] = useState(false);
+  const [permMessage, setPermMessage] = useState("");
+  const [statFile, setStatFile] = useState<FileStat | null>(null);
+  const [loadingStat, setLoadingStat] = useState(false);
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -178,6 +212,79 @@ export default function Files() {
       loadDir(currentPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete");
+    }
+  };
+
+  const openPermDialog = (entry: FileEntry) => {
+    const parsed = entry.permissions ? parseInt(entry.permissions, 8) : 0o644;
+    const mode = Number.isNaN(parsed) ? 0o644 : parsed & 0o777;
+    setPermTarget(entry);
+    setPermMode(mode);
+    setPermOctalInput(mode.toString(8).padStart(4, "0"));
+    setPermRecursive(false);
+    setPermOwner(entry.owner || "");
+    setPermGroup(entry.group || "");
+    setError("");
+  };
+
+  const togglePermBit = (bit: number) => {
+    const next = permMode ^ bit;
+    setPermMode(next);
+    setPermOctalInput(next.toString(8).padStart(4, "0"));
+  };
+
+  const handleSavePermissions = async () => {
+    if (!permTarget || savingPerm) return;
+    const targetPath =
+      currentPath === "." ? permTarget.name : `${currentPath}/${permTarget.name}`;
+    setSavingPerm(true);
+    setError("");
+    setPermMessage("");
+    try {
+      await api.post(`/sites/${id}/files/chmod`, {
+        path: targetPath,
+        mode: permMode,
+        recursive: permRecursive,
+      });
+      const ownerTrim = permOwner.trim();
+      const groupTrim = permGroup.trim();
+      if (
+        ownerTrim &&
+        groupTrim &&
+        (ownerTrim !== (permTarget.owner || "") || groupTrim !== (permTarget.group || ""))
+      ) {
+        await api.post(`/sites/${id}/files/chown`, {
+          path: targetPath,
+          owner: ownerTrim,
+          group: groupTrim,
+          recursive: permRecursive,
+        });
+      }
+      setPermMessage(`Updated permissions on ${permTarget.name} (${permMode.toString(8).padStart(4, "0")})`);
+      setPermTarget(null);
+      loadDir(currentPath);
+      setTimeout(() => setPermMessage(""), 4000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to update permissions");
+    } finally {
+      setSavingPerm(false);
+    }
+  };
+
+  const handleInspectProperties = async (entry: FileEntry) => {
+    const targetPath =
+      currentPath === "." ? entry.name : `${currentPath}/${entry.name}`;
+    setLoadingStat(true);
+    setError("");
+    try {
+      const data = await api.get<FileStat>(
+        `/sites/${id}/files/stat?path=${encodeURIComponent(targetPath)}&checksum=true`
+      );
+      setStatFile(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load file properties");
+    } finally {
+      setLoadingStat(false);
     }
   };
 
@@ -323,6 +430,15 @@ export default function Files() {
         </div>
       )}
 
+      {permMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{permMessage}</span>
+          <button onClick={() => setPermMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -340,10 +456,13 @@ export default function Files() {
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-24">
                     Size
                   </th>
+                  <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-24">
+                    Perms
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Modified
                   </th>
-                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
+                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-40">
                     Actions
                   </th>
                 </tr>
@@ -354,7 +473,7 @@ export default function Files() {
                     className="hover:bg-dark-700/30 transition-colors cursor-pointer"
                     onClick={goUp}
                   >
-                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={4}>
+                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={5}>
                       <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                       </svg>
@@ -364,7 +483,7 @@ export default function Files() {
                 )}
                 {entries.length === 0 && currentPath === "." && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
+                    <td colSpan={5} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
@@ -403,11 +522,41 @@ export default function Files() {
                       <td className="px-4 py-3 text-sm text-dark-200 font-mono">
                         {entry.is_dir ? "—" : formatSize(entry.size)}
                       </td>
+                      <td className="px-4 py-3 text-sm font-mono">
+                        <button
+                          onClick={() => openPermDialog(entry)}
+                          className="px-1.5 py-0.5 rounded bg-dark-900 border border-dark-600 text-xs text-dark-200 hover:border-rust-500 hover:text-rust-400 transition-colors"
+                          title="Edit permissions"
+                        >
+                          {entry.permissions || (entry.is_dir ? "0755" : "0644")}
+                        </button>
+                      </td>
                       <td className="px-4 py-3 text-sm text-dark-200 font-mono">
                         {formatDate(entry.modified)}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={() => openPermDialog(entry)}
+                            className="p-1 text-dark-300 hover:text-rust-400"
+                            title="Permissions"
+                            aria-label="Permissions"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z" />
+                            </svg>
+                          </button>
+                          <button
+                            onClick={() => handleInspectProperties(entry)}
+                            disabled={loadingStat}
+                            className="p-1 text-dark-300 hover:text-accent-400"
+                            title="Properties"
+                            aria-label="Properties"
+                          >
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="m11.25 11.25.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z" />
+                            </svg>
+                          </button>
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -612,6 +761,211 @@ export default function Files() {
                 className="px-4 py-2 bg-danger-500 text-white rounded-lg text-sm font-medium hover:bg-danger-600"
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Permissions (chmod/chown) modal */}
+      {permTarget && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-md dp-modal">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-1">
+              Permissions & Ownership
+            </h3>
+            <p className="text-sm font-mono text-dark-100 mb-4 truncate" title={permTarget.name}>
+              {permTarget.name}
+            </p>
+
+            <div className="grid grid-cols-4 gap-2 text-xs font-mono bg-dark-900 border border-dark-600 rounded-lg p-3 mb-4">
+              <div className="text-dark-300 font-medium">Scope</div>
+              <div className="text-center text-dark-300">Read</div>
+              <div className="text-center text-dark-300">Write</div>
+              <div className="text-center text-dark-300">Exec</div>
+              {[
+                { label: "Owner", shift: 6 },
+                { label: "Group", shift: 3 },
+                { label: "Public", shift: 0 },
+              ].map(({ label, shift }) => (
+                <div key={label} className="contents">
+                  <div className="text-dark-100 self-center">{label}</div>
+                  {[4, 2, 1].map((bit) => (
+                    <label key={bit} className="flex items-center justify-center cursor-pointer py-1">
+                      <input
+                        type="checkbox"
+                        aria-label={`${label} ${bit === 4 ? "read" : bit === 2 ? "write" : "execute"}`}
+                        checked={(permMode & (bit << shift)) !== 0}
+                        onChange={() => togglePermBit(bit << shift)}
+                        className="rounded border-dark-500 bg-dark-800 text-rust-500 focus:ring-rust-500"
+                      />
+                    </label>
+                  ))}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2 mb-4">
+              <label htmlFor="perm-octal" className="text-xs text-dark-200 shrink-0">
+                Octal mode:
+              </label>
+              <input
+                id="perm-octal"
+                type="text"
+                maxLength={4}
+                value={permOctalInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPermOctalInput(val);
+                  if (/^[0-7]{3,4}$/.test(val)) {
+                    setPermMode(parseInt(val, 8) & 0o777);
+                  }
+                }}
+                className="w-24 px-2.5 py-1.5 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500"
+              />
+              {[
+                { label: "0644", val: 0o644 },
+                { label: "0755", val: 0o755 },
+                { label: "0600", val: 0o600 },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setPermMode(preset.val);
+                    setPermOctalInput(preset.label);
+                  }}
+                  className="px-2 py-1 text-xs font-mono rounded bg-dark-700 text-dark-200 hover:bg-dark-600"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 mb-4">
+              <div>
+                <label htmlFor="perm-owner" className="block text-xs text-dark-200 mb-1">
+                  Owner (UID / user)
+                </label>
+                <input
+                  id="perm-owner"
+                  type="text"
+                  value={permOwner}
+                  onChange={(e) => setPermOwner(e.target.value)}
+                  className="w-full px-2.5 py-1.5 border border-dark-500 rounded-lg text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label htmlFor="perm-group" className="block text-xs text-dark-200 mb-1">
+                  Group (GID / group)
+                </label>
+                <input
+                  id="perm-group"
+                  type="text"
+                  value={permGroup}
+                  onChange={(e) => setPermGroup(e.target.value)}
+                  className="w-full px-2.5 py-1.5 border border-dark-500 rounded-lg text-sm font-mono"
+                />
+              </div>
+            </div>
+
+            {permTarget.is_dir && (
+              <label className="flex items-center gap-2 text-sm text-dark-100 mb-4 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={permRecursive}
+                  onChange={(e) => setPermRecursive(e.target.checked)}
+                  className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                />
+                Apply recursively to subdirectories and files
+              </label>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPermTarget(null)}
+                disabled={savingPerm}
+                className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSavePermissions}
+                disabled={savingPerm}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {savingPerm ? "Applying..." : "Apply"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* File Properties modal */}
+      {statFile && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-lg dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                File Properties
+              </h3>
+              <button
+                onClick={() => setStatFile(null)}
+                aria-label="Close properties"
+                className="p-1 text-dark-300 hover:text-dark-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <dl className="space-y-2 text-xs font-mono">
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Name</dt>
+                <dd className="text-dark-50 break-all text-right">{statFile.name}</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Path</dt>
+                <dd className="text-dark-100 break-all text-right">{statFile.path}</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">MIME Type</dt>
+                <dd className="text-dark-100 text-right">{statFile.mime_type}</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Size</dt>
+                <dd className="text-dark-100 text-right">{formatSize(statFile.size)} ({statFile.size} B)</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Permissions</dt>
+                <dd className="text-dark-100 text-right">{statFile.permissions_octal} ({statFile.permissions_symbolic})</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Owner / Group</dt>
+                <dd className="text-dark-100 text-right">{statFile.owner}:{statFile.group}</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Modified</dt>
+                <dd className="text-dark-100 text-right">{statFile.modified || "—"}</dd>
+              </div>
+              <div className="flex justify-between gap-4 py-1 border-b border-dark-600">
+                <dt className="text-dark-300">Created</dt>
+                <dd className="text-dark-100 text-right">{statFile.created || "—"}</dd>
+              </div>
+              {statFile.sha256 && (
+                <div className="py-1">
+                  <dt className="text-dark-300 mb-1">SHA-256</dt>
+                  <dd className="text-dark-100 bg-dark-900 border border-dark-600 rounded p-2 break-all select-all">
+                    {statFile.sha256}
+                  </dd>
+                </div>
+              )}
+            </dl>
+            <div className="flex justify-end mt-5">
+              <button
+                onClick={() => setStatFile(null)}
+                className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600"
+              >
+                Close
               </button>
             </div>
           </div>

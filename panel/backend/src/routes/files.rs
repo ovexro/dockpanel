@@ -118,6 +118,29 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct ChmodBody {
+    pub path: String,
+    pub mode: u32,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ChownBody {
+    pub path: String,
+    pub owner: String,
+    pub group: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct StatQuery {
+    pub path: Option<String>,
+    pub checksum: Option<bool>,
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -283,6 +306,90 @@ pub async fn delete_entry(
     );
     let result = agent
         .delete(&agent_path)
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/chmod — { path, mode, recursive? }
+pub async fn chmod_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ChmodBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_safe_relative_path(&body.path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    if body.mode > 0o777 {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid permission mode (expected 0000-0777)"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!("/files/{}/chmod", domain);
+    let result = agent
+        .post(
+            &agent_path,
+            Some(serde_json::json!({
+                "path": body.path,
+                "mode": body.mode,
+                "recursive": body.recursive,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/chown — { path, owner, group, recursive? }
+pub async fn chown_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ChownBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_safe_relative_path(&body.path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!("/files/{}/chown", domain);
+    let result = agent
+        .post(
+            &agent_path,
+            Some(serde_json::json!({
+                "path": body.path,
+                "owner": body.owner,
+                "group": body.group,
+                "recursive": body.recursive,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+
+    Ok(Json(result))
+}
+
+/// GET /api/sites/{id}/files/stat?path=&checksum=true
+pub async fn stat_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(q): Query<StatQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rel_path = q.path.as_deref().unwrap_or(".");
+    if rel_path != "." && !is_safe_relative_path(rel_path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let agent_path = format!(
+        "/files/{}/stat?path={}&checksum={}",
+        domain,
+        urlencoding::encode(rel_path),
+        q.checksum.unwrap_or(false)
+    );
+    let result = agent
+        .get(&agent_path)
         .await
         .map_err(|e| agent_error("File manager", e))?;
 
