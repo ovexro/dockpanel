@@ -19,6 +19,22 @@ pub struct FileContent {
     pub modified: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StorageItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StorageStats {
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub breakdown: Vec<StorageItem>,
+}
+
 /// Resolve a user-provided path to a safe absolute path within /var/www/{domain}/.
 /// Prevents path traversal attacks.
 pub fn resolve_safe_path(domain: &str, relative_path: &str) -> Result<PathBuf, String> {
@@ -297,6 +313,113 @@ pub async fn delete_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Compute disk usage breakdown for a directory inside `/var/www/{domain}/`.
+pub async fn directory_storage(domain: &str, rel_path: &str) -> Result<StorageStats, String> {
+    let base = PathBuf::from(format!("{WEBROOT}/{domain}"));
+    directory_storage_at(&base, rel_path).await
+}
+
+pub(crate) async fn directory_storage_at(
+    base: &Path,
+    rel_path: &str,
+) -> Result<StorageStats, String> {
+    let canon_base = base
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {}", base.display()))?;
+    let target_dir = resolve_within(base, rel_path)?;
+    if !target_dir.is_dir() {
+        return Err("Not a directory".into());
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut file_count: usize = 0;
+    let mut dir_count: usize = 0;
+    let mut breakdown = Vec::new();
+    let mut visited: usize = 0;
+    const MAX_ENTRIES: usize = 50_000;
+
+    let mut reader = fs::read_dir(&target_dir)
+        .await
+        .map_err(|e| format!("Failed to read directory: {e}"))?;
+
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|e| format!("Read entry error: {e}"))?
+    {
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let is_dir = meta.is_dir();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = match p.strip_prefix(&canon_base) {
+            Ok(r) => r.to_string_lossy().to_string(),
+            Err(_) => name.clone(),
+        };
+
+        let item_size = if is_dir {
+            dir_count += 1;
+            compute_dir_size(&p, &mut visited, MAX_ENTRIES).await
+        } else {
+            file_count += 1;
+            meta.len()
+        };
+
+        total_bytes += item_size;
+        breakdown.push(StorageItem {
+            name,
+            path: rel,
+            is_dir,
+            size: item_size,
+        });
+    }
+
+    breakdown.sort_by(|a, b| b.size.cmp(&a.size));
+
+    Ok(StorageStats {
+        total_bytes,
+        file_count,
+        dir_count,
+        breakdown,
+    })
+}
+
+async fn compute_dir_size(path: &Path, visited: &mut usize, max_entries: usize) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if *visited >= max_entries {
+            break;
+        }
+        if let Ok(mut reader) = fs::read_dir(&current).await {
+            while let Ok(Some(entry)) = reader.next_entry().await {
+                if *visited >= max_entries {
+                    break;
+                }
+                *visited += 1;
+                let p = entry.path();
+                if let Ok(m) = fs::symlink_metadata(&p).await {
+                    if m.file_type().is_symlink() {
+                        continue;
+                    }
+                    if m.is_dir() {
+                        stack.push(p);
+                    } else {
+                        total += m.len();
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -378,6 +501,24 @@ mod tests {
         let target = base.join("a".repeat(230)); // valid (<=255), long enough to overflow if embedded
         write_file(&target, "hello").await.expect("save of a long-named file must succeed");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn directory_storage_at_computes_breakdown_and_skips_symlinks() {
+        let base = tmpbase();
+        std::fs::create_dir_all(base.join("assets")).unwrap();
+        std::fs::write(base.join("assets/img.bin"), vec![0u8; 500]).unwrap();
+        std::fs::write(base.join("index.html"), vec![0u8; 100]).unwrap();
+        symlink("/etc", base.join("etclink")).unwrap();
+
+        let stats = directory_storage_at(&base, ".").await.unwrap();
+        assert_eq!(stats.total_bytes, 600);
+        assert_eq!(stats.dir_count, 1);
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.breakdown[0].name, "assets");
+        assert_eq!(stats.breakdown[0].size, 500);
+
         std::fs::remove_dir_all(&base).ok();
     }
 }

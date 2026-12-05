@@ -85,6 +85,8 @@ fn file_status(e: String) -> ApiErr {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if e == "File is binary or not readable as text" {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else if e == "Not a directory" {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
@@ -186,6 +188,21 @@ async fn delete_entry(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
+/// GET /files/{domain}/storage?path=
+async fn directory_storage(
+    Path(domain): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<files::StorageStats>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let rel = q.path.as_deref().unwrap_or(".");
+    let stats = files::directory_storage(&domain, rel)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(stats))
+}
+
 /// GET /files/{domain}/download?path= — Download a file as raw bytes.
 ///
 /// Streamed, not read into memory whole: a site's own webroot routinely holds
@@ -254,4 +271,5 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/storage", get(directory_storage))
 }
