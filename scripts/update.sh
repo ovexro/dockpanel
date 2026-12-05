@@ -609,17 +609,80 @@ if command -v firewall-cmd &> /dev/null && firewall-cmd --state &> /dev/null; th
     fi
 fi
 
-if command -v getenforce &> /dev/null && [ "$(getenforce 2>/dev/null)" = "Enforcing" ] \
-   && command -v getsebool &> /dev/null; then
-    if getsebool httpd_can_network_connect 2>/dev/null | grep -c -- "--> off" >/dev/null; then
-        if setsebool -P httpd_can_network_connect on 2>/dev/null; then
-            log "SELinux: allowed nginx to reach the API (the panel was answering 502)"
-        else
-            warn "SELinux is Enforcing and httpd_can_network_connect is off — the panel will"
-            warn "answer 502. Run: setsebool -P httpd_can_network_connect on"
+configure_selinux() {
+    command -v getenforce &> /dev/null || return 0
+    local selinux_mode
+    selinux_mode="$(getenforce 2>/dev/null || true)"
+    [ "$selinux_mode" = "Enforcing" ] || [ "$selinux_mode" = "Permissive" ] || return 0
+
+    if command -v getsebool &> /dev/null && command -v setsebool &> /dev/null; then
+        if getsebool httpd_can_network_connect 2>/dev/null | grep -c -- "--> off" >/dev/null; then
+            if setsebool -P httpd_can_network_connect on 2>/dev/null; then
+                log "SELinux: allowed nginx to reach the API (the panel was answering 502)"
+            else
+                warn "SELinux is $selinux_mode and httpd_can_network_connect is off — the panel will"
+                warn "answer 502. Run: setsebool -P httpd_can_network_connect on"
+            fi
         fi
     fi
-fi
+
+    if ! command -v semanage &> /dev/null || ! command -v checkmodule &> /dev/null; then
+        if command -v dnf &> /dev/null; then
+            dnf install -y -q policycoreutils-python-utils checkpolicy >/dev/null 2>&1 || true
+        elif command -v yum &> /dev/null; then
+            yum install -y -q policycoreutils-python-utils checkpolicy >/dev/null 2>&1 || true
+        fi
+    fi
+
+    mkdir -p /run/dockpanel /var/lib/dockpanel/apps
+
+    if command -v semanage &> /dev/null; then
+        semanage fcontext -a -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_var_run_t '/run/dockpanel(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t container_file_t '/var/lib/dockpanel/apps(/.*)?' 2>/dev/null || true
+        semanage fcontext -a -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null \
+            || semanage fcontext -m -t httpd_sys_rw_content_t '/var/www/[^/]+/(storage|bootstrap/cache|database|wp-content|public/wp-content)(/.*)?' 2>/dev/null || true
+    fi
+
+    if command -v restorecon &> /dev/null; then
+        restorecon -RF /run/dockpanel 2>/dev/null || true
+        restorecon -RF /var/lib/dockpanel/apps 2>/dev/null || true
+    fi
+
+    if command -v checkmodule &> /dev/null \
+       && command -v semodule_package &> /dev/null \
+       && command -v semodule &> /dev/null; then
+        if (
+            se_tmp=$(mktemp -d) || exit 1
+            trap 'rm -rf "$se_tmp"' EXIT
+            cat > "$se_tmp/dockpanel-agent.te" << 'SELINUX_TE'
+module dockpanel-agent 1.0;
+
+require {
+    type httpd_t;
+    type unconfined_service_t;
+    type httpd_var_run_t;
+    class unix_stream_socket connectto;
+    class sock_file write;
+    class dir search;
+}
+
+allow httpd_t unconfined_service_t:unix_stream_socket connectto;
+allow httpd_t httpd_var_run_t:sock_file write;
+allow httpd_t httpd_var_run_t:dir search;
+SELINUX_TE
+            checkmodule -M -m -o "$se_tmp/dockpanel-agent.mod" "$se_tmp/dockpanel-agent.te" >/dev/null 2>&1 \
+                && semodule_package -o "$se_tmp/dockpanel-agent.pp" -m "$se_tmp/dockpanel-agent.mod" >/dev/null 2>&1 \
+                && semodule -i "$se_tmp/dockpanel-agent.pp" >/dev/null 2>&1
+        ); then
+            log "SELinux: ensured dockpanel-agent socket policy module"
+        else
+            warn "SELinux: could not install dockpanel-agent policy module (non-fatal)"
+        fi
+    fi
+}
+configure_selinux
 
 # ── Refresh systemd service files (may have changed between versions) ─────
 _dockpanel_stage="systemd-units"

@@ -259,8 +259,10 @@ async fn put_site(
             ));
         }
         // Ensure nginx can write to it
+        let (u, g) = crate::services::host_env::nginx_owner();
+        let owner = format!("{u}:{g}");
         let _ = safe_command_sync("chown")
-            .args(["www-data:www-data", &cache_dir])
+            .args([&owner, &cache_dir])
             .output();
     }
 
@@ -336,6 +338,15 @@ async fn put_site(
                 &index_path,
                 crate::services::nginx::placeholder_page(&domain),
             );
+        }
+        if config.runtime == "php" {
+            let (u, g) = crate::services::host_env::php_site_owner();
+            let owner = format!("{u}:{g}");
+            let _ = safe_command("chown")
+                .args([&owner, doc_root, &actual_root])
+                .output()
+                .await;
+            crate::services::host_env::label_php_writable_dirs(doc_root).await;
         }
     }
 
@@ -2070,7 +2081,9 @@ async fn set_env(Path(domain): Path<String>, Json(body): Json<serde_json::Value>
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
 
     // Fix ownership
-    let _ = safe_command("chown").args(["www-data:www-data", &env_path]).output().await;
+    let (u, g) = crate::services::host_env::php_site_owner();
+    let owner = format!("{u}:{g}");
+    let _ = safe_command("chown").args([&owner, &env_path]).output().await;
 
     // Restart the app service if it's a Node/Python site — if the unit at that
     // name is in fact this site's. The name is not injective.
@@ -2213,8 +2226,10 @@ async fn purge_cache(
         Ok(_) => {
             // Recreate the empty directory
             std::fs::create_dir_all(&cache_dir).ok();
+            let (u, g) = crate::services::host_env::nginx_owner();
+            let owner = format!("{u}:{g}");
             let _ = safe_command_sync("chown")
-                .args(["www-data:www-data", &cache_dir])
+                .args([&owner, &cache_dir])
                 .output();
             tracing::info!("FastCGI cache purged for {domain}");
             Ok(Json(NginxResponse {
@@ -2309,11 +2324,12 @@ async fn redis_enable(
             // Install Redis Object Cache drop-in if not present
             let dropin = format!("/var/www/{domain}/public/wp-content/object-cache.php");
             if !std::path::Path::new(&dropin).exists() {
+                let (php_user, _) = crate::services::host_env::php_site_owner();
                 // Use wp-cli to install the Redis Object Cache plugin
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     safe_command("sudo")
-                        .args(["-u", "www-data", "wp", "plugin", "install", "redis-cache",
+                        .args(["-u", php_user, "wp", "plugin", "install", "redis-cache",
                                "--activate", "--skip-plugins", "--skip-themes",
                                &format!("--path=/var/www/{domain}/public")])
                         .output(),
@@ -2323,7 +2339,7 @@ async fn redis_enable(
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     safe_command("sudo")
-                        .args(["-u", "www-data", "wp", "redis", "enable",
+                        .args(["-u", php_user, "wp", "redis", "enable",
                                "--skip-plugins", "--skip-themes",
                                &format!("--path=/var/www/{domain}/public")])
                         .output(),
@@ -2364,10 +2380,11 @@ async fn redis_disable(
         }
 
         // Disable the Redis drop-in
+        let (php_user, _) = crate::services::host_env::php_site_owner();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             safe_command("sudo")
-                .args(["-u", "www-data", "wp", "redis", "disable",
+                .args(["-u", php_user, "wp", "redis", "disable",
                        "--skip-plugins", "--skip-themes",
                        &format!("--path=/var/www/{domain}/public")])
                 .output(),

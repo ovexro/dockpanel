@@ -234,7 +234,7 @@ windowHasKillOnDrop "$WORDPRESS_SVC" '"czf", &snapshot_path, "-C", "/var/www"' \
   "wordpress.rs's create_update_snapshot tar czf carries kill_on_drop(true)"
 windowHasKillOnDrop "$WORDPRESS_SVC" '"xzf", snapshot_path, "-C", "/var/www"' \
   "wordpress.rs's rollback_from_snapshot tar xzf carries kill_on_drop(true)"
-windowHasKillOnDrop "$WORDPRESS_SVC" '"-u", "www-data", WP_CLI, "eval"' \
+windowHasKillOnDrop "$WORDPRESS_SVC" 'WP_CLI, "eval", "echo '\''OK'\'';"' \
   "wordpress.rs's health_check sudo wp-cli eval carries kill_on_drop(true)"
 
 echo

@@ -159,37 +159,38 @@ pub async fn themes(domain: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&out).map_err(|e| format!("Parse error: {e}"))
 }
 
+/// Hand a WordPress tree to the host's PHP-FPM user/group and label standard
+/// writable directories (`wp-content`) for SELinux.
+async fn chown_wp_tree(path: &str) {
+    let (u, g) = crate::services::host_env::php_site_owner();
+    let owner = format!("{u}:{g}");
+    safe_command("chown")
+        .args(["-R", &owner, path])
+        .output()
+        .await
+        .ok();
+    crate::services::host_env::label_php_writable_dirs(path).await;
+}
+
 /// Update WordPress core.
 pub async fn update_core(domain: &str) -> Result<String, String> {
     let result = wp(domain, &["core", "update"]).await?;
     // Fix ownership after update
-    safe_command("chown")
-        .args(["-R", "www-data:www-data", &site_path(domain)?])
-        .output()
-        .await
-        .ok();
+    chown_wp_tree(&site_path(domain)?).await;
     Ok(result)
 }
 
 /// Update all plugins.
 pub async fn update_all_plugins(domain: &str) -> Result<String, String> {
     let result = wp(domain, &["plugin", "update", "--all"]).await?;
-    safe_command("chown")
-        .args(["-R", "www-data:www-data", &site_path(domain)?])
-        .output()
-        .await
-        .ok();
+    chown_wp_tree(&site_path(domain)?).await;
     Ok(result)
 }
 
 /// Update all themes.
 pub async fn update_all_themes(domain: &str) -> Result<String, String> {
     let result = wp(domain, &["theme", "update", "--all"]).await?;
-    safe_command("chown")
-        .args(["-R", "www-data:www-data", &site_path(domain)?])
-        .output()
-        .await
-        .ok();
+    chown_wp_tree(&site_path(domain)?).await;
     Ok(result)
 }
 
@@ -216,11 +217,7 @@ pub async fn plugin_action(domain: &str, name: &str, action: &str) -> Result<Str
         _ => return Err(format!("Unknown action: {action}")),
     };
     if matches!(action, "install" | "update") {
-        safe_command("chown")
-            .args(["-R", "www-data:www-data", &site_path(domain)?])
-            .output()
-            .await
-            .ok();
+        chown_wp_tree(&site_path(domain)?).await;
     }
     Ok(result)
 }
@@ -236,11 +233,7 @@ pub async fn theme_action(domain: &str, name: &str, action: &str) -> Result<Stri
         _ => return Err(format!("Unknown action: {action}")),
     };
     if matches!(action, "install" | "update") {
-        safe_command("chown")
-            .args(["-R", "www-data:www-data", &site_path(domain)?])
-            .output()
-            .await
-            .ok();
+        chown_wp_tree(&site_path(domain)?).await;
     }
     Ok(result)
 }
@@ -344,12 +337,8 @@ pub async fn install(
         ));
     }
 
-    // Fix ownership
-    safe_command("chown")
-        .args(["-R", "www-data:www-data", &path])
-        .output()
-        .await
-        .ok();
+    // Fix ownership and SELinux labels
+    chown_wp_tree(&path).await;
 
     // wp-cli's `config create` leaves wp-config.php at the process umask's default
     // (644 here) — tighten to 640, same fix wp_vulnerability.rs's "wp-config-perms"
@@ -598,11 +587,8 @@ pub async fn rollback_from_snapshot(domain: &str, snapshot_path: &str) -> Result
         let _ = wp(domain, &["db", "import", &sql_path, "--quiet"]).await;
     }
 
-    // Fix ownership
-    let _ = safe_command("chown")
-        .args(["-R", "www-data:www-data", &format!("/var/www/{domain}/public")])
-        .output()
-        .await;
+    // Fix ownership and SELinux labels
+    chown_wp_tree(&format!("/var/www/{domain}/public")).await;
 
     tracing::info!("WP rollback completed for {domain} from {snapshot_path}");
     Ok(())
@@ -610,11 +596,12 @@ pub async fn rollback_from_snapshot(domain: &str, snapshot_path: &str) -> Result
 
 /// Run a health check on a WordPress site after update.
 pub async fn health_check(domain: &str) -> bool {
+    let (php_user, _) = crate::services::host_env::php_site_owner();
     // Check if WordPress responds to wp-cli
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         safe_command("sudo")
-            .args(["-u", "www-data", WP_CLI, "eval", "echo 'OK';",
+            .args(["-u", php_user, WP_CLI, "eval", "echo 'OK';",
                    "--skip-plugins", "--skip-themes", "--allow-root",
                    &format!("--path={}", site_path(domain).unwrap_or_default())])
             .kill_on_drop(true)
@@ -664,11 +651,8 @@ pub async fn update_with_rollback(domain: &str) -> Result<serde_json::Value, Str
         if plugins_ok { "ok" } else { "failed" },
         if themes_ok { "ok" } else { "failed" }));
 
-    // 5. Fix ownership
-    let _ = safe_command("chown")
-        .args(["-R", "www-data:www-data", &format!("/var/www/{domain}/public")])
-        .output()
-        .await;
+    // 5. Fix ownership and SELinux labels
+    chown_wp_tree(&format!("/var/www/{domain}/public")).await;
 
     // 6. Post-update health check
     let healthy = health_check(domain).await;
