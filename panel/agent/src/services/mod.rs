@@ -18,6 +18,7 @@ pub mod encryption;
 pub mod files;
 pub mod firewall;
 pub mod git_build;
+pub mod host_env;
 pub mod image_scanner;
 pub mod logs;
 pub mod sbom_scanner;

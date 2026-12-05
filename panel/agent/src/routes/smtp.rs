@@ -52,6 +52,7 @@ async fn configure(
         from_name,
         encryption,
     )
+    .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     Ok(Json(serde_json::json!({ "ok": true })))

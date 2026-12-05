@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — EL10 Postfix LMDB maps, SELinux mail contexts, and cross-distro SMTP relay
+
+- **Postfix map type and submission chroot on EL10 (`routes/mail.rs`).** Queries `postconf -h default_database_type` (`lmdb` on EL10+, `hash` on Debian/EL9), heals existing `virtual_mailbox_maps` / `virtual_alias_maps` via `postconf -e`, cleans both `.db` and `.lmdb` `sasl_passwd` maps on relay removal, resolves the system CA bundle dynamically, and configures `submission` unchrooted (`n`).
+- **Postfix runtime directory and SELinux relabelling (`routes/mail.rs`, `services/host_env.rs`).** Creates `/var/lib/postfix` owned by `postfix:postfix` unsandboxed and restores SELinux labels across `/etc/postfix`, `/var/spool/postfix`, `/var/lib/postfix`, and `/etc/dovecot` via `services::host_env`.
+- **Cross-distro msmtp SMTP relay (`services/smtp.rs`, `routes/smtp.rs`).** Makes `smtp::configure` async and installs `msmtp` through serialized `pkg::install` (respecting the package-manager lock on both Apt and RPM), resolves `tls_trust_file` from the host CA bundle, writes `99-msmtp.ini` unsandboxed across Debian, RPM, and Remi PHP ini directories (gated on `php.ini`), and assigns `/var/log/msmtp.log` to the host web/PHP group. Pin: `tests/el10-postfix-lmdb-smtp-pin-e2e.sh`.
+
 ### Fixed — after removing PHP, another version could not be installed on EL9
 
 Removing PHP left its dnf module stream enabled, so installing a different version as the system PHP failed with
