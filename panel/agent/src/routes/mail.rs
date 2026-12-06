@@ -302,12 +302,6 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
 # DockPanel mail configuration
 virtual_mailbox_domains = /etc/postfix/virtual_domains
 virtual_mailbox_maps = {map_type}:{POSTFIX_VIRTUAL_MAILBOX}
-# Nothing is delivered by the local transport. mydestination defaults to
-# include $myhostname, and when the panel host is also a hosted mail domain
-# that default silently outranks virtual_mailbox_domains: mail for a real
-# mailbox is handed to `local`, which has no such Unix user, and bounces
-# "unknown user". A virtual-mailbox host must claim nothing but localhost.
-mydestination = localhost
 virtual_alias_maps = {map_type}:{POSTFIX_VIRTUAL_ALIAS}
 virtual_mailbox_base = /var/vmail
 virtual_uid_maps = static:5000
@@ -381,13 +375,23 @@ non_smtpd_milters = {OPENDKIM_MILTER}
     // — six spam points before any content was examined.
     if let Some(host) = panel_server_name() {
         let _ = safe_command("postconf").arg(format!("myhostname={host}")).output().await;
-        // Applied here too, not only in the block above: that block is appended
-        // once and skipped forever after, so an install that already has it
-        // would take the new myhostname and keep the dangerous default
-        // mydestination — the combination that bounces real mailboxes.
-        let _ = safe_command("postconf").arg("mydestination=localhost").output().await;
-        tracing::info!("Postfix myhostname set to {host}, mydestination narrowed to localhost");
+        tracing::info!("Postfix myhostname set to {host}");
     }
+
+    // 4b'. Claim nothing but localhost. Nothing is delivered by the local
+    // transport, and mydestination defaults to include $myhostname: when the
+    // panel host is also a hosted mail domain that default silently outranks
+    // virtual_mailbox_domains, so mail for a real mailbox is handed to `local`,
+    // which has no such Unix user, and bounces "unknown user".
+    //
+    // Always applied, and never through the appended block above: every
+    // distro's stock main.cf already carries a `mydestination`, so a second
+    // line left Postfix warning "overriding earlier entry" on every postconf
+    // call. `-X` first drops every existing line (this also heals installs
+    // that already got the duplicate from the old block), then `-e` writes the
+    // single value.
+    let _ = safe_command("postconf").args(["-X", "mydestination"]).output().await;
+    let _ = safe_command("postconf").args(["-e", "mydestination=localhost"]).output().await;
 
     // 4c. Serve the box's real certificate where it has one, so that clients
     // which verify their peer can connect at all.

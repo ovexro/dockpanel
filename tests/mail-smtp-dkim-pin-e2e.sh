@@ -130,10 +130,15 @@ if has "$CODE" 'myhostname={host}'; then
 else
   bad "myhostname unset — HFILTER_HELO_5 costs 3 spam points"
 fi
-if has "$CODE" 'mydestination=localhost' && has "$CODE" 'mydestination = localhost'; then
-  ok "mydestination narrowed to localhost in BOTH the postconf call and main.cf"
+if has "$CODE" '"mydestination=localhost"' && has "$CODE" '"mydestination"'; then
+  ok "mydestination narrowed to localhost through postconf (-X then -e), unconditionally"
 else
   bad "mydestination not narrowed — a hosted domain becomes local and bounces"
+fi
+if has "$CODE" 'mydestination = localhost'; then
+  bad "mydestination appended to main.cf again — duplicates the distro's own line (postconf warns on every call)"
+else
+  ok "no second mydestination line appended to main.cf"
 fi
 
 echo "── E. a re-run must never erase hosted mail ──"
