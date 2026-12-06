@@ -12,7 +12,7 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
 
 body=$(awk '/fn clone_site/{f=1} f' "$SITES" | awk '/let mut nginx_body = serde_json::json!\(\{/{g=1} g{print} /\}\);/{if(g)exit}')
 [ -n "$body" ] && ok "found the clone nginx body" || bad "clone nginx body not found"
-if printf '%s' "$body" | grep -q '"root"'; then bad "clone sends a root (agent refuses a bare /var/www)"; else ok "clone sends no root"; fi
+if grep -q '"root"' <<<"$body"; then bad "clone sends a root (agent refuses a bare /var/www)"; else ok "clone sends no root"; fi
 
 put=$(awk '/^async fn put_site/{f=1} f' "$NGINX")
 v=$(printf '%s\n' "$put" | grep -n 'document_root_is_allowed' | head -1 | cut -d: -f1)

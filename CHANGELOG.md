@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a restored, cloned or migrated site stayed root-owned on the RHEL family
+
+- **Agent (`services/host_env.rs`, `routes/backups.rs`, `services/staging.rs`, `services/migration.rs`, `services/app_process.rs`, `services/sftp_accounts.rs`, `services/diagnostics.rs`)**: 2.246.0 made the web user per distribution, but seven places still ran `chown -R www-data:www-data`. On the RHEL family that user does not exist, `chown` failed, and the result was discarded, so backup restore (whole site and single file), staging clone and sync, migration import and a node/python service start left the files root-owned and unwritable for the site. They now share one `hand_tree_except_git` (the distribution's web owner, `.git` kept root's) that also logs a failed `chown`; the SFTP revert and the "create document root" diagnostic fix resolve the owner the same way.
+- Pin `tests/web-owner-everywhere-pin-e2e.sh` (10 arms: fails on the old code); three older pins now check the shared helper instead of seven inline copies.
+
 ### Fixed — cloning a site always failed at the nginx step, and a refused document root left files behind
 
 - **Backend (`routes/sites.rs`)**: the clone sent `"root": "/var/www"` to the agent, which requires a root strictly under `/var/www/`, so every clone answered 400 after the files were copied and the site row inserted. The clone now sends no root, like site creation: the agent derives `/var/www/{domain}`.

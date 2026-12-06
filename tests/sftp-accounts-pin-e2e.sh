@@ -189,8 +189,8 @@ echo
 echo "── F: PHP-FPM pool ownership — the actual isolation, both directions ──"
 must_contain "$SVC_FLAT" '"chown",&[]).args(["-R",&format!("{username}:{groupname}"),&site_dir]' \
   "provision() re-owns the real site directory to the new per-site identity"
-must_contain "$SVC_FLAT" '"chown",&[]).args(["-R","www-data:www-data",&site_dir]' \
-  "deprovision() reverts the site directory back to www-data"
+must_contain "$SVC_FLAT" '"chown",&[]).args(["-R",&format!("{u}:{g}"),&site_dir]' \
+  "deprovision() reverts the site directory back to the distro's web owner"
 must_contain "$BACKEND_FLAT" 'ifsite.sftp_enabled&&let(Some(uid),Some(gid))=(site.sftp_uid,site.sftp_gid)' \
   "build_nginx_body only sends pool_user/pool_group for SFTP-enabled sites"
 

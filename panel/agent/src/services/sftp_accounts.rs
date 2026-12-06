@@ -257,8 +257,9 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     // this and that rebuild does not matter, since both converge on
     // `www-data` and neither reads the other's intermediate state.
     if std::path::Path::new(&site_dir).exists() {
+        let (u, g) = crate::services::host_env::php_site_owner();
         let _ = safe_command_unsandboxed("chown", &[])
-            .args(["-R", "www-data:www-data", &site_dir])
+            .args(["-R", &format!("{u}:{g}"), &site_dir])
             .output()
             .await;
     }

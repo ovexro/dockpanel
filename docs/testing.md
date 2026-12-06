@@ -404,7 +404,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-sixty-four suites, **4895 assertions**, all green at the current commit:
+survivable. One-hundred-sixty-five suites, **4900 assertions**, all green at the current commit:
 survivable. One-hundred-fifty-six suites, **4802 assertions**, all green at the current commit:
 
 | Suite | Assertions |
@@ -504,6 +504,7 @@ survivable. One-hundred-fifty-six suites, **4802 assertions**, all green at the 
 | `deploy-gate-coverage-pin-e2e.sh` | 15 |
 | `site-runtime-workdir-pin-e2e.sh` | 10 |
 | `site-clone-root-pin-e2e.sh` | 3 |
+| `web-owner-everywhere-pin-e2e.sh` | 10 |
 | `port-scope-pin-e2e.sh` | 30 |
 | `published-docs-truth-pin-e2e.sh` | 17 |
 | `ssrf-url-guard-pin-e2e.sh` | 12 |
@@ -538,7 +539,7 @@ survivable. One-hundred-fifty-six suites, **4802 assertions**, all green at the 
 | `timeout-orphan-kill-on-drop-pin-e2e.sh` | 36 |
 | `security-firewalld-ssh-include-pin-e2e.sh` | 24 |
 | `database-icc-reconcile-and-file-download-pin-e2e.sh` | 11 |
-| `git-blind-chown-and-restore-ownership-pin-e2e.sh` | 26 |
+| `git-blind-chown-and-restore-ownership-pin-e2e.sh` | 21 |
 | `scanner-supply-chain-and-credential-perms-pin-e2e.sh` | 20 |
 | `cms-installer-hardening-pin-e2e.sh` | 32 |
 | `pkg-rs-and-clone-dedup-hardening-pin-e2e.sh` | 26 |

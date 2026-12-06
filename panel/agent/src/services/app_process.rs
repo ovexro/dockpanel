@@ -257,21 +257,7 @@ WantedBy=multi-user.target
     // gives the app `config`/`hooks/` that `deploy.rs::clone_or_pull` runs as root
     // on the next deploy. Mirrors `deploy.rs::hand_tree_to_web_user`.
     let site_dir = format!("/var/www/{domain}");
-    if let Ok(entries) = std::fs::read_dir(&site_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name() == std::ffi::OsStr::new(".git") {
-                continue;
-            }
-            let _ = safe_command_sync("chown")
-                .args(["-R", "www-data:www-data", &entry.path().to_string_lossy()])
-                .output();
-        }
-    }
-    let git_dir = format!("{site_dir}/.git");
-    if std::path::Path::new(&git_dir).exists() {
-        let _ = safe_command_sync("chown").args(["-R", "root:root", &git_dir]).output();
-        let _ = safe_command_sync("chmod").args(["-R", "go-rwx", &git_dir]).output();
-    }
+    crate::services::host_env::hand_tree_except_git(&site_dir);
 
     // Reload systemd and enable+start the service
     safe_command_sync("systemctl")

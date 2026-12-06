@@ -170,8 +170,6 @@ async fn remove(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
-use crate::safe_cmd::safe_command;
-
 /// Hand a restored site tree back to the web server without exposing `.git`.
 ///
 /// `restore_backup`'s tar extraction runs `--no-same-owner`, so the whole
@@ -185,23 +183,7 @@ use crate::safe_cmd::safe_command;
 /// `.git` to root, rather than trust whatever ownership the extraction
 /// happened to leave it at.
 async fn chown_restored_tree(target: &str) {
-    if let Ok(entries) = std::fs::read_dir(target) {
-        for entry in entries.flatten() {
-            if entry.file_name() == std::ffi::OsStr::new(".git") {
-                continue;
-            }
-            let _ = safe_command("chown")
-                .args(["-R", "www-data:www-data", &entry.path().to_string_lossy()])
-                .output()
-                .await;
-        }
-    }
-
-    let git_dir = format!("{target}/.git");
-    if std::path::Path::new(&git_dir).exists() {
-        let _ = safe_command("chown").args(["-R", "root:root", &git_dir]).output().await;
-        let _ = safe_command("chmod").args(["-R", "go-rwx", &git_dir]).output().await;
-    }
+    crate::services::host_env::hand_tree_except_git_async(target).await;
 }
 
 pub fn router() -> Router<AppState> {

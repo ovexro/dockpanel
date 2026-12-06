@@ -82,8 +82,9 @@ CMS=panel/agent/src/services/cms.rs
 BACKUPS_ROUTE=panel/agent/src/routes/backups.rs
 BACKUPS_SVC=panel/agent/src/services/backups.rs
 DEPLOY=panel/agent/src/services/deploy.rs
+HOST_ENV=panel/agent/src/services/host_env.rs
 
-for f in "$APP_PROCESS" "$STAGING" "$NGINX_ROUTE" "$MIGRATION" "$CMS" "$BACKUPS_ROUTE" "$BACKUPS_SVC" "$DEPLOY"; do
+for f in "$APP_PROCESS" "$STAGING" "$NGINX_ROUTE" "$MIGRATION" "$CMS" "$BACKUPS_ROUTE" "$BACKUPS_SVC" "$DEPLOY" "$HOST_ENV"; do
   [ -f "$f" ] || { echo "missing source file: $f"; exit 1; }
 done
 
@@ -92,6 +93,12 @@ done
 # keeps the six checks below from being six copies of the same four lines.
 assert_split_chown() {
   local file="$1" fn="$2" label="$3"
+  # The rule now lives once, in host_env::hand_tree_except_git (pinned in
+  # section 0); a caller satisfies it by delegating.
+  if bodyhasre "$file" "$fn" 'hand_tree_except_git(_async)?\('; then
+    ok "$label: delegates to host_env::hand_tree_except_git (.git stays root's)"
+    return
+  fi
   if bodyhasre "$file" "$fn" 'OsStr::new\(\"\.git\"\)'; then
     ok "$label: the chown loop skips .git"
   else
@@ -109,12 +116,29 @@ assert_split_chown() {
   fi
 }
 
+echo "── 0. the shared helper host_env::hand_tree_except_git ──"
+if bodyhasre "$HOST_ENV" "fn tree_handover_plan" 'OsStr::new\(\"\.git\"\)'; then
+  ok "the handover plan skips .git"
+else
+  bad "tree_handover_plan lost its .git skip"
+fi
+if bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "root:root" && bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "go-rwx"; then
+  ok ".git is re-secured to root:root and locked down (go-rwx)"
+else
+  bad "hand_tree_except_git no longer re-secures .git"
+fi
+if bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "php_site_owner()"; then
+  ok "the rest of the tree goes to the per-distro web owner"
+else
+  bad "hand_tree_except_git does not use php_site_owner()"
+fi
+
 echo "── 1. G1: app_process.rs::create_app_service — .git-aware chown ──"
 assert_split_chown "$APP_PROCESS" "fn create_app_service" "create_app_service"
-if bodyhas "$APP_PROCESS" "fn create_app_service" "www-data:www-data"; then
-  ok "create_app_service still chowns the rest of the tree to www-data"
+if bodyhas "$APP_PROCESS" "fn create_app_service" "hand_tree_except_git("; then
+  ok "create_app_service still hands the rest of the tree to the web user"
 else
-  bad "create_app_service no longer chowns to www-data at all"
+  bad "create_app_service no longer hands the tree to the web user"
 fi
 
 echo
@@ -202,8 +226,8 @@ else
   bad "restore_file() no longer calls chown_restored_tree"
 fi
 # The helper itself, and its original caller, must be untouched by this fix.
-if bodyhasre "$BACKUPS_ROUTE" "fn chown_restored_tree" 'OsStr::new\(\"\.git\"\)'; then
-  ok "chown_restored_tree itself is untouched — still .git-aware"
+if bodyhasre "$BACKUPS_ROUTE" "fn chown_restored_tree" 'hand_tree_except_git_async\('; then
+  ok "chown_restored_tree delegates to the .git-aware shared handover"
 else
   bad "chown_restored_tree lost its own .git guard"
 fi

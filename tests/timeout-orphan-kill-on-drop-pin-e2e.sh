@@ -255,8 +255,8 @@ windowHasKillOnDrop "$BACKUPS_SVC" '"xzf", backup_str,' \
 echo
 echo "== K. routes/backups.rs: the post-restore chown no longer hands the application .git (setup-critic finding, s453 — routes/backups.rs:340 was 1 of 8 .git-blind recursive site-root chowns tracked since p108/s377; the other 7 remain open, filed as their own future rotation target) =="
 if grep -q 'fn chown_restored_tree' "$BACKUPS_ROUTE" 2>/dev/null \
-  && { grep -A20 'fn chown_restored_tree' "$BACKUPS_ROUTE" 2>/dev/null | grep -c '\.git' >/dev/null; }; then
-  ok "routes/backups.rs defines chown_restored_tree, and it names .git explicitly (skips it in the www-data chown, re-secures it to root)"
+  && [ -n "$(grep -A6 'fn chown_restored_tree' "$BACKUPS_ROUTE" 2>/dev/null | grep 'hand_tree_except_git_async')" ]; then
+  ok "routes/backups.rs defines chown_restored_tree, and it delegates to the shared handover that keeps .git root's"
 else
   bad "routes/backups.rs's chown_restored_tree is missing or no longer mentions .git — re-scope this pin"
 fi

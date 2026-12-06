@@ -386,6 +386,67 @@ pub fn hand_docroot_to_php(docroot: &str) -> std::io::Result<()> {
     std::os::unix::fs::chown(dir.proc_path(), Some(uid), Some(gid))
 }
 
+/// What [`hand_tree_except_git`] touches under `dir`: every entry except `.git`,
+/// and whether a `.git` is there to be locked down. Split out so the rule that
+/// matters (the app never receives `.git/config` or `.git/hooks`) is testable
+/// without being root.
+fn tree_handover_plan(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let children = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name() != std::ffi::OsStr::new(".git"))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    (children, dir.join(".git").exists())
+}
+
+/// Give a site tree the host's web identity (`www-data` on Debian/Ubuntu,
+/// `apache:nginx` on the RHEL family) and keep `.git` root's.
+///
+/// `.git/config` and `.git/hooks/` are read and executed as root by the next Git
+/// Deploy, so handing them to the application would let the application run
+/// code as root. Every route that copies or restores a whole site (backup
+/// restore, staging clone and sync, migration import, a node/python service
+/// start) needs exactly this, and each used to carry its own copy with
+/// `www-data:www-data` written in: on the RHEL family that user does not exist,
+/// `chown` failed, the result was discarded, and the site came back root-owned.
+///
+/// Blocking: call from async code through [`hand_tree_except_git_async`].
+pub fn hand_tree_except_git(dir: &str) {
+    let dir = Path::new(dir.trim_end_matches('/'));
+    let (u, g) = php_site_owner();
+    let owner = format!("{u}:{g}");
+    let (children, has_git) = tree_handover_plan(dir);
+    for child in children {
+        let out = crate::safe_cmd::safe_command_sync("chown")
+            .args(["-R", &owner, &child.to_string_lossy()])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!(
+                "Could not hand {} to {owner}: {}",
+                child.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!("Could not run chown for {}: {e}", child.display()),
+        }
+    }
+    if has_git {
+        let git = dir.join(".git").to_string_lossy().into_owned();
+        let _ = crate::safe_cmd::safe_command_sync("chown").args(["-R", "root:root", &git]).output();
+        let _ = crate::safe_cmd::safe_command_sync("chmod").args(["-R", "go-rwx", &git]).output();
+    }
+}
+
+/// [`hand_tree_except_git`] for async callers (recursive `chown` on a large site
+/// must not hold a runtime worker).
+pub async fn hand_tree_except_git_async(dir: &str) {
+    let dir = dir.to_string();
+    let _ = tokio::task::spawn_blocking(move || hand_tree_except_git(&dir)).await;
+}
+
 /// Label existing PHP/Laravel/WordPress writable subdirectories under
 /// `site_dir` with `httpd_sys_rw_content_t` when SELinux is active.
 ///
@@ -795,5 +856,30 @@ mod tests {
         assert_eq!(found, expected);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tree_handover_tests {
+    use super::tree_handover_plan;
+
+    #[test]
+    fn git_is_never_in_the_set_handed_to_the_app() {
+        let dir = std::env::temp_dir().join(format!("dockpanel-handover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join(".env"), "x").unwrap();
+        let (mut kids, has_git) = tree_handover_plan(&dir);
+        kids.sort();
+        assert!(has_git);
+        assert_eq!(kids, vec![dir.join(".env"), dir.join("public")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_empty_plan() {
+        let (kids, has_git) = tree_handover_plan(std::path::Path::new("/nonexistent/dockpanel-x"));
+        assert!(kids.is_empty() && !has_git);
     }
 }
