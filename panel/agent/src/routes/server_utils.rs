@@ -136,7 +136,10 @@ async fn file_upload(
 
     let path_str = full_path.path().to_string_lossy().to_string();
     tracing::info!("File uploaded: {} ({} bytes)", path_str, bytes.len());
-    Ok(Json(serde_json::json!({ "ok": true, "path": path_str, "size": bytes.len() })))
+    // The answer reaches the site's own (non-admin) owner through the panel, so it
+    // names the file relative to the site root, never the server's absolute path.
+    let relative = target_rel.trim_start_matches('/');
+    Ok(Json(serde_json::json!({ "ok": true, "path": relative, "size": bytes.len() })))
 }
 
 // ── SSH Key Management ──────────────────────────────────────────────────

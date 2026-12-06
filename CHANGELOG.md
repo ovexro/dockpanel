@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the site terminal did not open on the RHEL family, and an upload answered with the server's path
+
+- **Agent (`routes/terminal.rs`, `routes/security.rs`)**: a site terminal drops to the site's web user, but the forked child looked up the literal `www-data`. On the RHEL family (`apache`/`nginx`) that user does not exist, so every site shell exited at once without a word. The user is now resolved before the fork (a host without it answers "cannot open a site shell: …"), and the panic button's backstop `pkill` uses the same user.
+- **Agent (`routes/server_utils.rs`)**: the file-upload answer carried the absolute server path (`/var/www/<domain>/…`) to the site's own non-admin owner; it now carries the path relative to the site root. Nothing in the panel read the field.
+- Pin `tests/site-shell-web-user-pin-e2e.sh` (6 arms: fails on the old code). Zone 4 read so far: file manager (path confinement by descriptor, no symlink follow) and terminal (drop checked, `no_new_privs`) otherwise sound.
+
 ### Fixed — remote backups: S3 keys injected curl directives, prune deleted another site's archives, policies could name another admin's server
 
 - **Agent (`services/remote_backup.rs`)**: the S3 keys were written into curl's config file (`user = "KEY:SECRET"`) unchecked, in four copies (upload, test, list, delete). A newline in a key added directives: an `output = "<path>"` made curl, running as the agent's user, write a file at a path the caller chose. One `s3_credentials_file` now serves all four and refuses quotes, backslashes and control characters.

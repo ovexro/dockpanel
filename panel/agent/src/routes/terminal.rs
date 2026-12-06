@@ -190,7 +190,8 @@ async fn ws_handler(
 }
 
 /// Open a PTY pair and spawn a shell in the child side.
-/// If `site_domain` is Some, drop privileges to www-data for the site terminal.
+/// If `site_domain` is Some, drop privileges to the web user for the site
+/// terminal (`www-data` on Debian, `apache`/`nginx` on the RHEL family).
 fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) -> Result<(OwnedFd, u32), String> {
     // Open PTY master
     let master_fd = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
@@ -217,6 +218,22 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
         };
         libc::ioctl(master_fd.as_raw_fd(), libc::TIOCSWINSZ, &ws);
     }
+
+    // The identity a site shell drops to, resolved HERE, before the fork. It
+    // used to be the literal `www-data`, looked up in the child: on the RHEL
+    // family that user does not exist, so every site terminal exited at once
+    // with no message. Resolving in the parent also keeps the lookup out of
+    // the child, and a host without the web user refuses with a sentence.
+    let drop_to: Option<(std::ffi::CString, u32, u32)> = match site_domain {
+        Some(_) => {
+            let (uid, gid) = crate::safe_cmd::web_ids()
+                .map_err(|e| format!("cannot open a site shell: {e}"))?;
+            let name = std::ffi::CString::new(crate::safe_cmd::web_user_name())
+                .map_err(|_| "web user name".to_string())?;
+            Some((name, uid, gid))
+        }
+        None => None,
+    };
 
     // Fork
     let pid = unsafe { libc::fork() };
@@ -297,22 +314,19 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
             let cwd_cstr = std::ffi::CString::new(cwd).unwrap();
             libc::chdir(cwd_cstr.as_ptr());
 
-            // Drop privileges for site terminals (run as www-data instead of root)
-            if site_domain.is_some() {
-                let username = b"www-data\0".as_ptr() as *const libc::c_char;
-                let pw = libc::getpwnam(username);
-                if !pw.is_null() {
-                    let uid = (*pw).pw_uid;
-                    let gid = (*pw).pw_gid;
+            // Drop privileges for site terminals (run as the web user instead of root)
+            if let Some((web_name, uid, gid)) = drop_to.as_ref() {
+                let (uid, gid) = (*uid, *gid);
+                let username = web_name.as_ptr();
+                {
                     // EVERY ONE OF THESE MUST SUCCEED, and their results used to
                     // be discarded. `setuid` returns EAGAIN when the target uid
                     // is at RLIMIT_NPROC — reachable on a busy box, since
-                    // www-data also runs every PHP-FPM worker — and a discarded
+                    // the web user also runs every PHP-FPM worker — and a discarded
                     // failure falls straight through to the `execv` below and
                     // hands the SITE'S OWNER a root shell in their own webroot.
-                    // The `_exit(1)` in the else-arm already states the
-                    // invariant ("abort rather than run as root"); these checks
-                    // are what actually enforce it.
+                    // The privilege drop is all-or-nothing: abort rather than
+                    // run as root.
                     //
                     // `write(2, …)` is async-signal-safe, so the user is told
                     // why the shell refused to open instead of seeing it vanish.
@@ -346,8 +360,7 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
                     libc::setenv(k_home.as_ptr(), v_home.as_ptr(), 1);
 
                     let k_user = std::ffi::CString::new("USER").unwrap();
-                    let v_user = std::ffi::CString::new("www-data").unwrap();
-                    libc::setenv(k_user.as_ptr(), v_user.as_ptr(), 1);
+                    libc::setenv(k_user.as_ptr(), username, 1);
 
                     // Restricted PATH: only standard user bins, no sbin
                     let k_path = std::ffi::CString::new("PATH").unwrap();
@@ -356,9 +369,6 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
 
                     // Restrict umask so created files aren't world-readable
                     libc::umask(0o077);
-                } else {
-                    // www-data user not found — abort rather than run as root
-                    libc::_exit(1);
                 }
             } else {
                 // Server terminal — keep root

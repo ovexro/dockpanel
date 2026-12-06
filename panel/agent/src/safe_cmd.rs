@@ -39,7 +39,7 @@ pub fn web_user_name() -> &'static str {
     crate::services::host_env::php_site_owner().0
 }
 
-fn web_ids() -> std::io::Result<(u32, u32)> {
+pub(crate) fn web_ids() -> std::io::Result<(u32, u32)> {
     let name = std::ffi::CString::new(web_user_name()).expect("constant without NUL");
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 16 * 1024];

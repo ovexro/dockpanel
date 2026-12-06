@@ -225,10 +225,10 @@ async fn kill_terminals() -> Json<serde_json::Value> {
     }
 
     // Backstop for anything spawned inside a site shell that outlived its
-    // parent. Deliberately still scoped to bash: widening it to every www-data
+    // parent. Deliberately still scoped to bash: widening it to every web-user
     // process would take PHP-FPM down with it.
     let _ = safe_command("pkill")
-        .args(["-u", "www-data", "-f", "bash"])
+        .args(["-u", crate::safe_cmd::web_user_name(), "-f", "bash"])
         .output().await;
 
     // Every registered shell is gone, so the slot count is zero by fact rather
