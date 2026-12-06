@@ -701,6 +701,161 @@ fn rpm_service_name(debian_unit: &str) -> &str {
     }
 }
 
+/// Three-state package availability probe result.
+///
+/// A failed or unpopulated metadata query must return [`PackageAvailability::Unknown`]
+/// rather than [`PackageAvailability::NotAvailable`] so the UI never claims a package
+/// does not exist when the host merely failed to reach its repositories or has an
+/// empty apt cache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackageAvailability {
+    Available,
+    NotAvailable,
+    Unknown,
+}
+
+/// True when `/var/lib/apt/lists` contains at least one downloaded repository
+/// index file (ignoring `lock`, `partial`, and `auxfiles`).
+fn apt_lists_populated_in(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name != "lock"
+            && name != "partial"
+            && name != "auxfiles"
+            && e.file_type().map(|t| t.is_file()).unwrap_or(false)
+    })
+}
+
+/// Pure output-to-state classifier for `apt-cache policy <pkg>`.
+///
+/// `stdout` is `None` when `apt-cache` failed to run, exited non-zero, or timed out.
+pub(crate) fn parse_apt_policy_availability(
+    stdout: Option<&str>,
+    apt_lists_populated: bool,
+) -> PackageAvailability {
+    let Some(stdout) = stdout else {
+        return PackageAvailability::Unknown;
+    };
+    for line in stdout.lines() {
+        if let Some(cand) = line.trim().strip_prefix("Candidate:") {
+            let cand = cand.trim();
+            if !cand.is_empty() && cand != "(none)" {
+                return PackageAvailability::Available;
+            }
+            return if apt_lists_populated {
+                PackageAvailability::NotAvailable
+            } else {
+                PackageAvailability::Unknown
+            };
+        }
+    }
+    // `apt-cache policy <unknown>` exits 0 with empty stdout both when the
+    // package truly does not exist in populated indices AND when
+    // `/var/lib/apt/lists` is empty (fresh container). Only treat empty output
+    // as NotAvailable when repository lists are actually populated on disk.
+    if apt_lists_populated {
+        PackageAvailability::NotAvailable
+    } else {
+        PackageAvailability::Unknown
+    }
+}
+
+/// Pure output-to-state classifier for `dnf -q repoquery --whatprovides <pkg>`.
+pub(crate) fn parse_dnf_repoquery_availability(
+    status_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> PackageAvailability {
+    let err_lower = stderr.to_ascii_lowercase();
+    let has_repo_error = err_lower.contains("failed to download metadata")
+        || err_lower.contains("cannot download")
+        || err_lower.contains("mirrorlist")
+        || err_lower.contains("no enabled repositories")
+        || err_lower.contains("could not resolve")
+        || err_lower.contains("timed out")
+        || err_lower.contains("curl error")
+        || err_lower.contains("error:");
+    if has_repo_error {
+        return PackageAvailability::Unknown;
+    }
+    match status_code {
+        Some(0) => {
+            if !stdout.trim().is_empty() {
+                PackageAvailability::Available
+            } else {
+                PackageAvailability::NotAvailable
+            }
+        }
+        _ => PackageAvailability::Unknown,
+    }
+}
+
+/// True when EPEL appears to be configured on this RPM host (`epel-release`
+/// installed or an `/etc/yum.repos.d/epel*.repo` file present).
+pub async fn epel_repo_present() -> bool {
+    if is_installed("epel-release").await {
+        return true;
+    }
+    std::fs::read_dir("/etc/yum.repos.d")
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with("epel") && n.ends_with(".repo")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Three-state availability probe bounded by `timeout`.
+///
+/// Unlike [`available`] (which collapses errors to `false`), this distinguishes
+/// a confirmed absence from a timeout, offline repo, or empty apt cache.
+pub async fn check_availability(package: &str, timeout: Duration) -> PackageAvailability {
+    match installer().await {
+        Some(Installer::AptGet) => {
+            let mut captured: Option<String> = None;
+            let ok = tokio::time::timeout(
+                timeout,
+                run_ok("apt-cache", &["policy", package], |out| {
+                    captured = Some(out.to_string());
+                    true
+                }),
+            )
+            .await
+            .unwrap_or(false);
+            let populated = apt_lists_populated_in(std::path::Path::new("/var/lib/apt/lists"));
+            parse_apt_policy_availability(if ok { captured.as_deref() } else { None }, populated)
+        }
+        Some(Installer::Dnf) | Some(Installer::Yum) => {
+            if is_installed(package).await {
+                return PackageAvailability::Available;
+            }
+            let bin = installer().await.map(Installer::bin).unwrap_or("dnf");
+            let name = resolve_rpm_name(package).await;
+            match tokio::time::timeout(
+                timeout,
+                dnf_query(bin, &["-q", "repoquery", "--whatprovides", name]),
+            )
+            .await
+            {
+                Ok(Ok(out)) => parse_dnf_repoquery_availability(
+                    out.status.code(),
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                ),
+                _ => PackageAvailability::Unknown,
+            }
+        }
+        None => PackageAvailability::Unknown,
+    }
+}
+
 /// True when `package` has an installation candidate on this box.
 ///
 /// Lesson #73 was learned on apt: one uninstallable name fails the ENTIRE
@@ -1368,7 +1523,73 @@ mod tests {
 
     /// The WAF installer passes two package names; only one of them was mapped.
     #[test]
-    fn maps_every_spelling_of_the_nginx_modsecurity_module() {
+    fn parse_dnf_repoquery_distinguishes_available_unavailable_and_metadata_error() {
+        assert_eq!(
+            parse_dnf_repoquery_availability(
+                Some(0),
+                "nginx-mod-modsecurity-0:1.0.3-4.el9.x86_64\n",
+                "",
+            ),
+            PackageAvailability::Available
+        );
+        assert_eq!(
+            parse_dnf_repoquery_availability(Some(0), "", ""),
+            PackageAvailability::NotAvailable
+        );
+        assert_eq!(
+            parse_dnf_repoquery_availability(
+                Some(1),
+                "",
+                "Error: Failed to download metadata for repo 'epel': Cannot prepare internal mirrorlist",
+            ),
+            PackageAvailability::Unknown
+        );
+        assert_eq!(
+            parse_dnf_repoquery_availability(
+                Some(0),
+                "",
+                "Failed to download metadata for repo 'appstream'",
+            ),
+            PackageAvailability::Unknown
+        );
+        assert_eq!(
+            parse_dnf_repoquery_availability(None, "", ""),
+            PackageAvailability::Unknown
+        );
+    }
+
+    #[test]
+    fn parse_apt_policy_distinguishes_available_unavailable_and_empty_lists() {
+        let found = "libnginx-mod-http-modsecurity:\n  Installed: (none)\n  Candidate: 1.0.3-1+b1\n";
+        assert_eq!(
+            parse_apt_policy_availability(Some(found), true),
+            PackageAvailability::Available
+        );
+        let none_cand = "libnginx-mod-http-modsecurity:\n  Installed: (none)\n  Candidate: (none)\n";
+        assert_eq!(
+            parse_apt_policy_availability(Some(none_cand), true),
+            PackageAvailability::NotAvailable
+        );
+        assert_eq!(
+            parse_apt_policy_availability(Some(""), false),
+            PackageAvailability::Unknown
+        );
+        assert_eq!(
+            parse_apt_policy_availability(Some(none_cand), false),
+            PackageAvailability::Unknown
+        );
+        assert_eq!(
+            parse_apt_policy_availability(Some(""), true),
+            PackageAvailability::NotAvailable
+        );
+        assert_eq!(
+            parse_apt_policy_availability(None, true),
+            PackageAvailability::Unknown
+        );
+    }
+
+    #[test]
+        fn maps_every_spelling_of_the_nginx_modsecurity_module() {
         for p in [
             "libmodsecurity3",
             "libmodsecurity3t64",
