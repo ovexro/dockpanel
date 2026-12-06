@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — hide Nginx and PHP version headers by default
+
+- **Single-writer agent hardening (`services/nginx.rs`, `routes/php.rs`, `routes/service_installer.rs`, `main.rs`).** At startup, `dockpanel-agent` writes `/etc/nginx/conf.d/00-dockpanel-hardening.conf` (`server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, `proxy_hide_header X-Powered-By;`, validated with `nginx -t` and rolled back if an operator's `nginx.conf` already declares `server_tokens`) and `99-dockpanel-security.ini` (`expose_php = Off`) via `host_env::write_php_ini_dropin` (also triggered on PHP installs). Per-vhost site, webmail, panel frontend, and website Nginx configs also suppress version headers. Documented in `docs/guides/security-hardening.md`. Pin: `tests/nginx-php-version-hardening-pin-e2e.sh`.
+
 ### Fixed — tri-state WAF (ModSecurity) availability reporting and UI gating
 
 - **Agent (`panel/agent/src/services/pkg.rs`, `routes/service_installer.rs`)**: added a tri-state `pkg::check_availability` (`Available` / `NotAvailable` / `Unknown`) backed by pure parsers (`parse_dnf_repoquery_availability`, `parse_apt_policy_availability`) and a short-timeout (`8 s`) cached probe in `GET /services/install-status` (`5 min` TTL for definite results, `30 s` for `Unknown`, invalidated on install/uninstall). Metadata/network errors and empty `/var/lib/apt/lists` return `Unknown` (`available: null`) instead of claiming the package does not exist; RPM messages note EPEL availability on EL9 vs. absence on EL10; `POST /services/install/waf` returns HTTP `501` only on confirmed `NotAvailable`.

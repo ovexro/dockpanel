@@ -404,8 +404,8 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-sixty-two suites, **4877 assertions**, all green at the current commit:
-survivable. One-hundred-fifty-six suites, **4802 assertions**, all green at the current commit:
+survivable. One-hundred-sixty-three suites, **4885 assertions**, all green at the current commit:
+survivable. One-hundred-sixty-three suites, **4885 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -571,6 +571,7 @@ survivable. One-hundred-fifty-six suites, **4802 assertions**, all green at the 
 | `el10-selinux-agent-docker-pin-e2e.sh` | 9 |
 | `el10-php-ownership-acl-pin-e2e.sh` | 8 |
 | `waf-availability-and-ui-gating-pin-e2e.sh` | 10 |
+| `nginx-php-version-hardening-pin-e2e.sh` | 8 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

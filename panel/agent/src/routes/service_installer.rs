@@ -250,6 +250,8 @@ async fn install_php() -> Result<Json<serde_json::Value>, ApiErr> {
         }
     }
 
+    crate::routes::php::write_php_security_ini().await;
+
     let unit = pkg::service_name(&format!("php{version}-fpm")).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", &unit]).output()).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["restart", &unit]).output()).await;

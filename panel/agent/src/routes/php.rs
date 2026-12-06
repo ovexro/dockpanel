@@ -201,6 +201,22 @@ pub(crate) async fn ensure_fpm_nginx_acl(www_conf_path: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Write `99-dockpanel-security.ini` (`expose_php = Off`) across every real PHP
+/// configuration directory on this host via the shared unsandboxed helper in
+/// `services::host_env`.
+///
+/// The agent is the sole writer for this drop-in (called once at startup and
+/// after every PHP install) so shell installers never drift from the agent.
+pub(crate) async fn write_php_security_ini() {
+    crate::services::host_env::write_php_ini_dropin(
+        "99-dockpanel-security.ini",
+        "; Managed by DockPanel — suppress X-Powered-By PHP version header
+expose_php = Off
+",
+    )
+    .await;
+}
+
 /// Install a PHP version from the distro's own RPM repositories (selecting a
 /// module stream on EL9, or installing directly on non-modular EL10/Fedora).
 async fn install_version_rpm(
@@ -247,6 +263,8 @@ async fn install_version_rpm(
     }
 
     ensure_fpm_nginx_acl("/etc/php-fpm.d/www.conf").await.map_err(fail)?;
+
+    write_php_security_ini().await;
 
     let unit = pkg::php_fpm_unit_for(version).await;
     let _ = safe_command("systemctl").args(["enable", &unit]).output().await;
@@ -321,6 +339,8 @@ async fn install_version_remi(
     ensure_fpm_nginx_acl(&format!("/etc/opt/remi/{prefix}/php-fpm.d/www.conf"))
         .await
         .map_err(fail)?;
+
+    write_php_security_ini().await;
 
     let _ = safe_command("systemctl")
         .args(["enable", &unit])
@@ -604,6 +624,8 @@ async fn install_version(
             }),
         ));
     }
+
+    write_php_security_ini().await;
 
     // Enable and start FPM service
     start_fpm(version).await;

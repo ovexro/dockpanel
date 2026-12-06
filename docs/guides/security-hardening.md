@@ -433,3 +433,10 @@ Terminal commands matching dangerous patterns (useradd, chpasswd, su, curl|bash,
 ### Panel Database Auto-Backup
 
 DockPanel's own PostgreSQL database is automatically backed up daily to `/var/backups/dockpanel/` with 7-day retention. Enable/disable in **Settings** > **Account** > **Security Hardening**.
+
+## Server & PHP Version Header Hardening
+
+At startup, `dockpanel-agent` acts as the single writer for two version-disclosure hardening drop-ins:
+
+- **Nginx (`/etc/nginx/conf.d/00-dockpanel-hardening.conf`):** sets `server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, and `proxy_hide_header X-Powered-By;` at the `http` level, validated with `nginx -t` before reloading. If your `/etc/nginx/nginx.conf` already declares `server_tokens` in the `http` block, `nginx -t` reports a duplicate directive and the agent safely rolls back the global drop-in (logging a warning); per-vhost `server_tokens off;` directives in DockPanel's site templates remain active as a fallback.
+- **PHP (`99-dockpanel-security.ini`):** sets `expose_php = Off` across discovered Debian (`/etc/php/*`), system RPM (`/etc/php.d`), and Remi SCL (`/etc/opt/remi/php*/php.d`) directories on agent startup and after PHP installs.
