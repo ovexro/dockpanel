@@ -47,7 +47,7 @@ Check history is kept for 24 hours and then purged automatically.
 
 ### Maintenance Windows
 
-When a maintenance window is active for a user, their uptime monitors are skipped and the alert engine stops paging them. CPU, memory, disk, disk forecast, memory leak, server offline, service health, SSL expiry, GPU and container alerts are all held for the duration.
+When a maintenance window is active for a user, their uptime monitors are skipped and the alert engine stops paging them. CPU, memory, disk, disk forecast, memory leak, server offline, service health, SSL expiry, GPU and container alerts are all held for the duration. That includes the re-paging of an alert that was already firing when the window opened: it resumes on its normal cadence after the window closes.
 
 Nothing is lost by holding them. Each describes a standing condition that is re-evaluated every 60 seconds, so anything still true when the window closes fires on the next check. The window is applied before any alert state is recorded, precisely so that a held alert is deferred rather than marked as already sent.
 
@@ -59,6 +59,7 @@ Alerts that report a **one-off event** are deliberately not suppressed, because 
 2. Copy the unique URL: `POST /api/heartbeat/{monitor_id}/{token}`
 3. Add a cron job or scheduled task in your application to ping this URL
 4. If the expected interval passes without a ping, the monitor goes down
+5. The next ping brings it back up and sends a "back up" notice
 
 No authentication is required for heartbeat pings.
 

@@ -432,6 +432,35 @@ async fn check_heartbeat(monitor: &MonitorRow, pool: &PgPool) {
     }
 }
 
+/// A heartbeat monitor that was down received its ping: tell the owner it is
+/// back, the way `check_monitor` does for every other monitor type.
+///
+/// `check_heartbeat` raises "heartbeat missed" through `send_alerts`, but the
+/// ping route (the only place a heartbeat recovers) resolved the incident and
+/// said nothing, so a missed beat paged on every channel and the recovery never
+/// reached any of them.
+pub async fn heartbeat_recovered(pool: &PgPool, monitor_id: uuid::Uuid) {
+    let monitor: Option<MonitorRow> = sqlx::query_as(
+        "SELECT id, user_id, site_id, url, name, status, alert_email, alert_slack_url, alert_discord_url, \
+         monitor_type, port, keyword, keyword_must_contain, check_interval, last_checked_at, custom_headers \
+         FROM monitors WHERE id = $1",
+    )
+    .bind(monitor_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(monitor) = monitor else { return };
+    tracing::info!("Monitor {} ({}) heartbeat received, back UP", monitor.name, monitor.url);
+    send_alerts(
+        pool,
+        &monitor,
+        &format!("{} is back up (heartbeat received)", monitor.name),
+        "info",
+    )
+    .await;
+}
+
 /// Describe a failed HTTP check without republishing the monitor's own URL.
 ///
 /// `reqwest::Error`'s `Display` ends with ` for url ({url})` whenever the URL is

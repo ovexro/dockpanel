@@ -380,7 +380,10 @@ pub async fn update(
          keyword = COALESCE($11, keyword), \
          keyword_must_contain = COALESCE($12, keyword_must_contain), \
          custom_headers = COALESCE($13, custom_headers), \
-         heartbeat_token = COALESCE(heartbeat_token, $14) \
+         heartbeat_token = COALESCE(heartbeat_token, $14), \
+         last_checked_at = CASE \
+             WHEN COALESCE($9, monitor_type) = 'heartbeat' AND enabled = FALSE AND $5 IS TRUE \
+             THEN NOW() ELSE last_checked_at END \
          WHERE id = $1 RETURNING *",
     )
     .bind(id)
@@ -402,9 +405,41 @@ pub async fn update(
     .await
     .map_err(|e| internal_error("update monitors", e))?;
 
+    // Switched off: it will not run the fast check that resolves a slow alert.
+    if body.enabled == Some(false) {
+        resolve_slow_response_alert(&state.db, claims.sub, id).await?;
+    }
+
     decrypt_monitor_alert_urls(&mut monitor, &state.config.jwt_secret);
 
     Ok(Json(monitor))
+}
+
+/// Close the slow-response alert a monitor left firing.
+///
+/// `uptime.rs` raises it keyed on the monitor's id and resolves it from the
+/// monitor's next fast check. A monitor that is deleted or switched off never
+/// runs that check again, so the row stayed `firing` for good: it kept the
+/// Dashboard count up and `check_escalations` kept paging on-call about a
+/// monitor that no longer exists. Resolved by a plain UPDATE (no "resolved"
+/// message: nothing recovered, the subject was removed); the database trigger
+/// that follows an alert closes any incident that alert opened.
+async fn resolve_slow_response_alert(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    monitor_id: Uuid,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE alerts SET status = 'resolved', resolved_at = NOW() \
+         WHERE alert_type = 'slow_response' AND status = 'firing' \
+           AND user_id = $1 AND state_key = $2",
+    )
+    .bind(user_id)
+    .bind(monitor_id.to_string())
+    .execute(db)
+    .await
+    .map_err(|e| internal_error("resolve slow_response alert", e))?;
+    Ok(())
 }
 
 /// DELETE /api/monitors/{id} — Delete a monitor.
@@ -423,6 +458,8 @@ pub async fn remove(
     if result.rows_affected() == 0 {
         return Err(err(StatusCode::NOT_FOUND, "Monitor not found"));
     }
+
+    resolve_slow_response_alert(&state.db, claims.sub, id).await?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1274,13 +1311,29 @@ pub async fn heartbeat(
     sqlx::query("INSERT INTO monitor_checks (monitor_id, status_code, response_time, checked_at) VALUES ($1, 200, 0, NOW())")
         .bind(monitor_id).execute(&state.db).await.ok();
 
-    // Update monitor status to up
-    sqlx::query("UPDATE monitors SET status = 'up', last_checked_at = NOW(), last_response_time = 0, last_status_code = 200 WHERE id = $1")
-        .bind(monitor_id).execute(&state.db).await.ok();
+    // Update monitor status to up, and learn what it was. The row lock makes
+    // "was down, now up" true for exactly one of two simultaneous pings, so the
+    // recovery notice below is sent once.
+    let previous: Option<String> = sqlx::query_scalar(
+        "WITH old AS (SELECT status FROM monitors WHERE id = $1 FOR UPDATE) \
+         UPDATE monitors m SET status = 'up', last_checked_at = NOW(), last_response_time = 0, last_status_code = 200 \
+         FROM old WHERE m.id = $1 RETURNING old.status",
+    )
+    .bind(monitor_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
 
     // Resolve any open incidents
     sqlx::query("UPDATE incidents SET resolved_at = NOW() WHERE monitor_id = $1 AND resolved_at IS NULL")
         .bind(monitor_id).execute(&state.db).await.ok();
+
+    // A missed beat pages ("heartbeat missed"); the beat that ends it must say so,
+    // as the other monitor types do when they come back up.
+    if previous.as_deref() == Some("down") {
+        crate::services::uptime::heartbeat_recovered(&state.db, monitor_id).await;
+    }
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

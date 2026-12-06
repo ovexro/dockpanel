@@ -69,7 +69,7 @@ pub async fn run(pool: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sy
                 }
 
                 // GAP 9: Escalate unacknowledged firing alerts older than 15 minutes
-                check_escalations(&pool).await;
+                check_escalations(&pool, &maint).await;
 
                 // Purge old resolved alerts (keep 30 days) — every hour
                 if tick_count % 60 == 0 {
@@ -130,6 +130,20 @@ async fn maintenance_users(pool: &PgPool) -> HashSet<Uuid> {
 }
 
 // ─── Alert Fire with Retry ──────────────────────────────────────────────
+
+/// Alert types that report a one-off event (a run that failed, a scan that
+/// found something) rather than a standing condition. A maintenance window
+/// does not hold them (see `maintenance_users`), so it must not hold their
+/// escalation either. Every other type is a standing condition.
+const ONE_OFF_ALERT_TYPES: &[&str] = &[
+    "backup_failure",
+    "backup_verification_failed",
+    "cron_failure",
+    "security",
+    "image_scan",
+    "wp_vuln_scan",
+    "ssl_renewal_failure",
+];
 
 /// Fire an alert with retry (2 attempts, 3s delay between).
 ///
@@ -2119,7 +2133,17 @@ fn escalation_decision(
 ///   documentation has always promised a repeating cadence for every alert;
 ///   this is the path that makes that true rather than the sentence that
 ///   explained it away.
-async fn check_escalations(pool: &PgPool) {
+///
+/// `maint` is the set of users inside a maintenance window right now. The
+/// documented contract of that window is that the alert engine stops paging
+/// them, but this sweep read `alerts` alone, so an alert that was already
+/// firing when the window opened kept being re-paged every 30 minutes (or by
+/// its policy ladder) straight through it. Rows of a standing condition are
+/// left out of the SELECT while their owner is in a window, so they neither
+/// page nor crowd the bounded sweep, and nothing is stamped: the first tick
+/// after the window closes pages them on the normal cadence. One-off event
+/// types (`ONE_OFF_ALERT_TYPES`) keep escalating, as the docs promise.
+async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
     #[derive(sqlx::FromRow)]
     struct EscalationRow {
         id: Uuid,
@@ -2155,10 +2179,13 @@ async fn check_escalations(pool: &PgPool) {
          FROM alerts \
          WHERE status = 'firing' AND acknowledged_at IS NULL \
            AND created_at > NOW() - INTERVAL '7 days' \
+           AND NOT (user_id = ANY($2) AND alert_type <> ALL($3)) \
          ORDER BY COALESCE(escalated_at, created_at) ASC \
          LIMIT $1",
     )
     .bind(ESCALATION_SWEEP_LIMIT)
+    .bind(maint.iter().copied().collect::<Vec<Uuid>>())
+    .bind(ONE_OFF_ALERT_TYPES)
     .fetch_all(pool)
     .await
     {
@@ -2421,6 +2448,21 @@ mod tests {
     /// one-step chain is exhausted from the first sweep. This used to be
     /// terminal for ever: the operator got the page that fired the alert and
     /// then silence, on a firing critical, for having built a policy at all.
+    /// Every one-off type must be a real alert type, or the list silently stops
+    /// protecting what it names.
+    #[test]
+    fn one_off_types_are_all_suppressible_alert_types() {
+        for t in ONE_OFF_ALERT_TYPES {
+            assert!(
+                notifications::SUPPRESSIBLE_ALERT_TYPES.contains(t),
+                "{t} is not an alert type"
+            );
+        }
+        // A standing condition is not one-off.
+        assert!(!ONE_OFF_ALERT_TYPES.contains(&"cpu"));
+        assert!(!ONE_OFF_ALERT_TYPES.contains(&"offline"));
+    }
+
     #[test]
     fn a_spent_chain_keeps_paging_instead_of_falling_silent() {
         // One step, never paged since, an hour old and unacknowledged.

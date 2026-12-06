@@ -379,11 +379,14 @@ if EG=$(subj "$ENGINE"); then
     B=$(fnbody "$EG" "$fn")
     if grep -q 'maint\.contains(' <<< "$B"; then GUARDED="$GUARDED $fn"; else UNGUARDED="$UNGUARDED $fn"; fi
   done
+  # Six signatures: the five checks above plus `check_escalations`, which holds
+  # re-paging of a standing condition through the window in its SELECT (the
+  # `user_id = ANY($2)` filter, pinned by monitor-alert-lifecycle-pin-e2e.sh).
   NTAKE=$(grep -c 'maint: &HashSet<Uuid>' <<< "$EG")
-  if [ "$NTAKE" -eq 5 ]; then
-    ok "F2 all five pool-driven checks take the open-window set"
+  if [ "$NTAKE" -eq 6 ]; then
+    ok "F2 all five pool-driven checks and the escalation sweep take the open-window set"
   else
-    bad "F2 all five pool-driven checks take the open-window set — found $NTAKE"
+    bad "F2 all five pool-driven checks and the escalation sweep take the open-window set — found $NTAKE"
   fi
   if [ -z "$UNGUARDED" ]; then
     ok "F3 each of them SKIPS on it:$GUARDED"

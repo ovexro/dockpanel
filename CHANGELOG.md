@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — four alerts that outlived, or missed, their cause
+
+- **Backend (`services/alert_engine.rs`)**: a maintenance window did not stop the escalation sweep. An alert already firing when the window opened was re-paged through it (every 30 minutes, or by its policy ladder), against the documented "the alert engine stops paging them". The sweep now leaves out a user in a window, except the one-off event types (backup, cron, security, image scan, WordPress scan, SSL renewal failure), which the docs say still arrive. Nothing is stamped, so held alerts page on the first tick after the window.
+- **Backend (`routes/monitors.rs`)**: deleting a monitor, or switching it off, while its slow-response alert was firing left that alert firing for good (Dashboard count, escalation paging about a monitor that no longer exists). It is now resolved with the monitor.
+- **Backend (`routes/monitors.rs`, `services/uptime.rs`)**: re-enabling a paused heartbeat monitor judged it by its old last ping and raised "heartbeat missed" at once; its silence clock now restarts. A heartbeat that was down and is pinged again now sends the "back up" notice (the miss paged on every channel; the recovery reached none).
+- Pin `tests/monitor-alert-lifecycle-pin-e2e.sh` (15 arms fail on the old code); the SQL was run against Postgres 16.
+
 ### Fixed — a status-page incident stayed "investigating" after the outage was over
 
 - **Backend (migration `20261206000004_incident_origin_links.sql`, `services/uptime.rs`, `services/alert_engine.rs`)**: two ways to leave the public status page announcing an outage that had ended. A monitor's incident was closed by matching the title "<name> is down", so renaming the monitor while it was down (or deleting it) orphaned the incident for good. An incident opened from an alert (server offline, container or service down, any critical alert) was never closed when the alert resolved, because `resolve_alert` writes only to `alerts`. An auto-incident now records the monitor or alert that opened it; the monitor's recovery matches on that id, and database triggers close it (with a timeline entry) when its alert resolves from any path or its monitor is removed. Open monitor incidents are linked by the migration. Manually created incidents are never touched.
