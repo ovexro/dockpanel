@@ -517,16 +517,32 @@ pub fn create_new_file(target: &SitePath, bytes: &[u8], owner: (u32, u32)) -> io
     Ok(true)
 }
 
-/// Write an uploaded file in place (an existing file keeps its owner and mode).
+/// Write an uploaded file. An existing file is rewritten in place and keeps its
+/// owner and mode; a file that is not there yet is created for the web user, like
+/// every other file the panel puts in a site, so the site's own code can replace it.
 pub async fn upload_file(target: &SitePath, bytes: &[u8]) -> Result<(), String> {
     let (dir, leaf) = target
         .open_parent(true)
         .map_err(|e| format!("Failed to create directory: {e}"))?;
-    let file = open_regular(
-        OpenOptions::new().write(true).create(true).truncate(true),
-        &at(&dir, leaf),
-    )
-    .map_err(|e| format!("Failed to write file: {e}"))?;
+    let path = at(&dir, leaf);
+    // `O_EXCL` first: it refuses a symlink in the way and tells a new file from an
+    // existing one without a check-then-open race.
+    let file = match OpenOptions::new().write(true).create_new(true).mode(0o644).open(&path) {
+        Ok(f) => {
+            if let Some((uid, gid)) = web_user() {
+                // Best effort: a refused chown leaves the file as it always was.
+                if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
+                    tracing::warn!("upload: could not hand {} to the web user: {}", path.display(), io::Error::last_os_error());
+                }
+            }
+            f
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            open_regular(OpenOptions::new().write(true).truncate(true), &path)
+                .map_err(|e| format!("Failed to write file: {e}"))?
+        }
+        Err(e) => return Err(format!("Failed to write file: {e}")),
+    };
     let mut file = fs::File::from_std(file);
     use tokio::io::AsyncWriteExt;
     file.write_all(bytes)
@@ -885,6 +901,23 @@ mod tests {
         std::fs::write(site.join("d/log"), (1..=50).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
         let tail = tail_lines(&SitePath::new(&site, "d/log").unwrap(), 3).await.unwrap().unwrap();
         assert_eq!(tail, "line 48\nline 49\nline 50");
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    // A new upload is created; an existing file is rewritten in place (same inode, same mode).
+    #[tokio::test]
+    async fn upload_creates_new_and_rewrites_existing_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let (top, site, _) = race_fixture();
+        let pin = |p: &str| SitePath::new(&site, p).unwrap();
+        upload_file(&pin("d/fresh"), b"one").await.unwrap();
+        assert_eq!(std::fs::read(site.join("d/fresh")).unwrap(), b"one");
+        std::fs::set_permissions(site.join("d/fresh"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let ino = std::fs::metadata(site.join("d/fresh")).unwrap().ino();
+        upload_file(&pin("d/fresh"), b"22").await.unwrap();
+        let m = std::fs::metadata(site.join("d/fresh")).unwrap();
+        assert_eq!(std::fs::read(site.join("d/fresh")).unwrap(), b"22");
+        assert_eq!((m.ino(), m.mode() & 0o7777), (ino, 0o600));
         std::fs::remove_dir_all(&top).ok();
     }
 
