@@ -1299,9 +1299,11 @@ pub async fn dns_changelog(
     let entries: Vec<(String, String, Option<String>, chrono::DateTime<chrono::Utc>)> =
         sqlx::query_as(
             "SELECT action, COALESCE(user_email, ''), details, created_at FROM activity_logs \
-             WHERE action LIKE 'dns.%' AND target_name = $1 ORDER BY created_at DESC LIMIT 50",
+             WHERE action LIKE 'dns.%' AND target_name = $1 AND user_id = $2 \
+             ORDER BY created_at DESC LIMIT 50",
         )
         .bind(&zone.domain)
+        .bind(claims.sub)
         .fetch_all(&state.db)
         .await
         .map_err(|e| internal_error("dns changelog", e))?;
