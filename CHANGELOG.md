@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - **RPM `/etc/pdns/pdns.conf` path, sandbox heal & SELinux (`dockpanel-agent.service`, `services/agent_unit.rs`, `routes/service_installer.rs`).** Maps PowerDNS config writes by package-manager family (`/etc/pdns` on RPM, `/etc/powerdns` on Debian/Ubuntu — never by probing directory existence), adds optional `-/etc/pdns` to `ReadWritePaths` (and updates `heal_agent_unit()` to skip `EROFS` on missing optional `-`-prefixed paths so already-hardened fleet agents swap in the updated unit cleanly), restores SELinux context on `pdns.conf`, labels `/var/lib/powerdns` (`pdns_var_lib_t`, fallback `named_cache_t`, logging a warning if all types fail and best-effort installing `policycoreutils-python-utils` when `semanage` is absent on SELinux hosts), probes RPM PostgreSQL schema doc paths, and cleans both config paths on uninstall. Pin: `tests/el10-powerdns-rpm-pin-e2e.sh`.
 
+### Security — hide Nginx and PHP version headers by default
+
+- **Single-writer agent hardening (`services/nginx.rs`, `routes/php.rs`, `routes/service_installer.rs`, `main.rs`).** At startup, `dockpanel-agent` writes `/etc/nginx/conf.d/00-dockpanel-hardening.conf` (`server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, `proxy_hide_header X-Powered-By;`, validated with `nginx -t` and rolled back if an operator's `nginx.conf` already declares `server_tokens`) and `99-dockpanel-security.ini` (`expose_php = Off`) via `host_env::write_php_ini_dropin` (also triggered on PHP installs). Per-vhost site, webmail, panel frontend, and website Nginx configs also suppress version headers. Documented in `docs/guides/security-hardening.md`. Pin: `tests/nginx-php-version-hardening-pin-e2e.sh`.
+
 ## [2.249.0]
 
 ### Fixed — alerts left firing after their subject went away

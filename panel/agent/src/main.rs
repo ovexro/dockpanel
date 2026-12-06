@@ -99,6 +99,12 @@ async fn main() {
     // finish before the agent starts serving vhost writes of its own.
     services::nginx::retrofit_static_denies().await;
 
+    // Single-writer version-disclosure hardening: ensure the global nginx
+    // drop-in and PHP expose_php = Off ini exist at startup (covering
+    // panel hosts, remote fleet members, and manually installed PHP versions).
+    services::nginx::ensure_hardening_conf().await;
+    routes::php::write_php_security_ini().await;
+
     // Load auth token: prefer AGENT_TOKEN env var, then file, then generate new
     let token_path = format!("{CONFIG_DIR}/agent.token");
     let token = if let Ok(env_token) = std::env::var("AGENT_TOKEN") {

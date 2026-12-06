@@ -586,6 +586,7 @@ survivable. One-hundred-seventy-six suites, **4976 assertions**, all green at th
 | `reseller-user-slot-release-pin-e2e.sh` | 4 |
 | `mail-dnsbl-refusal-pin-e2e.sh` | 5 |
 | `el10-powerdns-rpm-pin-e2e.sh` | 8 |
+| `nginx-php-version-hardening-pin-e2e.sh` | 8 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
