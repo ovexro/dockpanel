@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.250.0]
+
 ### Fixed — error text of user/group/label commands was lost on SELinux-enforcing hosts; mail install no longer duplicates `mydestination`
 
 - **Command output no longer lost on RHEL-family hosts (`safe_cmd.rs`).** `useradd`, `usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`, `restorecon`, `setfiles` and `semanage` change SELinux domain when started, and were then denied writing the capture file PID1 opens for the transient unit: two AVC denials per call and an empty stdout/stderr (the exit code survived, so only the message, e.g. "user already exists", was lost). Those binaries now write into pipes made by the unit's own shell, which a domain transition may always use. Everything else keeps the plain file capture, so `apt`/`dnf` can never wait on a background process holding a pipe.
