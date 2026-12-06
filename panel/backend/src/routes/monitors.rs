@@ -85,6 +85,12 @@ pub struct UpdateMonitor {
     pub custom_headers: Option<serde_json::Value>,
 }
 
+/// A fresh secret for a heartbeat monitor's ping URL. 244 random bits; the monitor row
+/// holds it, the owner sees it in the monitor and puts it in the cron job's URL.
+pub fn new_heartbeat_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
 /// GET /api/monitors — List user's monitors.
 pub async fn list(
     State(state): State<AppState>,
@@ -238,8 +244,8 @@ pub async fn create(
     let enc_discord_url = encrypt_opt(&discord_url)?;
 
     let mut monitor: Monitor = sqlx::query_as(
-        "INSERT INTO monitors (user_id, site_id, url, name, check_interval, alert_email, alert_slack_url, alert_discord_url, monitor_type, port, keyword, keyword_must_contain, custom_headers) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *",
+        "INSERT INTO monitors (user_id, site_id, url, name, check_interval, alert_email, alert_slack_url, alert_discord_url, monitor_type, port, keyword, keyword_must_contain, custom_headers, heartbeat_token) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *",
     )
     .bind(claims.sub)
     .bind(body.site_id)
@@ -254,6 +260,7 @@ pub async fn create(
     .bind(&body.keyword)
     .bind(body.keyword_must_contain.unwrap_or(true))
     .bind(&body.custom_headers)
+    .bind((monitor_type == "heartbeat").then(new_heartbeat_token))
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create monitors", e))?;
@@ -372,7 +379,8 @@ pub async fn update(
          port = COALESCE($10, port), \
          keyword = COALESCE($11, keyword), \
          keyword_must_contain = COALESCE($12, keyword_must_contain), \
-         custom_headers = COALESCE($13, custom_headers) \
+         custom_headers = COALESCE($13, custom_headers), \
+         heartbeat_token = COALESCE(heartbeat_token, $14) \
          WHERE id = $1 RETURNING *",
     )
     .bind(id)
@@ -388,6 +396,8 @@ pub async fn update(
     .bind(&body.keyword)
     .bind(body.keyword_must_contain)
     .bind(&body.custom_headers)
+    // A monitor switched to the heartbeat type needs a ping secret; an existing one is kept.
+    .bind((effective_type == "heartbeat").then(new_heartbeat_token))
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("update monitors", e))?;
@@ -1251,7 +1261,12 @@ pub async fn heartbeat(
     let monitor = monitor.ok_or_else(|| err(StatusCode::NOT_FOUND, "Monitor not found"))?;
 
     // Verify heartbeat token
-    if monitor.2.as_deref() != Some(&token) {
+    use subtle::ConstantTimeEq;
+    let token_ok = monitor
+        .2
+        .as_deref()
+        .is_some_and(|stored| stored.as_bytes().ct_eq(token.as_bytes()).into());
+    if !token_ok {
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid heartbeat token"));
     }
 

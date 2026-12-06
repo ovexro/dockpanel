@@ -20,6 +20,7 @@ interface Monitor {
   keyword: string | null;
   keyword_must_contain: boolean;
   custom_headers: Record<string, string> | null;
+  heartbeat_token: string | null;
   created_at: string;
 }
 
@@ -609,7 +610,7 @@ export default function Monitors() {
                     <div className="mb-4 p-3 bg-dark-700/50 rounded-lg border border-dark-600">
                       <p className="text-xs font-medium text-dark-100 mb-1">Heartbeat URL</p>
                       <code className="text-xs text-rust-400 font-mono break-all select-all">
-                        {window.location.origin}/api/heartbeat/{m.id}/ping
+                        {window.location.origin}/api/heartbeat/{m.id}/{m.heartbeat_token}
                       </code>
                       <p className="text-[10px] text-dark-300 mt-1">
                         POST to this URL from your cron/service. If no ping within {m.check_interval * 2}s, an alert fires.

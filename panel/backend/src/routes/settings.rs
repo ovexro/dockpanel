@@ -1075,8 +1075,8 @@ pub async fn import_config(
                     continue;
                 }
                 let result = sqlx::query(
-                    "INSERT INTO monitors (user_id, name, url, monitor_type, check_interval, keyword) \
-                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                    "INSERT INTO monitors (user_id, name, url, monitor_type, check_interval, keyword, heartbeat_token) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
                 )
                 .bind(claims.sub)
                 .bind(name)
@@ -1084,6 +1084,7 @@ pub async fn import_config(
                 .bind(monitor_type)
                 .bind(interval)
                 .bind(keyword)
+                .bind((monitor_type == "heartbeat").then(crate::routes::monitors::new_heartbeat_token))
                 .execute(&state.db)
                 .await;
                 if result.is_ok() {
