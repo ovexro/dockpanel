@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.247.0]
+
+### Fixed — alert runbooks were one list shared by every admin
+
+- **Backend (`routes/alerts.rs`, `services/alert_runbooks.rs`)**: `alert_runbooks` was a single global table, so any admin could overwrite or delete the runbook text that goes out in every admin's alert emails, Slack/Discord messages and webhooks. A runbook now belongs to one admin (migration `20261206000002`); an alert uses its owner's own runbook, then the shared one (the rows that existed before, kept as a read-only fallback), then the built-in default. Save, delete and "apply defaults" touch only the caller's rows, and escalation re-pages use the alert owner's runbook too.
+- Pin `tests/alert-runbooks-per-admin-pin-e2e.sh`; measured live with two admins.
+
+### Fixed — heartbeat monitors answered 401 to every ping, and the status page could link another admin's rows
+
+- **Backend (`routes/monitors.rs`)**: a heartbeat monitor created, updated or imported since March had no ping token, and the UI showed the literal word `ping` as the token, so every ping got 401 and the monitor alerted "down" for good. Every write path now sets the token, migration `20261206000001` backfills existing monitors, the UI shows the real token and the ping compares it in constant time. Pin `tests/heartbeat-token-pin-e2e.sh`.
+- **Backend (`routes/incidents.rs`)**: an incident could link any component id (ids are public on the status page) and a component any monitor id; both now accept only the caller's own rows. Pin `tests/status-page-links-pin-e2e.sh`.
+
+### Fixed — the DNS zone changelog showed other admins' rows
+
+- **Backend (`routes/dns.rs`)**: the zone changelog listed log rows from every admin; it now shows only the caller's own.
+
 ### Fixed — any admin could read another admin's shared terminal output through the settings
 
 - **Backend (`routes/settings.rs`)**: a terminal share (up to 500 KB of one admin's terminal output) is stored as a `terminal_share_<id>` row in the `settings` table. The share list and revoke are scoped to the creating admin, but `GET /api/settings` and the config export returned every row, so any other admin read it. Both now leave the panel's own rows out through one predicate. Measured with two admins: failed on the old code, passes now; real keys are still returned.
