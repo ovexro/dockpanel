@@ -562,10 +562,116 @@ async fn pdns_failure_detail() -> String {
         .unwrap_or_else(|| "check `journalctl -u pdns` for details".to_string())
 }
 
-/// Write `/etc/powerdns/pdns.conf` through the unsandboxed escape hatch.
+/// Pure distro-family mapping for PowerDNS's configuration directory.
 ///
-/// `/etc/powerdns` is in the agent unit's `ReadWritePaths`, and systemd creates
-/// it at unit start — but `apt-get purge pdns-server` (see the uninstaller)
+/// Keyed strictly on the package manager family — never on whether `/etc/pdns`
+/// exists on disk, because `agent_unit::heal_agent_unit()` and `setup.sh`
+/// pre-create every `ReadWritePaths` directory (including `-/etc/pdns`) on
+/// Debian/Ubuntu hosts too.
+fn pdns_conf_dir_for(is_rpm: bool) -> &'static str {
+    if is_rpm {
+        "/etc/pdns"
+    } else {
+        "/etc/powerdns"
+    }
+}
+
+async fn pdns_conf_dir() -> &'static str {
+    pdns_conf_dir_for(crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm)
+}
+
+async fn selinux_active() -> bool {
+    if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
+        return true;
+    }
+    safe_command("selinuxenabled")
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+async fn selinux_restorecon_path(path: &str) {
+    if !selinux_active().await || !std::path::Path::new(path).exists() {
+        return;
+    }
+    match safe_command_unsandboxed("restorecon", &[])
+        .args(["-RF", path])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::warn!(
+            "SELinux: restorecon -RF {path} failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("SELinux: restorecon unavailable for {path}: {e}"),
+    }
+}
+
+/// Apply the first SELinux type accepted by the host policy to `path` via
+/// `semanage fcontext` + `restorecon -RF`, falling back to `chcon -R -t`.
+async fn selinux_label_dir_with_fallback(path: &str, types: &[&str]) {
+    if types.is_empty() || !selinux_active().await {
+        return;
+    }
+    if safe_command("semanage")
+        .arg("--help")
+        .output()
+        .await
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        let _ = crate::services::pkg::install_available(&["policycoreutils-python-utils"]).await;
+    }
+    let spec = format!("{path}(/.*)?");
+    for &ty in types {
+        let added = safe_command_unsandboxed("semanage", &[])
+            .args(["fcontext", "-a", "-t", ty, &spec])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let fcontext_ok = added
+            || safe_command_unsandboxed("semanage", &[])
+                .args(["fcontext", "-m", "-t", ty, &spec])
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if fcontext_ok {
+            let restored = safe_command_unsandboxed("restorecon", &[])
+                .args(["-RF", path])
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if restored {
+                return;
+            }
+        }
+        let chcon_ok = safe_command_unsandboxed("chcon", &[])
+            .args(["-R", "-t", ty, path])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if chcon_ok {
+            return;
+        }
+    }
+    tracing::warn!(
+        "SELinux: failed to label {path} with any candidate type ({}) — service may hit AVC denials",
+        types.join(", ")
+    );
+}
+
+/// Write `{conf_dir}/pdns.conf` (`/etc/pdns/pdns.conf` on RPM,
+/// `/etc/powerdns/pdns.conf` on Debian/Ubuntu) through the unsandboxed escape
+/// hatch.
+///
+/// Both directories are in the agent unit's `ReadWritePaths`, and systemd
+/// creates them at unit start — but `apt-get purge pdns-server` / `dnf remove`
 /// deletes the directory, which detaches that bind mount for the remaining life
 /// of the agent process. A direct `tokio::fs::write` then fails EROFS on every
 /// reinstall until the agent restarts. Staging through `/var/lib/dockpanel` (a
@@ -600,11 +706,14 @@ async fn stage_and_install_pdns_conf(staged: &str, contents: &str) -> Result<(),
         f.flush().await.ok();
     }
 
+    let conf_dir = pdns_conf_dir().await;
+    let conf_path = format!("{conf_dir}/pdns.conf");
+
     let placed = tokio::time::timeout(
         Duration::from_secs(60),
         safe_command_unsandboxed("sh", &[])
             .args(["-c", &format!(
-                "mkdir -p /etc/powerdns && install -o root -g pdns -m 640 {staged} /etc/powerdns/pdns.conf"
+                "mkdir -p {conf_dir} && install -o root -g pdns -m 640 {staged} {conf_path}"
             )])
             .output(),
     ).await
@@ -617,6 +726,7 @@ async fn stage_and_install_pdns_conf(staged: &str, contents: &str) -> Result<(),
             "Failed to write pdns.conf: {}", stderr.trim().chars().take(300).collect::<String>()
         )));
     }
+    selinux_restorecon_path(&conf_path).await;
     Ok(())
 }
 
@@ -703,6 +813,11 @@ async fn install_powerdns(body: axum::body::Bytes) -> Result<Json<serde_json::Va
             let stderr = String::from_utf8_lossy(&sql_out.stderr);
             return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("PowerDNS SQLite setup failed: {}", stderr.chars().take(300).collect::<String>())));
         }
+        selinux_label_dir_with_fallback(
+            "/var/lib/powerdns",
+            &["pdns_var_lib_t", "named_cache_t"],
+        )
+        .await;
     } else {
         // Create the pdns database in the panel's PostgreSQL container + load schema.
         let db_exists = tokio::time::timeout(
@@ -724,9 +839,23 @@ async fn install_powerdns(body: axum::body::Bytes) -> Result<Json<serde_json::Va
                     .output()
             ).await;
 
-            // Load PowerDNS schema
-            let schema_path = "/usr/share/doc/pdns-backend-pgsql/schema.pgsql.sql";
-            if tokio::fs::metadata(schema_path).await.is_ok() {
+            // Load PowerDNS schema (probe both Debian and RPM doc paths)
+            const PGSQL_SCHEMA_CANDIDATES: &[&str] = &[
+                "/usr/share/doc/pdns-backend-pgsql/schema.pgsql.sql",
+                "/usr/share/doc/pdns/schema.pgsql.sql",
+                "/usr/share/doc/pdns-backend-postgresql/schema.pgsql.sql",
+            ];
+            let mut found_schema: Option<&str> = None;
+            for &candidate in PGSQL_SCHEMA_CANDIDATES {
+                if tokio::fs::metadata(candidate).await.is_ok() {
+                    found_schema = Some(candidate);
+                    break;
+                }
+            }
+            if found_schema.is_none() {
+                tracing::warn!("PowerDNS PostgreSQL schema not found in any known location");
+            }
+            if let Some(schema_path) = found_schema {
                 // Use shell pipe to feed schema to psql
                 let _ = tokio::time::timeout(
                     Duration::from_secs(120),
@@ -1131,8 +1260,11 @@ async fn uninstall_powerdns() -> Result<Json<serde_json::Value>, ApiErr> {
             err(StatusCode::INTERNAL_SERVER_ERROR, &format!("PowerDNS uninstall failed: {e}"))
         })?;
 
-    // Remove config file (but keep the pdns database — user may want DNS records)
-    let _ = tokio::fs::remove_file("/etc/powerdns/pdns.conf").await;
+    // Remove config file on both Debian (/etc/powerdns) and RPM (/etc/pdns) layouts
+    // (keep the pdns database — user may want DNS records)
+    for conf in ["/etc/powerdns/pdns.conf", "/etc/pdns/pdns.conf"] {
+        let _ = tokio::fs::remove_file(conf).await;
+    }
 
     tracing::info!("PowerDNS uninstalled (database preserved)");
     Ok(ok("PowerDNS purged and config removed (database preserved)"))
@@ -1835,5 +1967,16 @@ mod waf_availability_tests {
         assert!(rpm_no_epel.contains("nginx-mod-modsecurity") && rpm_no_epel.contains("EPEL"));
         assert!(rpm_epel.contains("nginx-mod-modsecurity") && rpm_epel.contains("EPEL"));
         assert!(dpkg.contains("libnginx-mod-http-modsecurity"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdns_conf_dir_for_tracks_pkg_manager_family() {
+        assert_eq!(pdns_conf_dir_for(true), "/etc/pdns");
+        assert_eq!(pdns_conf_dir_for(false), "/etc/powerdns");
     }
 }

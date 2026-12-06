@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Retired SORBS zones removed (`panel/backend/src/routes/mail.rs`).** Dropped the shut-down `dnsbl.sorbs.net` and `spam.dnsbl.sorbs.net` zones so blacklist checks no longer hang on dead endpoints.
 - **Open-resolver refusal classification (`panel/backend/src/routes/mail.rs`, `panel/frontend/src/pages/Mail.tsx`).** `127.255.255.0/24` DNSBL refusal codes are now classified as `DnsblOutcome::Refused` (`refused: true`, `reason: "open_resolver_blocked"`) with unit tests, and the Mail UI surfaces actionable guidance instead of a generic "no answer". Pin: `tests/mail-dnsbl-refusal-pin-e2e.sh`.
 
+### Fixed — PowerDNS config path, SELinux labels, and schema lookup on RPM distros
+
+- **RPM `/etc/pdns/pdns.conf` path, sandbox heal & SELinux (`dockpanel-agent.service`, `services/agent_unit.rs`, `routes/service_installer.rs`).** Maps PowerDNS config writes by package-manager family (`/etc/pdns` on RPM, `/etc/powerdns` on Debian/Ubuntu — never by probing directory existence), adds optional `-/etc/pdns` to `ReadWritePaths` (and updates `heal_agent_unit()` to skip `EROFS` on missing optional `-`-prefixed paths so already-hardened fleet agents swap in the updated unit cleanly), restores SELinux context on `pdns.conf`, labels `/var/lib/powerdns` (`pdns_var_lib_t`, fallback `named_cache_t`, logging a warning if all types fail and best-effort installing `policycoreutils-python-utils` when `semanage` is absent on SELinux hosts), probes RPM PostgreSQL schema doc paths, and cleans both config paths on uninstall. Pin: `tests/el10-powerdns-rpm-pin-e2e.sh`.
+
 ## [2.249.0]
 
 ### Fixed — alerts left firing after their subject went away
