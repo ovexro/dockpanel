@@ -1705,6 +1705,47 @@ pub async fn close_site_ssl_alert(
     .await;
 }
 
+/// Close a server-keyed SSL-expiry alert (a stack's or a registered
+/// certificate's) whose subject no longer exists or no longer owes one.
+///
+/// Sibling of `close_site_ssl_alert` for the alerts `check_stack_ssl_expiry`
+/// and `check_registered_cert_expiry` raise under
+/// `(server_id, "ssl_expiry", state_key)`. Both only walk rows that still
+/// qualify (a stack with an ACME domain and a recorded expiry; a certificate a
+/// stack is serving), so once the stack is removed, moved to another domain or
+/// off ACME, or the certificate stops being served or is deleted, nothing ever
+/// visits the key again: the alert stayed `firing`, kept the Dashboard count up
+/// and `check_escalations` re-paged on-call about it. Drops the warning-ladder
+/// stamp so a later certificate starts a fresh ladder.
+pub async fn close_server_ssl_alert(
+    pool: &PgPool,
+    user_id: Uuid,
+    server_id: Uuid,
+    state_key: &str,
+    subject: &str,
+    why: &str,
+) {
+    let _ = sqlx::query(
+        "DELETE FROM alert_state WHERE server_id = $1 AND alert_type = 'ssl_expiry' AND state_key = $2",
+    )
+    .bind(server_id)
+    .bind(state_key)
+    .execute(pool)
+    .await;
+
+    resolve_alert(
+        pool,
+        user_id,
+        Some(server_id),
+        None,
+        "ssl_expiry",
+        state_key,
+        &format!("SSL expiry alert closed for {subject}"),
+        &format!("The SSL certificate for {subject} {why}, so there is no expiry left to warn about."),
+    )
+    .await;
+}
+
 // ⚠ MOVED TO THE END OF THE FILE at v2.156.0, and the move is the point.
 // `severity_color_tests` sat at line 136 of 1463. Every pin suite's `prod_lines`
 // helper blanks from the FIRST `#[cfg(test)]` to EOF, so a test module placed

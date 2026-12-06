@@ -670,6 +670,55 @@ pub async fn restart(
     stack_action(&state, &claims, id, "restart").await
 }
 
+/// Close the SSL-expiry alerts a stack stopped owning (see
+/// `notifications::close_server_ssl_alert`). `domain` is the stack's ACME
+/// domain, `cert_alias` the registered certificate it was serving; the
+/// certificate's alert is only closed when no stack on that server serves it
+/// any more.
+async fn close_stack_ssl_alerts(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    server_id: Uuid,
+    domain: Option<&str>,
+    cert_alias: Option<&str>,
+    why: &str,
+) {
+    if let Some(domain) = domain {
+        crate::services::notifications::close_server_ssl_alert(
+            db,
+            user_id,
+            server_id,
+            &crate::services::security_scanner::stack_ssl_expiry_state_key(domain),
+            domain,
+            why,
+        )
+        .await;
+    }
+    if let Some(alias) = cert_alias {
+        let still_served: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM docker_stacks s \
+             JOIN tls_certificates c ON c.id = s.tls_certificate_id \
+             WHERE c.server_id = $1 AND c.alias = $2)",
+        )
+        .bind(server_id)
+        .bind(alias)
+        .fetch_one(db)
+        .await
+        .unwrap_or(true);
+        if !still_served {
+            crate::services::notifications::close_server_ssl_alert(
+                db,
+                user_id,
+                server_id,
+                &crate::services::security_scanner::registered_cert_expiry_state_key(alias),
+                alias,
+                why,
+            )
+            .await;
+        }
+    }
+}
+
 /// DELETE /api/stacks/{id} — Remove all services and delete the stack.
 pub async fn remove(
     State(state): State<AppState>,
@@ -766,12 +815,39 @@ pub async fn remove(
         }
     }
 
+    // Which registered certificate this stack was serving, read BEFORE the row
+    // (and its link) goes: the alert for it can only be closed if this was the
+    // last stack using it.
+    let served_cert_alias: Option<String> = sqlx::query_scalar(
+        "SELECT c.alias FROM docker_stacks s JOIN tls_certificates c ON c.id = s.tls_certificate_id \
+         WHERE s.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
     // Delete DB record even if container removal had partial failures
     sqlx::query("DELETE FROM docker_stacks WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
         .map_err(|e| internal_error("remove stacks", e))?;
+
+    // The row was this stack's expiry alert's only reason to exist, and the
+    // certificate it served may have lost its last user with it.
+    if let Some(server_id) = server_id {
+        close_stack_ssl_alerts(
+            &state.db,
+            claims.sub,
+            server_id,
+            domain.as_deref(),
+            served_cert_alias.as_deref(),
+            "was removed with its stack",
+        )
+        .await;
+    }
 
     let ip = crate::routes::client_ip(&headers);
 
@@ -1100,6 +1176,25 @@ pub async fn update(
     .execute(&state.db)
     .await
     .map_err(|e| internal_error("update stacks", e))?;
+
+    // What this edit stopped the stack owning: the old domain's ACME expiry
+    // (moved, or no longer ACME) and the old registered certificate (swapped
+    // out, or the stack left `provided`). Their alerts are never visited again.
+    let dropped_domain = previous_domain
+        .as_deref()
+        .filter(|_| vacating.is_some() || tls.mode != "acme");
+    // The helper itself checks that no stack still serves it, so an unchanged
+    // certificate is simply left alone.
+    let dropped_cert = previous_alias.as_deref();
+    close_stack_ssl_alerts(
+        &state.db,
+        claims.sub,
+        stack_server_id,
+        dropped_domain,
+        dropped_cert,
+        "is no longer served by this stack",
+    )
+    .await;
 
     activity::log_activity(
         &state.db,

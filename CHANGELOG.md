@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a stack's or certificate's SSL-expiry alert is closed with its cause
+
+- The SSL-expiry alert of a Docker stack stayed `firing` (Dashboard count, escalation re-paging) after the stack was removed, moved to another domain or switched off ACME. The alert of a registered certificate did the same once no stack served it any more or it was deleted. Each is now closed with a notice that says why, and its warning ladder is reset. A certificate another stack still serves keeps its alert.
+
 ## [2.249.0]
 
 ### Fixed — alerts left firing after their subject went away

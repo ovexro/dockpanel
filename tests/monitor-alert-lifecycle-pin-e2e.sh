@@ -12,6 +12,8 @@
 #  6. A site deleted or its SSL revoked left its ssl_expiry alert firing (alerts.site_id is SET NULL, the
 #     ssl sweep only visits sites that still have a cert); a service switched to disabled/uninstalled left
 #     its service_down alert firing (the sweep skipped those states before reaching any resolve arm).
+#  7. The same for a stack's and a registered certificate's ssl_expiry alert (server-keyed): a stack
+#     removed, moved to another domain or off ACME, or a certificate no stack serves / deleted, left it firing.
 #   run: bash tests/monitor-alert-lifecycle-pin-e2e.sh
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -59,4 +61,13 @@ body=$(fn "$N" "pub async fn close_site_ssl_alert("); grep -q "DELETE FROM alert
   && ok "the close drops the warning-ladder stamp and resolves with a notice" || bad "close_site_ssl_alert is incomplete"
 body=$(fn "$A" "async fn check_service_health("); grep -q 'status == "not_installed" || status == "disabled"' <<<"$body" && grep -q "service_down" <<<"${body%%status == \"stopped\"*}" \
   && ok "a service that becomes disabled/uninstalled resolves its service_down alert" || bad "a disabled service keeps its service_down alert firing"
+ST="$REPO/panel/backend/src/routes/stacks.rs"; TC="$REPO/panel/backend/src/routes/tls_certificates.rs"
+body=$(fn "$N" "pub async fn close_server_ssl_alert("); grep -q "DELETE FROM alert_state WHERE server_id" <<<"$body" && grep -q "resolve_alert" <<<"$body" \
+  && ok "the server-keyed close drops the ladder stamp and resolves under the same state_key" || bad "close_server_ssl_alert is incomplete"
+body=$(fn "$ST" "pub async fn remove("); grep -q "close_stack_ssl_alerts" <<<"$body" && ok "removing a stack closes its expiry alert and its certificate's" || bad "stack remove leaves its ssl_expiry alerts firing"
+body=$(fn "$ST" "pub async fn update("); grep -q "close_stack_ssl_alerts" <<<"$body" && grep -q 'vacating.is_some() || tls.mode != "acme"' <<<"$body" \
+  && ok "editing a stack off its domain / off ACME closes the old expiry alert" || bad "stack update leaves the old ssl_expiry alert firing"
+body=$(fn "$ST" "async fn close_stack_ssl_alerts("); grep -q "stack_ssl_expiry_state_key" <<<"$body" && grep -q "registered_cert_expiry_state_key" <<<"$body" && grep -q "still_served" <<<"$body" \
+  && ok "the stack close uses the fire-side keys and keeps a certificate another stack still serves" || bad "close_stack_ssl_alerts is incomplete"
+body=$(fn "$TC" "pub async fn remove("); grep -q "close_server_ssl_alert" <<<"$body" && ok "deleting a registered certificate closes its expiry alert" || bad "certificate delete leaves its ssl_expiry alert firing"
 echo "pass=$PASS fail=$FAIL"; [ "$FAIL" -eq 0 ]

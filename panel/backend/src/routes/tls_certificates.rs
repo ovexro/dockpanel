@@ -591,6 +591,18 @@ pub async fn remove(
         .await
         .map_err(|e| internal_error("delete tls certificate", e))?;
 
+    // No stack serves it (the delete was refused otherwise), so its expiry
+    // alert has nothing left to track.
+    crate::services::notifications::close_server_ssl_alert(
+        &state.db,
+        row.user_id,
+        row.server_id,
+        &crate::services::security_scanner::registered_cert_expiry_state_key(&row.alias),
+        &row.alias,
+        "was removed",
+    )
+    .await;
+
     let ip = crate::routes::client_ip(&headers);
 
     activity::log_activity(
