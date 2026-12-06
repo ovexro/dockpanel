@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.246.0]
+
 ### Changed — the web user is chosen per distribution
 
 Everything that runs a site's code or hands it a file now uses `www-data` on Debian and Ubuntu and `apache` on the
@@ -90,6 +92,21 @@ could have that file handed to `www-data`, the identity every site's PHP runs as
 written through the same symlink. They now refuse a `wp-config.php` that leaves the site and say so in the result.
 Found while reviewing the same class of problem; not reported by anyone. Pin:
 `tests/file-manager-pinned-paths-pin-e2e.sh`.
+### Fixed — a git-deployed site could make an atomic deploy act on another site
+
+Atomic deploys and the security page's "remove" and "quarantine" actions reached the site's shared folders
+(`wp-content/uploads`, `.env`, ...), `releases/`, `shared/` and `current` by path, after the repository was cloned. A
+site owner whose repository put a symlink in one of those places could make root's copy, move, delete and ownership
+changes land in another site or outside `/var/www`. Every step now walks from an open handle on the site folder and
+refuses a symlink where a real folder or file is expected. A normal atomic deploy is unchanged.
+
+### Fixed — one-click apps, PHP sockets and Docker on the RHEL family
+
+SELinux write labels are now applied after a CMS install and cover the Symfony, CodeIgniter, Drupal and Joomla folders.
+A PHP site created without a version gets this server's socket, and `update.sh` repairs older vhosts that point to
+the wrong one. `php-intl` is installed. On EL10 the installer adds `iptables` and `kernel-modules-extra`, or tells you
+to run `dnf upgrade kernel` and reboot when the running kernel is too old.
+
 ### Fixed — EL10 PHP-FPM nginx socket ACLs, cross-distro PHP/Laravel/WordPress ownership, and symlink-safe SELinux writable-dir labels
 
 - **RPM/Remi PHP-FPM socket ACLs (`routes/php.rs`, `routes/service_installer.rs`, `setup.sh`).** Shared `ensure_fpm_nginx_acl()` patches `listen.acl_users = apache` to `apache,nginx` across stock RPM, Remi SCL, service installer, and `setup.sh` so Nginx no longer hits 502 Permission denied on FPM sockets.
