@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Backend (`routes/auth.rs`, `routes/users.rs`, `routes/reseller_dashboard.rs`)**: an API key is authorized from `api_keys`, not from the JWT session blacklist, so every credential change that evicted the user's sessions left their keys (10-year lifetime) working: an intruder who minted a key with a stolen password kept access after the owner reset or changed the password. The self-service reset, the change-password, the admin and reseller password updates and the admin 2FA reset now delete the user's keys (change-password spares the key that made the request). Suspend, role change and delete already cut keys off, since the role is read fresh per request and the rows cascade.
 - Pin `tests/api-keys-revoked-on-credential-change-pin-e2e.sh`; measured live (all three paths left the key at 200 before the fix).
 
+### Fixed — a reseller's user quota never got a slot back when an administrator deleted or promoted the user
+
+- **Backend (migration `20261206000003_reseller_user_slot_release.sql`, `routes/reseller_dashboard.rs`)**: `reseller_profiles.used_users` was decremented only by the reseller's own `DELETE /api/reseller/users/{id}`. An administrator deleting the sub-user (`DELETE /api/users/{id}`) or promoting it to reseller/admin (which clears `reseller_id`) left the slot taken for good, so the reseller got "User quota exceeded" with free capacity. The release is now a database trigger on every path; the migration also recounts counters that had already drifted.
+- Pin `tests/reseller-user-slot-release-pin-e2e.sh`; measured live with `max_users=2` (the counter stayed at 2 before the fix).
+
 ## [2.247.0]
 
 ### Fixed — alert runbooks were one list shared by every admin

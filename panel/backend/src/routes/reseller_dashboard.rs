@@ -432,16 +432,8 @@ pub async fn delete_user(
         .map_err(|e| internal_error("delete user", e))?;
     tx.commit().await.map_err(|e| internal_error("delete user", e))?;
 
-    // Decrement used_users counter (floor at 0)
-    if claims.role == "reseller" {
-        sqlx::query(
-            "UPDATE reseller_profiles SET used_users = GREATEST(used_users - 1, 0) WHERE user_id = $1",
-        )
-        .bind(claims.sub)
-        .execute(&state.db)
-        .await
-        .map_err(|e| internal_error("delete user", e))?;
-    }
+    // The `used_users` slot is released by the `users_release_reseller_slot_del` trigger
+    // (migration 20261206000003), so it is freed whoever deletes the account.
 
     tracing::info!(
         "Reseller {} deleted user: {}",
