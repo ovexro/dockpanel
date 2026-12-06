@@ -2175,7 +2175,7 @@ async fn check_escalations(pool: &PgPool) {
         std::collections::HashMap::new();
     let mut steps_cache: std::collections::HashMap<Uuid, Vec<crate::models::EscalationStep>> =
         std::collections::HashMap::new();
-    let mut runbook_cache: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+    let mut runbook_cache: std::collections::HashMap<(Uuid, String), (Option<String>, Option<String>)> =
         std::collections::HashMap::new();
     // Same shape, for the per-type disable switch. Firing rows cluster hard on a
     // few (user, server, type) keys, so this is O(distinct keys) not O(rows).
@@ -2320,11 +2320,12 @@ async fn check_escalations(pool: &PgPool) {
             }
         };
 
-        if !runbook_cache.contains_key(&row.alert_type) {
-            let payload = notifications::load_runbook_payload(pool, &row.alert_type).await;
-            runbook_cache.insert(row.alert_type.clone(), payload);
+        let rb_key = (row.user_id, row.alert_type.clone());
+        if !runbook_cache.contains_key(&rb_key) {
+            let payload = notifications::load_runbook_payload(pool, row.user_id, &row.alert_type).await;
+            runbook_cache.insert(rb_key.clone(), payload);
         }
-        let (runbook_excerpt, runbook_url) = runbook_cache[&row.alert_type].clone();
+        let (runbook_excerpt, runbook_url) = runbook_cache[&rb_key].clone();
 
         // Single-sourced with try_fire_alert's own initial-page HTML
         // (notifications::severity_color) so an escalated warning does not

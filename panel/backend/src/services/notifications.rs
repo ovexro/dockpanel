@@ -297,9 +297,10 @@ async fn panel_base_url(pool: &PgPool) -> String {
 /// original fire (W2 consistency repair).
 pub async fn load_runbook_payload(
     pool: &PgPool,
+    user_id: Uuid,
     alert_type: &str,
 ) -> (Option<String>, Option<String>) {
-    let runbook = crate::services::alert_runbooks::get_runbook(pool, alert_type).await;
+    let runbook = crate::services::alert_runbooks::get_runbook(pool, user_id, alert_type).await;
     let excerpt = runbook
         .as_ref()
         .map(|r| crate::services::alert_runbooks::excerpt(&r.runbook_md, 280));
@@ -1399,7 +1400,7 @@ pub async fn try_fire_alert(
     // Phase 4 W2 + W3: attach runbook to the notification payload.
     // Same helper is reused by check_escalations so escalation re-pages
     // carry the runbook excerpt + URL too.
-    let (runbook_excerpt, runbook_url) = load_runbook_payload(pool, alert_type).await;
+    let (runbook_excerpt, runbook_url) = load_runbook_payload(pool, user_id, alert_type).await;
 
     // Phase 4 W3: if the alert_rules row attaches an escalation policy,
     // page only the channels routed by step 0 (e.g. the current on-call

@@ -26,7 +26,7 @@ pub struct RunbookView {
 
 /// Resolve a runbook by alert_type. Returns DB row if present, otherwise
 /// the compile-time default, otherwise None for unknown alert types.
-pub async fn get_runbook(pool: &PgPool, alert_type: &str) -> Option<RunbookView> {
+pub async fn get_runbook(pool: &PgPool, user_id: uuid::Uuid, alert_type: &str) -> Option<RunbookView> {
     if let Ok(Some((md, sev, updated_at, updated_by))) = sqlx::query_as::<
         _,
         (
@@ -37,9 +37,11 @@ pub async fn get_runbook(pool: &PgPool, alert_type: &str) -> Option<RunbookView>
         ),
     >(
         "SELECT runbook_md, severity_default, updated_at, updated_by \
-         FROM alert_runbooks WHERE alert_type = $1",
+         FROM alert_runbooks WHERE alert_type = $1 AND (user_id = $2 OR user_id IS NULL) \
+         ORDER BY user_id IS NULL LIMIT 1",
     )
     .bind(alert_type)
+    .bind(user_id)
     .fetch_optional(pool)
     .await
     {
@@ -66,7 +68,7 @@ pub async fn get_runbook(pool: &PgPool, alert_type: &str) -> Option<RunbookView>
 /// List every known runbook — DB rows merged over the const slice. DB rows
 /// win on collision; const-slice entries that have no DB row are returned
 /// with `is_default = true`.
-pub async fn list_runbooks(pool: &PgPool) -> Vec<RunbookView> {
+pub async fn list_runbooks(pool: &PgPool, user_id: uuid::Uuid) -> Vec<RunbookView> {
     let mut out: Vec<RunbookView> = Vec::with_capacity(DEFAULTS.len() + 4);
 
     let rows: Vec<(
@@ -77,13 +79,17 @@ pub async fn list_runbooks(pool: &PgPool) -> Vec<RunbookView> {
         Option<uuid::Uuid>,
     )> = sqlx::query_as(
         "SELECT alert_type, runbook_md, severity_default, updated_at, updated_by \
-         FROM alert_runbooks",
+         FROM alert_runbooks WHERE user_id = $1 OR user_id IS NULL \
+         ORDER BY user_id IS NULL DESC",
     )
+    .bind(user_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
+    // Shared rows first, own rows last: an own row replaces the shared one.
     for (alert_type, md, sev, updated_at, updated_by) in rows {
+        out.retain(|r| r.alert_type != alert_type);
         out.push(RunbookView {
             alert_type,
             runbook_md: md,

@@ -697,18 +697,18 @@ pub struct ApplyDefaultsResponse {
 /// no DB row yet are flagged `is_default = true`.
 pub async fn list_runbooks_route(
     State(state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AdminUser(claims): AdminUser,
 ) -> Result<Json<Vec<RunbookView>>, ApiError> {
-    Ok(Json(list_runbooks(&state.db).await))
+    Ok(Json(list_runbooks(&state.db, claims.sub).await))
 }
 
 /// GET /api/alerts/runbooks/{alert_type} — Single runbook with `is_default` flag.
 pub async fn get_runbook_route(
     State(state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AdminUser(claims): AdminUser,
     Path(alert_type): Path<String>,
 ) -> Result<Json<RunbookView>, ApiError> {
-    match get_runbook(&state.db, &alert_type).await {
+    match get_runbook(&state.db, claims.sub, &alert_type).await {
         Some(r) => Ok(Json(r)),
         None => Err(err(StatusCode::NOT_FOUND, "no runbook for alert_type")),
     }
@@ -741,9 +741,9 @@ pub async fn put_runbook(
     }
 
     sqlx::query(
-        "INSERT INTO alert_runbooks (alert_type, runbook_md, severity_default, updated_by, updated_at) \
-         VALUES ($1, $2, $3, $4, NOW()) \
-         ON CONFLICT (alert_type) DO UPDATE SET \
+        "INSERT INTO alert_runbooks (alert_type, runbook_md, severity_default, updated_by, user_id, updated_at) \
+         VALUES ($1, $2, $3, $4, $4, NOW()) \
+         ON CONFLICT (user_id, alert_type) WHERE user_id IS NOT NULL DO UPDATE SET \
            runbook_md = EXCLUDED.runbook_md, \
            severity_default = EXCLUDED.severity_default, \
            updated_by = EXCLUDED.updated_by, \
@@ -757,7 +757,7 @@ pub async fn put_runbook(
     .await
     .map_err(|e| internal_error("upsert runbook", e))?;
 
-    match get_runbook(&state.db, &alert_type).await {
+    match get_runbook(&state.db, claims.sub, &alert_type).await {
         Some(r) => Ok(Json(r)),
         None => Err(internal_error(
             "read-back runbook after upsert",
@@ -769,11 +769,12 @@ pub async fn put_runbook(
 /// DELETE /api/alerts/runbooks/{alert_type} — Remove DB row → next read falls back to default.
 pub async fn delete_runbook(
     State(state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AdminUser(claims): AdminUser,
     Path(alert_type): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let res = sqlx::query("DELETE FROM alert_runbooks WHERE alert_type = $1")
+    let res = sqlx::query("DELETE FROM alert_runbooks WHERE alert_type = $1 AND user_id = $2")
         .bind(&alert_type)
+        .bind(claims.sub)
         .execute(&state.db)
         .await
         .map_err(|e| internal_error("delete runbook", e))?;
@@ -795,9 +796,9 @@ pub async fn apply_defaults(
 
     for d in DEFAULTS {
         let res = sqlx::query(
-            "INSERT INTO alert_runbooks (alert_type, runbook_md, severity_default, updated_by, updated_at) \
-             VALUES ($1, $2, $3, $4, NOW()) \
-             ON CONFLICT (alert_type) DO NOTHING",
+            "INSERT INTO alert_runbooks (alert_type, runbook_md, severity_default, updated_by, user_id, updated_at) \
+             VALUES ($1, $2, $3, $4, $4, NOW()) \
+             ON CONFLICT (user_id, alert_type) WHERE user_id IS NOT NULL DO NOTHING",
         )
         .bind(d.alert_type)
         .bind(d.runbook_md)
