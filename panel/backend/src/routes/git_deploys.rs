@@ -3140,7 +3140,7 @@ fn spawn_deploy_task(
                                  <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
                                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
                             );
-                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html).await;
+                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
                         }
                     });
                 }
@@ -3304,7 +3304,7 @@ fn spawn_deploy_task(
                                                      <p>Container <strong>{monitor_name}</strong> crashed after deployment.</p>\
                                                      <p>Automatically rolled back to commit <code>{prev_commit}</code>.</p></div>"
                                                 );
-                                                crate::services::notifications::send_notification(&monitor_db, &channels, &subject, &message, &html).await;
+                                                crate::services::notifications::send_notification(&monitor_db, &channels, &subject, &message, &html, None).await;
                                             }
 
                                             activity::log_activity(
@@ -3401,7 +3401,7 @@ fn spawn_deploy_task(
                                  <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
                                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
                             );
-                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html).await;
+                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
                         }
                     });
                 }
@@ -4169,7 +4169,7 @@ pub async fn trigger_deploy_task(
             if let Some(channels) = crate::services::notifications::get_user_channels(&db, user_id, None).await {
                 let subject = format!("Deploy successful: {} ({})", config.name, triggered_by);
                 let msg = format!("Git deploy '{}' deployed successfully (commit: {commit_hash})", config.name);
-                crate::services::notifications::send_notification(&db, &channels, &subject, &msg, &msg).await;
+                crate::services::notifications::send_notification(&db, &channels, &subject, &msg, &msg, None).await;
             }
 
             tracing::info!("Deploy success ({}): {} ({commit_hash})", triggered_by, config.name);

@@ -2149,6 +2149,8 @@ async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
         id: Uuid,
         user_id: Uuid,
         server_id: Option<Uuid>,
+        site_id: Option<Uuid>,
+        state_key: String,
         alert_type: String,
         severity: String,
         title: String,
@@ -2174,7 +2176,7 @@ async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
     const ESCALATION_SWEEP_LIMIT: i64 = 500;
 
     let rows: Vec<EscalationRow> = match sqlx::query_as(
-        "SELECT id, user_id, server_id, alert_type, severity, title, message, \
+        "SELECT id, user_id, server_id, site_id, state_key, alert_type, severity, title, message, \
                 created_at, escalation_step_index, escalated_at \
          FROM alerts \
          WHERE status = 'firing' AND acknowledged_at IS NULL \
@@ -2381,6 +2383,14 @@ async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
             now.format("%Y-%m-%d %H:%M:%S UTC"),
         );
 
+        // The same key the firing page carried, so a re-page updates that
+        // PagerDuty incident instead of opening another.
+        let pd_key = notifications::pagerduty_dedup_key(
+            row.user_id,
+            row.server_id.or(row.site_id),
+            &row.alert_type,
+            &row.state_key,
+        );
         notifications::dispatch_escalation_step(
             pool,
             row.user_id,
@@ -2393,6 +2403,7 @@ async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
             &row.severity,
             runbook_excerpt.as_deref(),
             runbook_url.as_deref(),
+            Some(&pd_key),
         )
         .await;
 

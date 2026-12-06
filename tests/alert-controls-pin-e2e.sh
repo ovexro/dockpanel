@@ -504,7 +504,7 @@ else
   bad "F4-control check_escalations body extracted — only $NESCF lines (the extractor broke)"
 fi
 if grep -qE 'severity: String,' <<< "$CHECKESC_F" \
-   && grep -qE 'SELECT id, user_id, server_id, alert_type, severity,' <<< "$CHECKESC_F" \
+   && grep -qE 'SELECT id, user_id, server_id, site_id, state_key, alert_type, severity,' <<< "$CHECKESC_F" \
    && grep -qE 'severity_color\(&row\.severity\)' <<< "$CHECKESC_F" \
    && [ "$(grep -cE '"#ef4444"' <<< "$CHECKESC_F")" -eq 0 ]; then
   ok "F4 check_escalations selects the row's severity and colours the re-page from it"

@@ -276,7 +276,7 @@ async fn check_monitor(monitor: &MonitorRow, client: &reqwest::Client, pool: &Pg
             &format!("Monitor down: {} ({})", monitor.name, monitor.url),
             Some(cause),
         ).await;
-        send_alerts(pool, monitor, &format!("{} is down: {cause}", monitor.name), "critical").await;
+        send_alerts(pool, monitor, &format!("{} is down: {cause}", monitor.name), "critical", false).await;
 
         // GAP 3: Auto-create managed incident for status page
         let _ = create_auto_incident(pool, monitor, cause).await;
@@ -302,7 +302,7 @@ async fn check_monitor(monitor: &MonitorRow, client: &reqwest::Client, pool: &Pg
         notify_status_subscribers(&monitor.name, "resolved", &format!("{} is back online", monitor.name), monitor.user_id);
 
         tracing::info!("Monitor {} ({}) is back UP", monitor.name, monitor.url);
-        send_alerts(pool, monitor, &format!("{} is back up ({}ms)", monitor.name, response_time), "info").await;
+        send_alerts(pool, monitor, &format!("{} is back up ({}ms)", monitor.name, response_time), "info", true).await;
     }
 }
 
@@ -427,7 +427,7 @@ async fn check_heartbeat(monitor: &MonitorRow, pool: &PgPool) {
                 &format!("Heartbeat missed: {} ({})", monitor.name, monitor.url),
                 Some("No heartbeat received within expected interval"),
             ).await;
-            send_alerts(pool, monitor, &format!("{} heartbeat missed — no ping received", monitor.name), "critical").await;
+            send_alerts(pool, monitor, &format!("{} heartbeat missed — no ping received", monitor.name), "critical", false).await;
         }
     }
 }
@@ -457,6 +457,7 @@ pub async fn heartbeat_recovered(pool: &PgPool, monitor_id: uuid::Uuid) {
         &monitor,
         &format!("{} is back up (heartbeat received)", monitor.name),
         "info",
+        true,
     )
     .await;
 }
@@ -690,7 +691,7 @@ async fn check_http(monitor: &MonitorRow, _client: &reqwest::Client) -> (Option<
 /// `alert_slack_url`, `alert_discord_url`), so they are not subject to the
 /// missing-`alert_rules` gate that silences the security alerts; this is a
 /// straightforward omission rather than a fail-closed default.
-async fn send_alerts(pool: &PgPool, monitor: &MonitorRow, message: &str, severity: &str) {
+async fn send_alerts(pool: &PgPool, monitor: &MonitorRow, message: &str, severity: &str, recovered: bool) {
     // Build notification channels from monitor's per-monitor settings
     let email = if monitor.alert_email {
         sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1")
@@ -729,7 +730,16 @@ async fn send_alerts(pool: &PgPool, monitor: &MonitorRow, message: &str, severit
         muted_types: String::new(),
     };
 
-    let subject = format!("DockPanel Alert: {}", monitor.name);
+    // A recovery is a resolve, not a second alert: PagerDuty decides trigger vs
+    // resolve from the subject (`pagerduty_event`), and this one was always
+    // "Alert", so a monitor coming back up opened a new PagerDuty incident.
+    // The key is the monitor's id, shared by the down page and the recovery.
+    let subject = if recovered {
+        format!("DockPanel Resolved: {}", monitor.name)
+    } else {
+        format!("DockPanel Alert: {}", monitor.name)
+    };
+    let pd_key = format!("dockpanel:monitor:{}", monitor.id);
     let html = format!(
         "<h2>Monitor Alert</h2>\
          <p><strong>{}</strong></p>\
@@ -740,7 +750,7 @@ async fn send_alerts(pool: &PgPool, monitor: &MonitorRow, message: &str, severit
         chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
     );
 
-    crate::services::notifications::send_notification(pool, &channels, &subject, message, &html)
+    crate::services::notifications::send_notification(pool, &channels, &subject, message, &html, Some(&pd_key))
         .await;
 
     // Addressed to the monitor's owner rather than broadcast to every admin:

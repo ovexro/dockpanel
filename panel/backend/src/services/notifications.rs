@@ -163,6 +163,73 @@ pub fn severity_color(severity: &str) -> &'static str {
     }
 }
 
+/// The PagerDuty `dedup_key` for one alert subject.
+///
+/// PagerDuty ties a resolve to its trigger by this key and rejects a resolve
+/// that carries none. The panel sent none, so no PagerDuty incident it opened
+/// was ever resolved by it, and every trigger opened a fresh incident. The key
+/// is built from exactly what identifies the alert row (`resolve_alert` targets
+/// the same four values), so the firing page, its escalation re-pages and the
+/// recovery all land on one PagerDuty incident.
+pub fn pagerduty_dedup_key(
+    user_id: Uuid,
+    entity_id: Option<Uuid>,
+    alert_type: &str,
+    state_key: &str,
+) -> String {
+    let entity = entity_id.map(|e| e.to_string()).unwrap_or_else(|| "-".to_string());
+    format!("dockpanel:{user_id}:{entity}:{alert_type}:{state_key}")
+}
+
+/// The PagerDuty Events v2 body for one page, or `None` when nothing may be
+/// sent. A resolve without a `dedup_key` is refused by PagerDuty, so it is
+/// skipped rather than posted to fail; a recovery must never go out as a trigger
+/// either, which would open a new incident for something that just got better.
+fn pagerduty_event(
+    routing_key: &str,
+    subject: &str,
+    severity: &str,
+    dedup_key: Option<&str>,
+    custom_details: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let resolving = subject.contains("Resolved") || subject.contains("back up");
+    if resolving && dedup_key.is_none() {
+        return None;
+    }
+    let mut body = serde_json::json!({
+        "routing_key": routing_key,
+        "event_action": if resolving { "resolve" } else { "trigger" },
+        "payload": {
+            "summary": subject,
+            "source": "DockPanel",
+            "severity": severity,
+            "custom_details": custom_details,
+        },
+    });
+    if let Some(k) = dedup_key {
+        body["dedup_key"] = serde_json::json!(k);
+    }
+    Some(body)
+}
+
+async fn send_pagerduty(client: &reqwest::Client, body: serde_json::Value) {
+    match client
+        .post("https://events.pagerduty.com/v2/enqueue")
+        .json(&body)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) if !resp.status().is_success() => {
+            tracing::warn!("PagerDuty alert returned {}", resp.status());
+        }
+        Err(e) => {
+            tracing::warn!("PagerDuty alert send failed: {e}");
+        }
+        Ok(_) => {}
+    }
+}
+
 /// Send a notification via all configured channels.
 pub async fn send_notification(
     pool: &PgPool,
@@ -170,6 +237,7 @@ pub async fn send_notification(
     subject: &str,
     message: &str,
     body_html: &str,
+    pd_key: Option<&str>,
 ) {
     let client = http_client();
     let severity = derive_severity(subject);
@@ -217,34 +285,14 @@ pub async fn send_notification(
     // PagerDuty Events API v2
     if let Some(ref key) = channels.pagerduty_key {
         if !key.is_empty() {
-            let event_action = if subject.contains("Resolved") || subject.contains("back up") {
-                "resolve"
-            } else {
-                "trigger"
-            };
-            match client
-                .post("https://events.pagerduty.com/v2/enqueue")
-                .json(&serde_json::json!({
-                    "routing_key": key,
-                    "event_action": event_action,
-                    "payload": {
-                        "summary": subject,
-                        "source": "DockPanel",
-                        "severity": severity,
-                        "custom_details": { "message": message },
-                    },
-                }))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if !resp.status().is_success() => {
-                    tracing::warn!("PagerDuty alert returned {}", resp.status());
-                }
-                Err(e) => {
-                    tracing::warn!("PagerDuty alert send failed: {e}");
-                }
-                Ok(_) => {}
+            if let Some(body) = pagerduty_event(
+                key,
+                subject,
+                severity,
+                pd_key,
+                serde_json::json!({ "message": message }),
+            ) {
+                send_pagerduty(client, body).await;
             }
         }
     }
@@ -342,6 +390,7 @@ pub async fn send_notification_with_runbook(
     severity: &str,
     runbook_excerpt: Option<&str>,
     runbook_url: Option<&str>,
+    pd_key: Option<&str>,
 ) {
     let client = http_client();
 
@@ -413,11 +462,6 @@ pub async fn send_notification_with_runbook(
     // PagerDuty — extend custom_details with runbook fields.
     if let Some(ref key) = channels.pagerduty_key {
         if !key.is_empty() {
-            let event_action = if subject.contains("Resolved") || subject.contains("back up") {
-                "resolve"
-            } else {
-                "trigger"
-            };
             let mut custom_details = serde_json::json!({ "message": message });
             if let Some(excerpt) = runbook_excerpt {
                 custom_details["runbook_excerpt"] = serde_json::json!(excerpt);
@@ -425,29 +469,8 @@ pub async fn send_notification_with_runbook(
             if let Some(rurl) = runbook_url {
                 custom_details["runbook_url"] = serde_json::json!(rurl);
             }
-            match client
-                .post("https://events.pagerduty.com/v2/enqueue")
-                .json(&serde_json::json!({
-                    "routing_key": key,
-                    "event_action": event_action,
-                    "payload": {
-                        "summary": subject,
-                        "source": "DockPanel",
-                        "severity": severity,
-                        "custom_details": custom_details,
-                    },
-                }))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if !resp.status().is_success() => {
-                    tracing::warn!("PagerDuty alert returned {}", resp.status());
-                }
-                Err(e) => {
-                    tracing::warn!("PagerDuty alert send failed: {e}");
-                }
-                Ok(_) => {}
+            if let Some(body) = pagerduty_event(key, subject, severity, pd_key, custom_details) {
+                send_pagerduty(client, body).await;
             }
         }
     }
@@ -685,6 +708,7 @@ pub async fn dispatch_escalation_step(
     severity: &str,
     runbook_excerpt: Option<&str>,
     runbook_url: Option<&str>,
+    pd_key: Option<&str>,
 ) {
     let route = &step.route;
     if let Some(url) = route.strip_prefix("webhook:") {
@@ -723,6 +747,7 @@ pub async fn dispatch_escalation_step(
             severity,
             runbook_excerpt,
             runbook_url,
+            pd_key,
         )
         .await;
         return;
@@ -741,6 +766,7 @@ pub async fn dispatch_escalation_step(
             severity,
             runbook_excerpt,
             runbook_url,
+            pd_key,
         )
         .await;
         return;
@@ -770,6 +796,7 @@ pub async fn dispatch_escalation_step(
             severity,
             runbook_excerpt,
             runbook_url,
+            pd_key,
         )
         .await;
         return;
@@ -787,6 +814,7 @@ pub async fn dispatch_escalation_step(
             severity,
             runbook_excerpt,
             runbook_url,
+            pd_key,
         )
         .await;
     }
@@ -811,6 +839,7 @@ pub async fn dispatch_escalation_step(
             severity,
             runbook_excerpt,
             runbook_url,
+            pd_key,
         )
         .await;
     }
@@ -916,6 +945,7 @@ async fn fanout_to_user(
     severity: &str,
     runbook_excerpt: Option<&str>,
     runbook_url: Option<&str>,
+    pd_key: Option<&str>,
 ) -> bool {
     let Some(channels) = get_user_channels(pool, user_id, server_id).await else {
         // `alert_rules` rows are only created when a user opens alert settings,
@@ -941,6 +971,7 @@ async fn fanout_to_user(
         severity,
         runbook_excerpt,
         runbook_url,
+        pd_key,
     )
     .await;
     true
@@ -1358,6 +1389,8 @@ pub async fn try_fire_alert(
     title: &str,
     message: &str,
 ) -> Result<bool, String> {
+    let pd_key = pagerduty_dedup_key(user_id, server_id.or(site_id), alert_type, state_key);
+
     // Check if this alert type is enabled
     if !is_alert_enabled(pool, user_id, server_id, alert_type).await {
         return Ok(false);
@@ -1421,6 +1454,7 @@ pub async fn try_fire_alert(
                 severity,
                 runbook_excerpt.as_deref(),
                 runbook_url.as_deref(),
+                Some(&pd_key),
             )
             .await;
             return Ok(true);
@@ -1443,6 +1477,7 @@ pub async fn try_fire_alert(
         severity,
         runbook_excerpt.as_deref(),
         runbook_url.as_deref(),
+        Some(&pd_key),
     )
     .await;
 
@@ -1624,7 +1659,8 @@ pub async fn resolve_alert(
                  </div>",
                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
             );
-            send_notification(pool, &channels, &subject, message, &html).await;
+            let pd_key = pagerduty_dedup_key(user_id, server_id.or(site_id), alert_type, state_key);
+            send_notification(pool, &channels, &subject, message, &html, Some(&pd_key)).await;
         }
     }
 
@@ -1719,5 +1755,41 @@ mod renewal_success_clears_tests {
         // row; a wrongly resolved one is a condition nobody is told about.
         assert!(!renewal_success_clears("some_key_added_later"));
         assert!(!renewal_success_clears(""));
+    }
+}
+
+#[cfg(test)]
+mod pagerduty_tests {
+    use super::{pagerduty_dedup_key, pagerduty_event};
+    use uuid::Uuid;
+
+    #[test]
+    fn a_pagerduty_trigger_and_its_recovery_share_one_dedup_key() {
+        let u = Uuid::nil();
+        let e = Some(Uuid::nil());
+        let fired = pagerduty_dedup_key(u, e, "service_down", "nginx");
+        let resolved = pagerduty_dedup_key(u, e, "service_down", "nginx");
+        assert_eq!(fired, resolved);
+        // Another subject is another incident.
+        assert_ne!(fired, pagerduty_dedup_key(u, e, "service_down", "php"));
+        assert_ne!(fired, pagerduty_dedup_key(u, e, "container_down", "nginx"));
+        assert!(fired.len() <= 255, "PagerDuty caps dedup_key at 255 characters");
+    }
+
+    #[test]
+    fn a_pagerduty_recovery_resolves_and_never_triggers() {
+        let d = serde_json::json!({});
+        let t = pagerduty_event("rk", "DockPanel Alert: web is down", "critical", Some("k"), d.clone()).unwrap();
+        assert_eq!(t["event_action"], "trigger");
+        assert_eq!(t["dedup_key"], "k");
+        let r = pagerduty_event("rk", "DockPanel Resolved: web", "info", Some("k"), d.clone()).unwrap();
+        assert_eq!(r["event_action"], "resolve");
+        assert_eq!(r["dedup_key"], "k");
+        // PagerDuty rejects a resolve with no key, and a recovery sent as a trigger
+        // would open a new incident: send nothing.
+        assert!(pagerduty_event("rk", "DockPanel Resolved: web", "info", None, d.clone()).is_none());
+        // A trigger with no key is still allowed (PagerDuty makes one).
+        let t2 = pagerduty_event("rk", "DockPanel Alert: x", "error", None, d).unwrap();
+        assert!(t2.get("dedup_key").is_none());
     }
 }

@@ -7,6 +7,8 @@
 #  3. Re-enabling a paused heartbeat monitor judged it by its old last_checked_at: "heartbeat missed"
 #     the moment it was switched back on.
 #  4. A heartbeat that was down and then pinged recovered silently: the miss paged, the recovery did not.
+#  5. PagerDuty never resolved anything: no dedup_key was ever sent (the API refuses a resolve without
+#     one) and a monitor recovery went out as a trigger. Firing, escalation and recovery now share a key.
 #   run: bash tests/monitor-alert-lifecycle-pin-e2e.sh
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,4 +41,11 @@ grep -q "AND enabled = FALSE AND \$5 IS TRUE" <<<"$body" && ok "re-enabling a he
 body=$(fn "$M" "pub async fn heartbeat(")
 grep -q "FOR UPDATE" <<<"$body" && grep -q "heartbeat_recovered" <<<"$body" && ok "a ping that ends a missed beat sends the recovery notice, once" || bad "heartbeat recovery is silent"
 grep -q "pub async fn heartbeat_recovered" "$U" && ok "uptime exposes the recovery notice" || bad "no heartbeat_recovered"
+N="$REPO/panel/backend/src/services/notifications.rs"
+grep -q 'body\["dedup_key"\]' "$N" && ok "PagerDuty payloads carry a dedup_key" || bad "PagerDuty payloads carry no dedup_key"
+grep -q "resolving && dedup_key.is_none()" "$N" && ok "a resolve without a key is skipped, never sent as a trigger" || bad "a keyless resolve is still posted"
+body=$(fn "$N" "pub async fn try_fire_alert("); grep -q "Some(&pd_key)" <<<"$body" && ok "the firing page carries the alert's key" || bad "try_fire_alert sends no key"
+body=$(fn "$N" "pub async fn resolve_alert("); grep -q "Some(&pd_key)" <<<"$body" && ok "the recovery carries the same key" || bad "resolve_alert sends no key"
+grep -q "pagerduty_dedup_key" "$A" && ok "escalation re-pages carry the same key" || bad "escalation re-pages open new PagerDuty incidents"
+grep -q 'DockPanel Resolved: {}' "$U" && grep -q 'dockpanel:monitor:{}' "$U" && ok "a monitor recovery is a resolve on the monitor's key" || bad "a monitor recovery is sent as a trigger"
 echo "pass=$PASS fail=$FAIL"; [ "$FAIL" -eq 0 ]

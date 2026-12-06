@@ -301,7 +301,7 @@ async fn auto_restart_services(pool: &PgPool, agents: &AgentRegistry) {
                          </div>",
                         chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
                     );
-                    notifications::send_notification(pool, &channels, &subject, &incident_msg, &html).await;
+                    notifications::send_notification(pool, &channels, &subject, &incident_msg, &html, None).await;
                 }
 
                 // Panel notification
@@ -2142,7 +2142,7 @@ async fn security_check_canary_files(pool: &PgPool) {
 
             for (admin_id,) in &admins {
                 if let Some(channels) = super::notifications::get_user_channels(pool, *admin_id, None).await {
-                    super::notifications::send_notification(pool, &channels, &subject, &message, &html).await;
+                    super::notifications::send_notification(pool, &channels, &subject, &message, &html, None).await;
                 }
             }
 

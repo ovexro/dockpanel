@@ -121,6 +121,7 @@ pub fn start_worker(pool: PgPool) {
                     &notice.subject,
                     &notice.message,
                     &notice.message,
+                    None,
                 )
                 .await;
             }

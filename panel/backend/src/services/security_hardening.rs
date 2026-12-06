@@ -359,7 +359,7 @@ pub async fn alert_suspicious_ip(
 
     for (admin_id,) in admins {
         if let Some(channels) = super::notifications::get_user_channels(pool, admin_id, None).await {
-            super::notifications::send_notification(pool, &channels, &subject, &message, &html).await;
+            super::notifications::send_notification(pool, &channels, &subject, &message, &html, None).await;
         }
     }
 
@@ -406,7 +406,7 @@ pub async fn alert_lockdown(pool: &PgPool, reason: &str, triggered_by: &str) {
 
     for (admin_id,) in &admins {
         if let Some(channels) = super::notifications::get_user_channels(pool, *admin_id, None).await {
-            super::notifications::send_notification(pool, &channels, subject, &message, &html).await;
+            super::notifications::send_notification(pool, &channels, subject, &message, &html, None).await;
         }
     }
 
