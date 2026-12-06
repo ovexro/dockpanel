@@ -302,6 +302,7 @@ pub async fn update(
         // A password change must evict the user's live token(s) — same invariant as
         // reset_password (admin + self-service) and reseller update_user.
         crate::routes::auth::revoke_all_user_sessions(&state, id).await;
+        crate::routes::auth::revoke_user_api_keys(&state, id, None).await;
     }
 
     let ip = crate::routes::client_ip(&headers);
@@ -468,6 +469,7 @@ pub async fn reset_password(
     // Actually revoke the user's live token(s) so a stolen/active session cannot
     // survive the reset — matches the self-service reset path (auth.rs).
     crate::routes::auth::revoke_all_user_sessions(&state, id).await;
+    crate::routes::auth::revoke_user_api_keys(&state, id, None).await;
 
     tracing::info!("Password reset by admin {} for user {}", claims.email, user.email);
     let ip = crate::routes::client_ip(&headers);
@@ -552,6 +554,7 @@ pub async fn reset_2fa(
     // Same reasoning as `reset_password`: the account's authentication just
     // changed, so anything already holding a session on it starts again.
     crate::routes::auth::revoke_all_user_sessions(&state, id).await;
+    crate::routes::auth::revoke_user_api_keys(&state, id, None).await;
 
     tracing::info!("2FA reset by admin {} for user {}", claims.email, user.email);
     let ip = crate::routes::client_ip(&headers);
