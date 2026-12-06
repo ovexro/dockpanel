@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-eighty suites, **5012 assertions**, all green at the current commit:
+survivable. One-hundred-eighty suites, **5013 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -583,7 +583,7 @@ survivable. One-hundred-eighty suites, **5012 assertions**, all green at the cur
 | `reseller-user-slot-release-pin-e2e.sh` | 4 |
 | `mail-dnsbl-refusal-pin-e2e.sh` | 5 |
 | `el10-powerdns-rpm-pin-e2e.sh` | 8 |
-| `nginx-php-version-hardening-pin-e2e.sh` | 8 |
+| `nginx-php-version-hardening-pin-e2e.sh` | 9 |
 | `mail-smtps-webmail-pin-e2e.sh` | 10 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above

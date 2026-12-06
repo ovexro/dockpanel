@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Security — hide Nginx and PHP version headers by default
 
 - **Single-writer agent hardening (`services/nginx.rs`, `routes/php.rs`, `routes/service_installer.rs`, `main.rs`).** At startup, `dockpanel-agent` writes `/etc/nginx/conf.d/00-dockpanel-hardening.conf` (`server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, `proxy_hide_header X-Powered-By;`, validated with `nginx -t` and rolled back if an operator's `nginx.conf` already declares `server_tokens`) and `99-dockpanel-security.ini` (`expose_php = Off`) via `host_env::write_php_ini_dropin` (also triggered on PHP installs). Per-vhost site, webmail, panel frontend, and website Nginx configs also suppress version headers. Documented in `docs/guides/security-hardening.md`. Pin: `tests/nginx-php-version-hardening-pin-e2e.sh`.
+- **Fresh install restarts the agent after PHP (`scripts/setup.sh`).** `setup.sh` starts the agent before it installs PHP, so the agent's startup pass found no PHP configuration directory and `expose_php = Off` was only written after the next agent restart. Proven live on Debian 13 and AlmaLinux 9 (drop-in absent after a fresh install, present after the restart); `setup.sh` now restarts the agent once PHP is installed, so the agent stays the only writer.
 
 ### Fixed — Postfix SMTPS (port 465), webmail `sub_filter_types` warning, and RHEL mail docs
 

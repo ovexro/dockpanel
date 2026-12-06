@@ -176,6 +176,16 @@ else
   bad "duplicate hardening drop-in copy found in setup.sh or update.sh"
 fi
 
+# A fresh install starts the agent before PHP exists; its startup pass then
+# finds no PHP config directory. setup.sh must restart the agent after PHP.
+INSTALL_REC_FN=$(awk '/^install_recommended_services\(\)/{f=1} f{print} f&&/^}/{exit}' <<<"$SETUP_CODE")
+if has "$INSTALL_REC_FN" 'install_php' \
+   && [ "$(awk '/^ *install_php$/{a=NR} /systemctl restart dockpanel-agent/{b=NR} END{print (a&&b&&b>a)?1:0}' <<<"$INSTALL_REC_FN")" = 1 ]; then
+  ok "setup.sh restarts the agent after install_php so the startup pass writes the PHP drop-in"
+else
+  bad "setup.sh does not restart the agent after install_php (fresh installs keep expose_php On)"
+fi
+
 if has "$SEC_DOC_TXT" '00-dockpanel-hardening.conf' \
    && has "$SEC_DOC_TXT" 'server_tokens' \
    && has "$SEC_DOC_TXT" 'rolls back'; then

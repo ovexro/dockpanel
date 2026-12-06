@@ -1999,6 +1999,12 @@ install_recommended_services() {
     # PHP-FPM (needed for WordPress, PHP sites)
     install_php
 
+    # The agent writes the PHP version-disclosure drop-in at startup, and on a
+    # fresh install it started BEFORE PHP existed, so that pass found no PHP
+    # configuration directory and wrote nothing. Restart it now that PHP is in
+    # place: the agent stays the only writer, the script carries no copy.
+    systemctl restart dockpanel-agent > /dev/null 2>&1 || true
+
     # Certbot (needed for SSL certificates)
     if ! command -v certbot &> /dev/null; then
         if run "Installing Certbot" pkg_install certbot python3-certbot-nginx; then
