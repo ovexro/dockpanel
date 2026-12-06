@@ -185,10 +185,15 @@ pub async fn create(
     // Link affected components
     if let Some(component_ids) = &req.component_ids {
         for cid in component_ids {
+            // Only the caller's own components: the ids are public (the status page
+            // lists them), and resolving an incident clears the override of every
+            // component linked to it.
             let _ = sqlx::query(
-                "INSERT INTO managed_incident_components (incident_id, component_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+                "INSERT INTO managed_incident_components (incident_id, component_id) \
+                 SELECT $1, id FROM status_page_components WHERE id = $2 AND user_id = $3 \
+                 ON CONFLICT DO NOTHING"
             )
-            .bind(incident.id).bind(cid)
+            .bind(incident.id).bind(cid).bind(claims.sub)
             .execute(&state.db).await;
         }
     }
@@ -460,8 +465,9 @@ pub async fn post_update(
         // Clear status_override on linked components
         let _ = sqlx::query(
             "UPDATE status_page_components SET status_override = NULL \
-             WHERE id IN (SELECT component_id FROM managed_incident_components WHERE incident_id = $1)"
-        ).bind(id).execute(&state.db).await;
+             WHERE user_id = $2 \
+               AND id IN (SELECT component_id FROM managed_incident_components WHERE incident_id = $1)"
+        ).bind(id).bind(claims.sub).execute(&state.db).await;
 
         fire_event(&state.db, "incident.resolved", serde_json::json!({ "incident_id": id }));
 
@@ -716,10 +722,14 @@ pub async fn create_component(
     // Link monitors
     if let Some(monitor_ids) = &req.monitor_ids {
         for mid in monitor_ids {
+            // Only the caller's own monitors (the public page re-scopes by owner, so a
+            // foreign link showed nothing, but the row still named another tenant's id).
             let _ = sqlx::query(
-                "INSERT INTO status_page_component_monitors (component_id, monitor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+                "INSERT INTO status_page_component_monitors (component_id, monitor_id) \
+                 SELECT $1, id FROM monitors WHERE id = $2 AND user_id = $3 \
+                 ON CONFLICT DO NOTHING"
             )
-            .bind(comp.id).bind(mid)
+            .bind(comp.id).bind(mid).bind(claims.sub)
             .execute(&state.db).await;
         }
     }
