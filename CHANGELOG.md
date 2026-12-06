@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.248.0]
+
 ### Fixed — a `dp_` API key or a passkey survived a password reset, a password change and a 2FA reset
 
 - **Backend (`routes/auth.rs`, `routes/users.rs`, `routes/reseller_dashboard.rs`)**: an API key is authorized from `api_keys` (10-year lifetime) and a passkey login mints a session without the password or the TOTP step, so neither is reached by the session blacklist that every credential change already runs. An intruder who planted a key or a passkey with a stolen password kept access after the owner reset or changed the password. The self-service reset, the change-password, the admin and reseller password updates and the admin 2FA reset now delete the user's keys and passkeys (change-password spares the key that made the request); the owner re-enrols a passkey afterwards. Suspend, role change and delete already cut keys off, since the role is read fresh per request and the rows cascade.
