@@ -95,9 +95,11 @@ pub struct UpdatePolicyRequest {
 /// Reject obviously-invalid cron strings before they hit the DB. The
 /// scheduler's parser is 5-field whitespace-separated; same shape as the
 /// existing backup_policy_executor.
-fn is_valid_cron_5(field: &str) -> bool {
-    let parts: Vec<&str> = field.split_whitespace().collect();
-    parts.len() == 5 && parts.iter().all(|p| !p.is_empty() && p.len() <= 32)
+pub(crate) fn is_valid_cron_5(field: &str) -> bool {
+    // Exactly five fields (the matchers return false for any other count) and each
+    // one in the form the matchers understand. A shape-only check accepted `x y z w v`,
+    // which never matches, so the policy showed "enabled" and never ran.
+    field.split_whitespace().count() == 5 && crate::routes::git_deploys::is_valid_cron(field)
 }
 
 #[derive(serde::Serialize, sqlx::FromRow)]

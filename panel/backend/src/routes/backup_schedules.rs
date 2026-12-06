@@ -72,9 +72,8 @@ pub async fn set_schedule(
     let domain = get_site_domain(&state, id, &claims).await?;
 
     // Validate schedule format
-    let parts: Vec<&str> = body.schedule.split_whitespace().collect();
-    if parts.len() != 5 {
-        return Err(err(StatusCode::BAD_REQUEST, "Schedule must have 5 fields (minute hour day month weekday)"));
+    if !crate::routes::backup_orchestrator::is_valid_cron_5(&body.schedule) {
+        return Err(err(StatusCode::BAD_REQUEST, "Schedule must have 5 valid fields (minute hour day month weekday)"));
     }
 
     // Verify the destination exists and is one this user may send backups to.
@@ -198,15 +197,30 @@ pub async fn setup_status(
     .await
     .map_err(|e| internal_error("setup-status backups", e))?;
 
-    let (db_bk,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM database_backups")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| internal_error("setup-status db_backups", e))?;
+    // Counted per caller, like the site backups above. These two were global, so a
+    // brand-new user whose neighbour had ever backed up a database or volume saw the
+    // onboarding step "Set up backups" already done.
+    let (db_bk,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM database_backups db \
+         JOIN databases d ON d.id = db.database_id \
+         JOIN sites s ON d.site_id = s.id AND s.user_id = $1",
+    )
+    .bind(claims.sub)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("setup-status db_backups", e))?;
 
-    let (vol_bk,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM volume_backups")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| internal_error("setup-status volume_backups", e))?;
+    // Volume backups are an admin feature and carry a server, not an owner.
+    let (vol_bk,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM volume_backups vb \
+         JOIN servers sv ON sv.id = vb.server_id AND (sv.is_local OR sv.user_id = $1) \
+         WHERE $2",
+    )
+    .bind(claims.sub)
+    .bind(claims.role == "admin")
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("setup-status volume_backups", e))?;
 
     Ok(Json(BackupSetupStatus {
         has_schedule: schedule_count > 0,

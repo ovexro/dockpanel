@@ -5,6 +5,7 @@
 #  - prune matches a site's exact archive name, not the `{domain}-` prefix
 #  - a backup policy cannot name another admin's server or destination
 #  - the verification and drill lists are scoped to the caller's servers
+#  - schedule/policy crons are checked by content, and the onboarding status counts only the caller's backups
 #   run: bash tests/backup-refs-and-keys-pin-e2e.sh
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,4 +33,10 @@ for fn in list_verifications list_drills; do
   body=$(awk -v f="pub async fn $fn" 'index($0,f){g=1} g{print} g&&/^}/{exit}' "$ORC")
   grep -q 'sv.user_id = \$3' <<<"$body" && ok "$fn is scoped to the caller's servers" || bad "$fn is not scoped"
 done
+SCH="$REPO/panel/backend/src/routes/backup_schedules.rs"
+grep -q 'is_valid_cron(field)' "$ORC" && ok "policy cron is checked by content" || bad "policy cron is shape-only"
+grep -q 'is_valid_cron_5(&body.schedule)' "$SCH" && ok "per-site schedule uses the same cron check" || bad "per-site schedule is not content-checked"
+body=$(awk '/pub async fn setup_status/{g=1} g{print}' "$SCH")
+grep -q 'COUNT(\*) FROM database_backups"' <<<"$body" && bad "setup_status counts every user's database backups" || ok "setup_status scopes database backups to the caller"
+grep -q 'COUNT(\*) FROM volume_backups"' <<<"$body" && bad "setup_status counts every user's volume backups" || ok "setup_status scopes volume backups to the caller"
 echo "pass=$PASS fail=$FAIL"; [ "$FAIL" -eq 0 ]
