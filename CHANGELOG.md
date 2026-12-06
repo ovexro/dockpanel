@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — cloning a site always failed at the nginx step, and a refused document root left files behind
+
+- **Backend (`routes/sites.rs`)**: the clone sent `"root": "/var/www"` to the agent, which requires a root strictly under `/var/www/`, so every clone answered 400 after the files were copied and the site row inserted. The clone now sends no root, like site creation: the agent derives `/var/www/{domain}`.
+- **Agent (`routes/nginx.rs`)**: the document-root check ran after the vhost had been renamed into service (and after a node/python systemd unit was created), so a refused root still left both behind a 400. It now runs first, as the pure `document_root_is_allowed`, with a unit test.
+- Pin `tests/site-clone-root-pin-e2e.sh` (3 arms, fails on the old code).
+
 ### Security — a 2FA code can be used only once (RFC 6238 section 5.2)
 
 - **Backend (`panel/backend/src/routes/auth.rs`, `routes/users.rs`, migration `20261206000000_totp_last_step.sql`)**: every 2FA door (enrol, login second step, disable, recovery-code regeneration, re-authentication) called the stateless `TOTP::check_current`, so a code stayed redeemable for its whole 30 s step plus one step of skew on each side. Driven against a running panel: the same code was accepted at the login second step three times in a row, including the code that had just enrolled the factor. A new `totp_redeem` helper matches the previous/current/next step in constant time and claims the matched step with one conditional `UPDATE users SET totp_last_step` (strictly increasing), so a replay and two concurrent requests carrying one code cannot both pass (6 concurrent redeems of one code: exactly one 200). A new secret, disabling 2FA and the admin 2FA reset clear the spent step. A code you just used is refused until the next one appears (up to 30 s).

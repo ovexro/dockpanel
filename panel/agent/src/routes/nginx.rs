@@ -97,6 +97,11 @@ struct SiteStatusResponse {
     ssl_expiry: Option<String>,
 }
 
+/// A caller-supplied document root must be a path strictly under `/var/www/`.
+fn document_root_is_allowed(root: &str) -> bool {
+    root.starts_with("/var/www/") && !root.contains("..")
+}
+
 /// PUT /nginx/sites/:domain — Create or update site nginx config.
 async fn put_site(
     State(state): State<AppState>,
@@ -112,6 +117,18 @@ async fn put_site(
                 message: "Invalid domain format".into(),
             }),
         ));
+    }
+
+    // Validate the document root BEFORE anything is written. This check used to
+    // sit after the vhost had been renamed into service, so a refused root still
+    // left a vhost (and, for node/python, a systemd unit) behind a 400.
+    if let Some(ref root) = config.root
+        && !document_root_is_allowed(root)
+    {
+        return Err((StatusCode::BAD_REQUEST, Json(NginxResponse {
+            success: false,
+            message: "Document root must be under /var/www/".into(),
+        })));
     }
 
     // Create app service for node/python runtimes
@@ -326,16 +343,6 @@ async fn put_site(
     // Create document root with default index.html
     // Nginx templates use: root {{ root }}/{{ domain }}/public (for static/PHP)
     // So we need to create the /public subdirectory for non-proxy runtimes
-    // Validate document root
-    if let Some(ref root) = config.root {
-        if !root.starts_with("/var/www/") || root.contains("..") {
-            return Err((StatusCode::BAD_REQUEST, Json(NginxResponse {
-                success: false,
-                message: "Document root must be under /var/www/".into(),
-            })));
-        }
-    }
-
     let default_root = format!("/var/www/{domain}");
     let doc_root = config.root.as_deref().unwrap_or(&default_root);
     let actual_root =
@@ -2957,5 +2964,20 @@ mod traffic_delta_tests {
             TrafficDeltaQuery { last_inode: None, last_size: None }.as_pair(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod document_root_tests {
+    use super::document_root_is_allowed;
+
+    #[test]
+    fn a_root_must_be_strictly_under_var_www() {
+        assert!(document_root_is_allowed("/var/www/example.com"));
+        // The bare parent was what site cloning used to send: it never passed.
+        assert!(!document_root_is_allowed("/var/www"));
+        assert!(!document_root_is_allowed("/var/www/../etc"));
+        assert!(!document_root_is_allowed("/var/wwwx/a"));
+        assert!(!document_root_is_allowed("/etc"));
     }
 }

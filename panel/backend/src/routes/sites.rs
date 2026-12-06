@@ -2937,8 +2937,10 @@ pub async fn clone_site(
     // Set up nginx for new site
     let mut nginx_body = serde_json::json!({
         "runtime": source.runtime,
-        "root": "/var/www",
     });
+    // No "root": the agent derives /var/www/{domain} itself, exactly as for a new
+    // site, and refuses a bare "/var/www" (it must be strictly under it), so
+    // sending one failed every clone after the files had been copied.
     if let Some(port) = source.proxy_port {
         nginx_body["proxy_port"] = serde_json::json!(port);
     }
