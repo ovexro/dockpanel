@@ -412,7 +412,7 @@ survivable. One-hundred-eighty suites, **5014 assertions**, all green at the cur
 | `carry-sweep-pin-e2e.sh` | 89 |
 | `ssl-controls-pin-e2e.sh` | 145 |
 | `db-import-pin-e2e.sh` | 53 |
-| `mail-smtp-dkim-pin-e2e.sh` | 25 |
+| `mail-smtp-dkim-pin-e2e.sh` | 26 |
 | `mail-auth-autosleep-pin-e2e.sh` | 28 |
 | `site-backup-databases-pin-e2e.sh` | 52 |
 | `git-deploy-sandbox-pin-e2e.sh` | 42 |
