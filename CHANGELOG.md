@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — PowerDNS config path, SELinux labels, and schema lookup on RPM distros
+
+- **RPM `/etc/pdns/pdns.conf` path, sandbox heal & SELinux (`dockpanel-agent.service`, `services/agent_unit.rs`, `routes/service_installer.rs`).** Maps PowerDNS config writes by package-manager family (`/etc/pdns` on RPM, `/etc/powerdns` on Debian/Ubuntu — never by probing directory existence), adds optional `-/etc/pdns` to `ReadWritePaths` (and updates `heal_agent_unit()` to skip `EROFS` on missing optional `-`-prefixed paths so already-hardened fleet agents swap in the updated unit cleanly), restores SELinux context on `pdns.conf`, labels `/var/lib/powerdns` (`pdns_var_lib_t`, fallback `named_cache_t`, logging a warning if all types fail and best-effort installing `policycoreutils-python-utils` when `semanage` is absent on SELinux hosts), probes RPM PostgreSQL schema doc paths, and cleans both config paths on uninstall. Pin: `tests/el10-powerdns-rpm-pin-e2e.sh`.
+
 ### Fixed — tri-state WAF (ModSecurity) availability reporting and UI gating
 
 - **Agent (`panel/agent/src/services/pkg.rs`, `routes/service_installer.rs`)**: added a tri-state `pkg::check_availability` (`Available` / `NotAvailable` / `Unknown`) backed by pure parsers (`parse_dnf_repoquery_availability`, `parse_apt_policy_availability`) and a short-timeout (`8 s`) cached probe in `GET /services/install-status` (`5 min` TTL for definite results, `30 s` for `Unknown`, invalidated on install/uninstall). Metadata/network errors and empty `/var/lib/apt/lists` return `Unknown` (`available: null`) instead of claiming the package does not exist; RPM messages note EPEL availability on EL9 vs. absence on EL10; `POST /services/install/waf` returns HTTP `501` only on confirmed `NotAvailable`.

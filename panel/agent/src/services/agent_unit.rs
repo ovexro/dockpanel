@@ -71,12 +71,27 @@ const UNIT_PATH: &str = "/etc/systemd/system/dockpanel-agent.service";
 /// Mirrors `agent_rwp_dirs()` in `setup.sh`/`update.sh`, against the same source
 /// text, so the three installers cannot disagree about which directories a
 /// working sandbox needs.
-pub fn read_write_paths(unit: &str) -> Vec<&str> {
+/// Parse `ReadWritePaths=` entries as `(path, optional)` pairs where `optional`
+/// is true for systemd `-`-prefixed paths (which systemd tolerates missing at
+/// unit start).
+pub fn read_write_path_entries(unit: &str) -> Vec<(&str, bool)> {
     unit.lines()
         .filter_map(|l| l.strip_prefix("ReadWritePaths="))
         .flat_map(|v| v.split_whitespace())
-        .map(|p| p.strip_prefix('-').unwrap_or(p))
-        .filter(|p| p.starts_with('/'))
+        .filter_map(|raw| {
+            let (path, optional) = match raw.strip_prefix('-') {
+                Some(p) => (p, true),
+                None => (raw, false),
+            };
+            path.starts_with('/').then_some((path, optional))
+        })
+        .collect()
+}
+
+pub fn read_write_paths(unit: &str) -> Vec<&str> {
+    read_write_path_entries(unit)
+        .into_iter()
+        .map(|(p, _)| p)
         .collect()
 }
 
@@ -104,9 +119,20 @@ pub async fn heal_agent_unit() {
     // Guard 1 — the namespace mount. Must happen BEFORE the unit is swapped:
     // an unprefixed entry that is missing at start makes the agent unstartable,
     // and by then there is no agent left to fix it.
-    for dir in read_write_paths(AGENT_UNIT) {
+    for (dir, optional) in read_write_path_entries(AGENT_UNIT) {
         if !Path::new(dir).exists() {
             if let Err(e) = std::fs::create_dir_all(dir) {
+                // An already-hardened fleet agent runs under ProtectSystem=strict
+                // with its previous ReadWritePaths, so creating a newly added
+                // optional `-`-prefixed path (e.g. `-/etc/pdns`) fails EROFS.
+                // Systemd tolerates missing `-` entries at start, so continue
+                // rather than aborting the unit swap.
+                if optional && e.raw_os_error() == Some(libc::EROFS) {
+                    tracing::info!(
+                        "agent unit heal: skipping pre-create of optional {dir} (read-only sandbox)"
+                    );
+                    continue;
+                }
                 tracing::warn!("agent unit heal: could not create {dir}: {e} — not swapping the unit");
                 return;
             }
@@ -202,5 +228,12 @@ mod tests {
             !paths.iter().any(|p| p.starts_with('-')),
             "the `-` prefix must be stripped before these are handed to mkdir"
         );
+    }
+
+    #[test]
+    fn read_write_path_entries_marks_pdns_optional_and_nginx_required() {
+        let entries = read_write_path_entries(AGENT_UNIT);
+        assert!(entries.contains(&("/etc/pdns", true)));
+        assert!(entries.contains(&("/etc/nginx", false)));
     }
 }
