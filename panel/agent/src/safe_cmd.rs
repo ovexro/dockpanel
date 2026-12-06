@@ -252,6 +252,82 @@ fn serialise_package_ops(argv: &mut Vec<std::ffi::OsString>) -> bool {
     true
 }
 
+/// Binaries that leave the transient unit's SELinux domain when exec'd: the
+/// shadow-utils (`useradd` and friends run as `useradd_t`/`groupadd_t`) and the
+/// labelling tools (`restorecon`/`setfiles` run as `setfiles_t`). All are
+/// short-lived and none daemonises.
+const DOMAIN_TRANSITIONING: &[&str] = &[
+    "useradd", "usermod", "userdel", "groupadd", "groupmod", "groupdel", "restorecon", "setfiles",
+    "semanage",
+];
+
+/// What the shell runs, with the real command as `"$@"`.
+///
+/// Written with plain `$`; [`pipe_capture`] doubles every `$` because systemd
+/// expands `$VAR` in a transient unit's command line (see
+/// [`escape_dollar_for_systemd_run`]).
+///
+/// Plain pipelines, not `>(...)` process substitutions: bash 5.1 (EL9) does not
+/// reliably `wait` for those, and 5 of 30 measured runs lost the output because
+/// the unit stopped before `cat` had written it. Every member of a pipeline is
+/// waited for. The command's stderr goes to the inner `cat`, its stdout through
+/// fd 3 to the outer one; `PIPESTATUS[0]` carries its exit code out of both.
+const PIPE_CAPTURE_SCRIPT: &str =
+    r#"{ "$@" 2>&1 1>&3 3>&- | cat >&2; exit ${PIPESTATUS[0]}; } 3>&1 | cat; exit ${PIPESTATUS[0]}"#;
+
+/// Route the output of a domain-transitioning binary through pipes, not
+/// straight into the capture files.
+///
+/// # Why
+///
+/// The capture files are opened by PID1 (`StandardOutput=file:`). On an
+/// enforcing RHEL-family host the command then inherits that descriptor, and
+/// the moment it transitions into `useradd_t`/`groupadd_t`/`setfiles_t` SELinux
+/// denies the write: 2 AVCs per call, and the command's own stdout/stderr never
+/// reaches us. The exit code survives, so nothing fails, but the error text
+/// ("user already exists") is gone. Measured on AlmaLinux 9.8 (s22):
+///
+/// * the file is labelled by PID1's `type_transition` (`init_var_lib_t`, or
+///   `init_var_run_t` under /run), so moving [`CAPTURE_DIR`] does not help;
+/// * pre-labelling the file `var_run_t` fixes `useradd_t` and `setfiles_t` but
+///   `groupadd_t` stays denied;
+/// * no label exists that PID1 and all of those domains may write.
+///
+/// A pipe made by the unit's own shell is labelled with the shell's domain, and
+/// a domain transition always keeps access to its parent's inherited pipes (the
+/// same reason the command works from an interactive shell). The shell's `cat`
+/// children then write the capture files. 0 AVC, exit code and the stdout/stderr
+/// split are preserved.
+///
+/// Only the listed binaries get this: waiting for the pipes to drain would hang
+/// on a command that leaves a background process holding its stdout (`apt`,
+/// `dnf`, `sh -c '... &'`), which a plain file descriptor never did.
+fn pipe_capture(argv: &mut Vec<std::ffi::OsString>) {
+    let Some(sep) = argv.iter().position(|a| a == "--") else {
+        return;
+    };
+    let Some(first) = argv.get(sep + 1) else {
+        return;
+    };
+    let name = std::path::Path::new(first)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !DOMAIN_TRANSITIONING.contains(&name.as_str()) {
+        return;
+    }
+    let script = std::ffi::OsString::from(PIPE_CAPTURE_SCRIPT.replace('$', "$$"));
+    argv.splice(
+        sep + 1..sep + 1,
+        [
+            std::ffi::OsString::from("/bin/bash"),
+            std::ffi::OsString::from("-c"),
+            script,
+            std::ffi::OsString::from("dockpanel-capture"),
+        ],
+    );
+}
+
 pub struct UnsandboxedCommand {
     argv: Vec<std::ffi::OsString>,
 }
@@ -284,6 +360,7 @@ impl UnsandboxedCommand {
     /// Run to completion, returning the inner command's status and output.
     pub async fn output(&mut self) -> std::io::Result<std::process::Output> {
         serialise_package_ops(&mut self.argv);
+        pipe_capture(&mut self.argv);
         let cap = Capture::new()?;
         let mut cmd = tokio::process::Command::new("systemd-run");
         cmd.env_clear();
@@ -532,6 +609,7 @@ impl UnsandboxedCommandSync {
 
     /// Run to completion, returning the inner command's status and output.
     pub fn output(&mut self) -> std::io::Result<std::process::Output> {
+        pipe_capture(&mut self.argv);
         let cap = Capture::new()?;
         let mut cmd = std::process::Command::new("systemd-run");
         cmd.env_clear();
@@ -903,6 +981,167 @@ mod tests {
             argv_of(&cmd)[argv_of(&cmd).iter().position(|a| a == "--").unwrap() + 1..],
             ["useradd", "-u", "30001", "-d", "/var/dockpanel-sftp/example.com", "sftp30001"]
         );
+    }
+
+    #[test]
+    fn domain_transitioning_binaries_are_wrapped_for_pipe_capture() {
+        for bin in ["useradd", "groupadd", "usermod", "restorecon", "setfiles", "semanage"] {
+            let mut cmd = safe_command_unsandboxed(bin, &[]);
+            cmd.args(["-x", "$6$salt"]);
+            pipe_capture(&mut cmd.argv);
+            let argv = argv_of(&cmd);
+            let sep = argv.iter().position(|a| a == "--").unwrap();
+            assert_eq!(argv[sep + 1], "/bin/bash", "{bin}");
+            assert_eq!(argv[sep + 2], "-c");
+            assert_eq!(argv[sep + 4], "dockpanel-capture");
+            assert_eq!(argv[sep + 5], bin, "the real command follows the wrapper");
+            assert_eq!(argv[sep + 6], "-x");
+            assert_eq!(argv[sep + 7], "$$6$$salt", "caller arguments keep their `$` escaping");
+            // every `$` of the script itself is doubled for systemd
+            assert!(!argv[sep + 3].replace("$$", "").contains('$'), "{}", argv[sep + 3]);
+        }
+    }
+
+    /// apt/dnf/sh may leave a background process holding stdout; waiting for a
+    /// pipe to drain would hang on it, so they keep the plain file capture.
+    #[test]
+    fn other_binaries_keep_plain_file_capture() {
+        for bin in ["dnf", "apt-get", "sh", "bash", "chown", "chcon", "postfix", "curl"] {
+            let mut cmd = safe_command_unsandboxed(bin, &[]);
+            cmd.arg("x");
+            let before = argv_of(&cmd);
+            pipe_capture(&mut cmd.argv);
+            assert_eq!(argv_of(&cmd), before, "{bin} must not be wrapped");
+        }
+    }
+
+    #[test]
+    fn pipe_capture_is_idempotent() {
+        let mut cmd = safe_command_unsandboxed("useradd", &[]);
+        cmd.arg("x");
+        pipe_capture(&mut cmd.argv);
+        let once = argv_of(&cmd);
+        pipe_capture(&mut cmd.argv);
+        assert_eq!(argv_of(&cmd), once);
+    }
+
+    /// The wrapper's own behaviour, run as the unit would run it (systemd's
+    /// `$$` -> `$` expansion undone): exit code kept, stdout and stderr kept
+    /// apart, and nothing lost on a large output.
+    #[test]
+    fn pipe_capture_script_keeps_status_streams_and_large_output() {
+        let run = |inner: &str| {
+            std::process::Command::new("/bin/bash")
+                .args(["-c", PIPE_CAPTURE_SCRIPT, "dockpanel-capture", "sh", "-c", inner])
+                .output()
+                .expect("bash runs")
+        };
+        let o = run("echo to-out; echo to-err >&2; exit 7");
+        assert_eq!(o.status.code(), Some(7));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "to-out\n");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "to-err\n");
+
+        let o = run("head -c 3000000 /dev/zero | tr '\\0' o; head -c 2000000 /dev/zero | tr '\\0' e >&2");
+        assert_eq!(o.status.code(), Some(0));
+        assert_eq!(o.stdout.len(), 3_000_000);
+        assert_eq!(o.stderr.len(), 2_000_000);
+    }
+
+    /// LIVE proof, by hand, as root on an ENFORCING SELinux host (AlmaLinux/Rocky),
+    /// where the AVC-free result is what is being measured:
+    ///
+    ///     mkdir -p /var/lib/dockpanel/t
+    ///     TMPDIR=/var/lib/dockpanel/t <test-binary> --ignored --nocapture live_selinux
+    ///     ausearch -m avc -ts recent | grep dockpanel-test-capture   # expect nothing
+    ///
+    /// `TMPDIR` matters: PID1 may not write `tmp_t`, so the default /tmp capture
+    /// directory of a test run cannot work on that family.
+    #[test]
+    #[ignore]
+    fn live_selinux_pipe_capture_through_the_real_runners() {
+        use std::process::Output;
+        fn text(b: &[u8]) -> String {
+            String::from_utf8_lossy(b).into_owned()
+        }
+        let sync = |bin: &str, args: &[&str]| -> Output {
+            let mut c = safe_command_sync_unsandboxed(bin, &[]);
+            c.args(args);
+            c.output().expect("systemd-run ran")
+        };
+        let _ = sync("groupadd", &["dpcapprobe"]);
+        let o = sync("groupadd", &["dpcapprobe"]);
+        println!("groupadd again: rc={:?} err={:?}", o.status.code(), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(9));
+        assert!(text(&o.stderr).contains("already exists"), "groupadd stderr lost: {:?}", text(&o.stderr));
+
+        let _ = sync("useradd", &["-r", "-M", "-N", "-s", "/sbin/nologin", "dpcapuser"]);
+        let o = sync("useradd", &["-r", "-M", "-N", "-s", "/sbin/nologin", "dpcapuser"]);
+        println!("useradd again: rc={:?} err={:?}", o.status.code(), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(9));
+        assert!(text(&o.stderr).contains("already exists"), "useradd stderr lost: {:?}", text(&o.stderr));
+
+        let o = sync("usermod", &["-c", "dpcap", "nosuchdpcapuser"]);
+        println!("usermod missing: rc={:?} err={:?}", o.status.code(), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(6));
+        assert!(text(&o.stderr).contains("does not exist"), "usermod stderr lost: {:?}", text(&o.stderr));
+
+        std::fs::write("/var/lib/dockpanel/t/dpcap.txt", "x").unwrap();
+        let o = sync("restorecon", &["-v", "/var/lib/dockpanel/t/dpcap.txt"]);
+        println!("restorecon: rc={:?} out={:?} err={:?}", o.status.code(), text(&o.stdout), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(0));
+
+        let o = sync("restorecon", &["-v", "/nonexistent/dpcap"]);
+        println!("restorecon missing: rc={:?} err={:?}", o.status.code(), text(&o.stderr));
+        assert_ne!(o.status.code(), Some(0));
+        assert!(text(&o.stderr).contains("No such file"), "restorecon stderr lost: {:?}", text(&o.stderr));
+
+        // the async runner goes through the same wrapper
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let o = rt.block_on(async {
+            safe_command_unsandboxed("groupadd", &[]).arg("dpcapprobe").output().await.unwrap()
+        });
+        println!("async groupadd again: rc={:?} err={:?}", o.status.code(), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(9));
+        assert!(text(&o.stderr).contains("already exists"));
+
+        // a command that stays outside the list is unchanged (plain file capture)
+        let o = sync("sh", &["-c", "echo plain-out; echo plain-err >&2; exit 3"]);
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(text(&o.stdout), "plain-out\n");
+        assert_eq!(text(&o.stderr), "plain-err\n");
+
+        // cleanup of what this test made
+        let _ = sync("userdel", &["dpcapuser"]);
+        let _ = sync("groupdel", &["dpcapprobe"]);
+    }
+
+    /// CONTROL for the live test above: the same commands with the OLD capture
+    /// shape (the command exec'd directly in the unit, no wrapper). On an
+    /// enforcing host this must report the lost stderr that the wrapper fixes.
+    #[test]
+    #[ignore]
+    fn live_selinux_control_without_the_wrapper() {
+        let cap = Capture::new().unwrap();
+        let mut argv = unsandboxed_prefix("groupadd", &[]);
+        argv.push("dpcapctl".into());
+        let run = |argv: &Vec<std::ffi::OsString>, cap: &Capture| {
+            std::process::Command::new("systemd-run")
+                .args(cap.properties())
+                .args(argv)
+                .output()
+                .unwrap()
+        };
+        let _ = run(&argv, &cap);
+        let o = cap_finish_after(run(&argv, &cap), cap);
+        println!("CONTROL groupadd again: rc={:?} err={:?}", o.status.code(), String::from_utf8_lossy(&o.stderr));
+        let mut argv = unsandboxed_prefix("groupdel", &[]);
+        argv.push("dpcapctl".into());
+        let cap = Capture::new().unwrap();
+        let _ = run(&argv, &cap);
+    }
+
+    fn cap_finish_after(raw: std::process::Output, cap: Capture) -> std::process::Output {
+        cap.finish(raw)
     }
 
     /// `insert_unit_arg` must land `--unit=` immediately before the `--`

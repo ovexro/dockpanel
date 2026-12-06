@@ -244,7 +244,7 @@ honest:
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
 | HTTP routes | 842 (546 backend + 296 agent) | derived | every commit |
-| Regression-pin assertions | 5014 (180 suites) | derived | every commit |
+| Regression-pin assertions | 5033 (181 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
 | DB migrations | 145 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
@@ -274,7 +274,7 @@ we no longer know.
 | Idle RAM of the whole default install over bare Debian 12 (measured 2026-11-25): DockPanel ~220 MB, CloudPanel ~680 MB, HestiaCP ~1,450 MB; cPanel and Plesk not measurable (vendor minimums 2 GB / 1 GB) | COMPARISON.md, README.md, dockpanel.dev | 2026-11-25 | 180 |
 | Competitor pricing and plan limits (cPanel Solo $29.99, Plesk ~$13+, RunCloud from $9, Ploi $10 with a free plan) | COMPARISON.md, README.md, dockpanel.dev | 2026-11-25 | 180 |
 | Screenshots still resemble the shipped UI | README.md, dockpanel.dev | 2026-11-25 | 90 |
-| The advertised install one-liner is the one we support | README.md, dockpanel.dev | 2026-11-25 | 180 |
+| The advertised install one-liner is the one we support | README.md, dockpanel.dev | 2026-11-25 | 181 |
 
 The register's `measured` rows above expire too, on a 120-day budget declared in
 that script.
