@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — any admin could read another admin's shared terminal output through the settings
+
+- **Backend (`routes/settings.rs`)**: a terminal share (up to 500 KB of one admin's terminal output) is stored as a `terminal_share_<id>` row in the `settings` table. The share list and revoke are scoped to the creating admin, but `GET /api/settings` and the config export returned every row, so any other admin read it. Both now leave the panel's own rows out through one predicate. Measured with two admins: failed on the old code, passes now; real keys are still returned.
+- Pin `tests/settings-internal-rows-pin-e2e.sh` (3 arms: fails on the old code).
+
 ### Fixed — the site terminal did not open on the RHEL family, and an upload answered with the server's path
 
 - **Agent (`routes/terminal.rs`, `routes/security.rs`)**: a site terminal drops to the site's web user, but the forked child looked up the literal `www-data`. On the RHEL family (`apache`/`nginx`) that user does not exist, so every site shell exited at once without a word. The user is now resolved before the fork (a host without it answers "cannot open a site shell: …"), and the panic button's backstop `pkill` uses the same user.

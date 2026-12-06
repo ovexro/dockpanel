@@ -120,6 +120,14 @@ pub const ALLOWED_KEYS: &[&str] = &[
 // passing case until `SENSITIVE_SETTINGS_SQL` there names it too.
 pub(crate) const SENSITIVE_KEYS: &[&str] = &["smtp_password", "pdns_api_key", "ai_diagnosis_api_key"];
 
+/// Rows in `settings` that are the panel's own state, not configuration: a
+/// terminal share is up to 500 KB of one admin's terminal output, stored here
+/// under `terminal_share_<id>` with its owner. `terminal.rs` scopes the share
+/// list and revoke to the owner, but `GET /api/settings` and the config export
+/// returned every row, so any other admin read it (measured with two admins).
+/// Both readers filter with this one predicate.
+const NOT_INTERNAL_ROW: &str = "key NOT LIKE 'terminal\\_share\\_%'";
+
 /// Whether a settings key should be masked in the GET response / encrypted at
 /// rest — `SENSITIVE_KEYS` plus every `_client_secret` key. Previously
 /// `list()` hand-duplicated this as five hardcoded key-name comparisons, a
@@ -183,10 +191,11 @@ pub async fn list(
     AdminUser(_claims): AdminUser,
 ) -> Result<Json<HashMap<String, String>>, ApiError> {
 
-    let rows: Vec<SettingRow> = sqlx::query_as("SELECT key, value FROM settings")
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| internal_error("list settings", e))?;
+    let rows: Vec<SettingRow> =
+        sqlx::query_as(&format!("SELECT key, value FROM settings WHERE {NOT_INTERNAL_ROW}"))
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| internal_error("list settings", e))?;
 
     let map: HashMap<String, String> = rows
         .into_iter()
@@ -757,10 +766,11 @@ pub async fn export_config(
     State(state): State<AppState>,
     AdminUser(claims): AdminUser,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rows: Vec<SettingRow> = sqlx::query_as("SELECT key, value FROM settings")
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| internal_error("export config", e))?;
+    let rows: Vec<SettingRow> =
+        sqlx::query_as(&format!("SELECT key, value FROM settings WHERE {NOT_INTERNAL_ROW}"))
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| internal_error("export config", e))?;
 
     let map: HashMap<String, String> = rows
         .into_iter()
