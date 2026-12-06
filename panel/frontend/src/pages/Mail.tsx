@@ -92,7 +92,7 @@ interface DnsCheckItem {
 // card must render — "clean" is reserved for a run in which every zone was asked.
 interface BlacklistReport {
   ip: string;
-  results: { rbl: string; name: string; listed: boolean | null; checked: boolean }[];
+  results: { rbl: string; name: string; listed: boolean | null; checked: boolean; refused?: boolean; reason?: string | null }[];
   listed_count: number;
   checked_count: number;
   total_count: number;
@@ -806,7 +806,7 @@ export default function Mail() {
               <div key={r.rbl} className="flex items-center gap-2 text-xs py-1">
                 <div className={`w-2 h-2 rounded-full shrink-0 ${!r.checked ? "bg-dark-400" : r.listed ? "bg-danger-400" : "bg-rust-500"}`} />
                 <span className={!r.checked ? "text-dark-400" : r.listed ? "text-danger-400" : "text-dark-300"}>
-                  {r.name}{!r.checked && " — no answer"}
+                  {r.name}{!r.checked && (r.refused ? " — query refused (public DNS blocked — use a local resolver)" : " — no answer")}
                 </span>
               </div>
             ))}
