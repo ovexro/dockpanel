@@ -625,7 +625,7 @@ pub async fn register_complete(
 
     // Tell the OWNER, not the admins. A planted credential is durable mainly
     // because it is silent: the activity log is not a surface anyone watches,
-    // and no reset removes the row once it exists. `None` here would notify
+    // and until the credential-change paths started deleting passkeys (`auth::revoke_user_credentials`) no reset removed the row once it existed. `None` here would notify
     // every administrator — that is, everyone except the person affected.
     crate::services::notifications::notify_panel(
         &state.db,

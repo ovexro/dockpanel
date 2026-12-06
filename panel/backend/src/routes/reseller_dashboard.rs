@@ -329,7 +329,7 @@ pub async fn update_user(
         // A password reset must evict the user's live token(s) (mirrors the admin
         // users::reset_password fix) — otherwise a stolen session survives the reset.
         crate::routes::auth::revoke_all_user_sessions(&state, id).await;
-        crate::routes::auth::revoke_user_api_keys(&state, id, None).await;
+        crate::routes::auth::revoke_user_credentials(&state, id, None).await;
     }
 
     let ip = crate::routes::client_ip(&headers);

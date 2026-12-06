@@ -6,10 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed — a `dp_` API key survived a password reset, a password change and a 2FA reset
+### Fixed — a `dp_` API key or a passkey survived a password reset, a password change and a 2FA reset
 
-- **Backend (`routes/auth.rs`, `routes/users.rs`, `routes/reseller_dashboard.rs`)**: an API key is authorized from `api_keys`, not from the JWT session blacklist, so every credential change that evicted the user's sessions left their keys (10-year lifetime) working: an intruder who minted a key with a stolen password kept access after the owner reset or changed the password. The self-service reset, the change-password, the admin and reseller password updates and the admin 2FA reset now delete the user's keys (change-password spares the key that made the request). Suspend, role change and delete already cut keys off, since the role is read fresh per request and the rows cascade.
-- Pin `tests/api-keys-revoked-on-credential-change-pin-e2e.sh`; measured live (all three paths left the key at 200 before the fix).
+- **Backend (`routes/auth.rs`, `routes/users.rs`, `routes/reseller_dashboard.rs`)**: an API key is authorized from `api_keys` (10-year lifetime) and a passkey login mints a session without the password or the TOTP step, so neither is reached by the session blacklist that every credential change already runs. An intruder who planted a key or a passkey with a stolen password kept access after the owner reset or changed the password. The self-service reset, the change-password, the admin and reseller password updates and the admin 2FA reset now delete the user's keys and passkeys (change-password spares the key that made the request); the owner re-enrols a passkey afterwards. Suspend, role change and delete already cut keys off, since the role is read fresh per request and the rows cascade.
+- Pin `tests/credentials-revoked-on-credential-change-pin-e2e.sh`; measured live (key at 200 and passkey rows left standing on all three paths before the fix).
 
 ### Fixed — a reseller's user quota never got a slot back when an administrator deleted or promoted the user
 

@@ -606,15 +606,21 @@ pub async fn revoke_all_user_sessions(state: &AppState, user_id: uuid::Uuid) {
     }
 }
 
-/// Delete a user's `dp_` API keys (`keep` = the key the current request used, if any).
-/// `AuthUser` authorizes a key straight from `api_keys`, so the session blacklist
-/// above never touches it: a key minted with a stolen password would outlive the
-/// password reset / change / 2FA reset meant to cut the intruder off. Called from
-/// every credential-change path next to `revoke_all_user_sessions`.
-pub async fn revoke_user_api_keys(state: &AppState, user_id: uuid::Uuid, keep: Option<uuid::Uuid>) {
+/// Delete a user's long-lived credentials that the session blacklist cannot reach:
+/// `dp_` API keys (`keep` = the key the current request used, if any) and passkeys.
+/// `AuthUser` authorizes a key straight from `api_keys`, and a passkey login mints a
+/// fresh session without the password or the TOTP step, so a key or passkey planted
+/// with a stolen password would outlive the password reset / change / 2FA reset meant
+/// to cut the intruder off. Called from every credential-change path next to
+/// `revoke_all_user_sessions`.
+pub async fn revoke_user_credentials(state: &AppState, user_id: uuid::Uuid, keep: Option<uuid::Uuid>) {
     let _ = sqlx::query("DELETE FROM api_keys WHERE user_id = $1 AND ($2::uuid IS NULL OR id <> $2)")
         .bind(user_id)
         .bind(keep)
+        .execute(&state.db)
+        .await;
+    let _ = sqlx::query("DELETE FROM passkeys WHERE user_id = $1")
+        .bind(user_id)
         .execute(&state.db)
         .await;
 }
@@ -1055,7 +1061,7 @@ pub async fn reset_password(
     .map_err(|e| internal_error("reset password", e))?;
 
     // API keys are not sessions: delete them too, or a key minted with the stolen password survives.
-    revoke_user_api_keys(&state, user.id, None).await;
+    revoke_user_credentials(&state, user.id, None).await;
 
     // Invalidate ALL sessions for this user (no current session to preserve)
     let all_sessions: Vec<(String,)> = sqlx::query_as(
@@ -1994,7 +2000,7 @@ pub async fn change_password(
         .map_err(|e| internal_error("change password", e))?;
 
     // Same for API keys (keep the one this request authenticated with, if it was a key).
-    revoke_user_api_keys(&state, claims.sub, claims.key_id).await;
+    revoke_user_credentials(&state, claims.sub, claims.key_id).await;
 
     // Invalidate all other sessions for this user (keep current session)
     if let Some(ref current_jti) = claims.jti {
