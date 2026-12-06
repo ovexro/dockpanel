@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — remote backups: S3 keys injected curl directives, prune deleted another site's archives, policies could name another admin's server
+
+- **Agent (`services/remote_backup.rs`)**: the S3 keys were written into curl's config file (`user = "KEY:SECRET"`) unchecked, in four copies (upload, test, list, delete). A newline in a key added directives: an `output = "<path>"` made curl, running as the agent's user, write a file at a path the caller chose. One `s3_credentials_file` now serves all four and refuses quotes, backslashes and control characters.
+- **Agent (`routes/remote_backup.rs`)**: `/backups/prune` picked a site's archives by the `{domain}-` prefix, so pruning `a.com` also removed `a.com-b.org-…` (another site's backups) beyond the retention count. It now requires the exact `{domain}-YYYYMMDD-HHMMSS.tar.gz` name.
+- **Backend (`routes/backup_orchestrator.rs`)**: creating or editing a backup policy accepted any `server_id` and `destination_id`, so one admin could aim a nightly upload at another admin's bucket or a volume backup at another admin's server; both are now checked against the caller. The verification and drill lists returned every admin's rows and are now scoped to the caller's servers, like the backup list.
+- Pin `tests/backup-refs-and-keys-pin-e2e.sh` (9 arms); proven live with two admins (5 checks failed on the old code, pass now).
+
 ### Fixed — a restored, cloned or migrated site stayed root-owned on the RHEL family
 
 - **Agent (`services/host_env.rs`, `routes/backups.rs`, `services/staging.rs`, `services/migration.rs`, `services/app_process.rs`, `services/sftp_accounts.rs`, `services/diagnostics.rs`)**: 2.246.0 made the web user per distribution, but seven places still ran `chown -R www-data:www-data`. On the RHEL family that user does not exist, `chown` failed, and the result was discarded, so backup restore (whole site and single file), staging clone and sync, migration import and a node/python service start left the files root-owned and unwritable for the site. They now share one `hand_tree_except_git` (the distribution's web owner, `.git` kept root's) that also logs a failed `chown`; the SFTP revert and the "create document root" diagnostic fix resolve the owner the same way.

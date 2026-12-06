@@ -683,6 +683,49 @@ pub async fn list_policies(
     Ok(Json(policies))
 }
 
+/// Refuse a policy that points at a server or destination the caller does not operate.
+///
+/// `create_policy` and `update_policy` stored whatever `server_id` / `destination_id`
+/// the body carried. The executor then resolves the destination by id alone and
+/// uploads this caller's archives to it, so one admin could aim a nightly upload at
+/// another admin's bucket, or a volume backup at another admin's machine. The same
+/// two predicates the rest of the orchestrator already uses decide ownership: a
+/// server is the caller's when it is local or theirs, a destination when it is
+/// global (no server) or bound to one of their servers.
+async fn check_policy_refs(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    server_id: Option<Uuid>,
+    destination_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(sid) = server_id {
+        let ok: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM servers WHERE id = $1 AND (is_local OR user_id = $2)",
+        )
+        .bind(sid).bind(user_id)
+        .fetch_optional(db).await
+        .map_err(|e| internal_error("policy server check", e))?;
+        if ok.is_none() {
+            return Err(err(StatusCode::NOT_FOUND, "Server not found or access denied"));
+        }
+    }
+    if let Some(did) = destination_id {
+        let ok: Option<(Uuid,)> = sqlx::query_as(&format!(
+            "SELECT bd.id FROM backup_destinations bd \
+             LEFT JOIN servers s ON bd.server_id = s.id \
+             WHERE bd.id = $2 AND {}",
+            crate::routes::backup_destinations::DESTINATION_CALLER_PREDICATE
+        ))
+        .bind(user_id).bind(did)
+        .fetch_optional(db).await
+        .map_err(|e| internal_error("policy destination check", e))?;
+        if ok.is_none() {
+            return Err(err(StatusCode::NOT_FOUND, "Destination not found or access denied"));
+        }
+    }
+    Ok(())
+}
+
 /// POST /api/backup-orchestrator/policies — Create a policy.
 pub async fn create_policy(
     State(state): State<AppState>,
@@ -703,6 +746,7 @@ pub async fn create_policy(
         return Err(err(StatusCode::BAD_REQUEST, "drill_schedule must be a 5-field cron string"));
     }
     let retention = req.retention_count.unwrap_or(7).max(1).min(365);
+    check_policy_refs(&state.db, claims.sub, req.server_id, req.destination_id).await?;
 
     let policy: BackupPolicy = sqlx::query_as(
         "INSERT INTO backup_policies (user_id, server_id, name, backup_sites, backup_databases, backup_volumes, \
@@ -769,6 +813,7 @@ pub async fn update_policy(
     // `unwrap_or(7)` here meant an edit that did not mention retention silently
     // reset it to seven — the same reset-on-omission class as the two above.
     let retention = req.retention_count.unwrap_or(cur_retention).max(1).min(365);
+    check_policy_refs(&state.db, claims.sub, server_id, destination_id).await?;
 
     if let Some(s) = &req.schedule {
         if !s.is_empty() && !is_valid_cron_5(s) {
@@ -1625,15 +1670,20 @@ pub async fn storage_history(
 /// GET /api/backup-orchestrator/verifications — List verifications.
 pub async fn list_verifications(
     State(state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AdminUser(claims): AdminUser,
     Query(params): Query<PaginationQuery>,
 ) -> Result<Json<Vec<BackupVerification>>, ApiError> {
     let (limit, offset) = paginate(params.limit, params.offset);
 
+    // Scoped like `list_all_backups`: a row names the server it ran on, and another
+    // admin's server is not this admin's to read. NULL = ran before servers were tracked.
     let verifications: Vec<BackupVerification> = sqlx::query_as(
-        "SELECT * FROM backup_verifications ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+        "SELECT v.* FROM backup_verifications v \
+         LEFT JOIN servers sv ON sv.id = v.server_id \
+         WHERE (v.server_id IS NULL OR sv.is_local OR sv.user_id = $3) \
+         ORDER BY v.created_at DESC LIMIT $1 OFFSET $2"
     )
-    .bind(limit).bind(offset)
+    .bind(limit).bind(offset).bind(claims.sub)
     .fetch_all(&state.db).await
     .map_err(|e| internal_error("list verifications", e))?;
 
@@ -1800,21 +1850,29 @@ pub struct DrillsResponse {
 /// GET /api/backup-orchestrator/drills — List drills (paginated).
 pub async fn list_drills(
     State(state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AdminUser(claims): AdminUser,
     Query(params): Query<PaginationQuery>,
 ) -> Result<Json<DrillsResponse>, ApiError> {
     let (limit, offset) = paginate(params.limit, params.offset);
 
     let items: Vec<BackupDrill> = sqlx::query_as(
-        "SELECT * FROM backup_drills ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+        "SELECT d.* FROM backup_drills d \
+         LEFT JOIN servers sv ON sv.id = d.server_id \
+         WHERE (d.server_id IS NULL OR sv.is_local OR sv.user_id = $3) \
+         ORDER BY d.created_at DESC LIMIT $1 OFFSET $2"
     )
-    .bind(limit).bind(offset)
+    .bind(limit).bind(offset).bind(claims.sub)
     .fetch_all(&state.db).await
     .map_err(|e| internal_error("list drills", e))?;
 
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM backup_drills")
-        .fetch_one(&state.db).await
-        .map_err(|e| internal_error("list drills count", e))?;
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM backup_drills d \
+         LEFT JOIN servers sv ON sv.id = d.server_id \
+         WHERE (d.server_id IS NULL OR sv.is_local OR sv.user_id = $1)"
+    )
+    .bind(claims.sub)
+    .fetch_one(&state.db).await
+    .map_err(|e| internal_error("list drills count", e))?;
 
     Ok(Json(DrillsResponse { items, total }))
 }
