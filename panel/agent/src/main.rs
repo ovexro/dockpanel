@@ -293,6 +293,11 @@ async fn main() {
     // was never installed.
     tokio::spawn(routes::mail::heal_webmail_nginx());
 
+    // Bring pre-existing DockPanel mail servers up to date with an active
+    // SMTPS (port 465) service in Postfix master.cf. No-op when Postfix is
+    // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
+    tokio::spawn(routes::mail::heal_postfix_submissions());
+
     // Same shape, one file over: the agent's OWN unit is written only by an
     // installer, so the sandbox `install-agent.sh` never applied could not
     // reach a single fleet member that already existed. The binary is the one

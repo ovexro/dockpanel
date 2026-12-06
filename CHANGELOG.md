@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - **Single-writer agent hardening (`services/nginx.rs`, `routes/php.rs`, `routes/service_installer.rs`, `main.rs`).** At startup, `dockpanel-agent` writes `/etc/nginx/conf.d/00-dockpanel-hardening.conf` (`server_tokens off;`, `fastcgi_hide_header X-Powered-By;`, `proxy_hide_header X-Powered-By;`, validated with `nginx -t` and rolled back if an operator's `nginx.conf` already declares `server_tokens`) and `99-dockpanel-security.ini` (`expose_php = Off`) via `host_env::write_php_ini_dropin` (also triggered on PHP installs). Per-vhost site, webmail, panel frontend, and website Nginx configs also suppress version headers. Documented in `docs/guides/security-hardening.md`. Pin: `tests/nginx-php-version-hardening-pin-e2e.sh`.
 
+### Fixed — Postfix SMTPS (port 465), webmail `sub_filter_types` warning, and RHEL mail docs
+
+- **Postfix SMTPS port 465 (`routes/mail.rs`, `main.rs`).** Adds `ensure_submission_and_submissions_master_cf()` with exact first-token matching (fixing `starts_with("submission")` colliding with `submissions`) configuring unchrooted `submission` (587) and numeric `465` (`smtpd_tls_wrappermode=yes`), plus startup heal `heal_postfix_submissions()` with unsandboxed `postfix check` rollback.
+- **Webmail `sub_filter_types` & RHEL mail docs (`routes/mail.rs`, `README.md`, `docs/getting-started.md`, `docs/testing.md`).** Drops redundant `text/html` from `webmail_nginx_block()` and updates RHEL mail docs to reflect active mail-stack support. Pin: `tests/mail-smtps-webmail-pin-e2e.sh`.
+
 ## [2.249.0]
 
 ### Fixed — alerts left firing after their subject went away
