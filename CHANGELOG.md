@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — alerts left firing after their subject went away
+
+- **Backend (`routes/sites.rs`, `routes/ssl.rs`, `services/notifications.rs`)**: deleting a site, or revoking its certificate, while its SSL-expiry alert was firing left that alert firing for good. The expiry sweep only visits sites that still have a certificate, and an alert loses its site when the site is deleted, so nothing could resolve it: the Dashboard count stayed up and on-call was re-paged every 30 minutes for up to seven days. The alert is now closed (with a notice saying why) and the warning-ladder state dropped, so a later certificate starts a fresh ladder.
+- **Backend (`services/alert_engine.rs`)**: a service that was stopped, then disabled or uninstalled, kept its `service_down` alert firing for the same reason (the sweep skipped those states before reaching any resolve step). It is now resolved when the service is no longer expected to run.
+- **Backend (`services/alert_engine.rs`, docs)**: the memory-leak alert said memory had risen "in the last hour" and the guide said "past hour"; it compares the latest 5-minute average with the one 10 minutes earlier, over 30 minutes of history. Message and guide now say what it measures.
+
 ### Fixed — four alerts that outlived, or missed, their cause
 
 - **Backend (`services/alert_engine.rs`)**: a maintenance window did not stop the escalation sweep. An alert already firing when the window opened was re-paged through it (every 30 minutes, or by its policy ladder), against the documented "the alert engine stops paging them". The sweep now leaves out a user in a window, except the one-off event types (backup, cron, security, image scan, WordPress scan, SSL renewal failure), which the docs say still arrive. Nothing is stamped, so held alerts page on the first tick after the window.

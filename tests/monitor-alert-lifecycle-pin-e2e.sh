@@ -9,6 +9,9 @@
 #  4. A heartbeat that was down and then pinged recovered silently: the miss paged, the recovery did not.
 #  5. PagerDuty never resolved anything: no dedup_key was ever sent (the API refuses a resolve without
 #     one) and a monitor recovery went out as a trigger. Firing, escalation and recovery now share a key.
+#  6. A site deleted or its SSL revoked left its ssl_expiry alert firing (alerts.site_id is SET NULL, the
+#     ssl sweep only visits sites that still have a cert); a service switched to disabled/uninstalled left
+#     its service_down alert firing (the sweep skipped those states before reaching any resolve arm).
 #   run: bash tests/monitor-alert-lifecycle-pin-e2e.sh
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,4 +51,12 @@ body=$(fn "$N" "pub async fn try_fire_alert("); grep -q "Some(&pd_key)" <<<"$bod
 body=$(fn "$N" "pub async fn resolve_alert("); grep -q "Some(&pd_key)" <<<"$body" && ok "the recovery carries the same key" || bad "resolve_alert sends no key"
 grep -q "pagerduty_dedup_key" "$A" && ok "escalation re-pages carry the same key" || bad "escalation re-pages open new PagerDuty incidents"
 grep -q 'DockPanel Resolved: {}' "$U" && grep -q 'dockpanel:monitor:{}' "$U" && ok "a monitor recovery is a resolve on the monitor's key" || bad "a monitor recovery is sent as a trigger"
+S="$REPO/panel/backend/src/routes/sites.rs"; R="$REPO/panel/backend/src/routes/ssl.rs"
+body=$(fn "$S" "pub async fn remove("); b1=${body%%DELETE FROM sites WHERE id*}
+grep -q "close_site_ssl_alert" <<<"$b1" && ok "deleting a site closes its ssl_expiry alert BEFORE the row (and its link) is gone" || bad "site delete leaves the ssl_expiry alert firing"
+body=$(fn "$R" "pub async fn revoke("); grep -q "close_site_ssl_alert" <<<"$body" && ok "revoking SSL closes the site's ssl_expiry alert" || bad "ssl revoke leaves the ssl_expiry alert firing"
+body=$(fn "$N" "pub async fn close_site_ssl_alert("); grep -q "DELETE FROM alert_state" <<<"$body" && grep -q "resolve_alert" <<<"$body" \
+  && ok "the close drops the warning-ladder stamp and resolves with a notice" || bad "close_site_ssl_alert is incomplete"
+body=$(fn "$A" "async fn check_service_health("); grep -q 'status == "not_installed" || status == "disabled"' <<<"$body" && grep -q "service_down" <<<"${body%%status == \"stopped\"*}" \
+  && ok "a service that becomes disabled/uninstalled resolves its service_down alert" || bad "a disabled service keeps its service_down alert firing"
 echo "pass=$PASS fail=$FAIL"; [ "$FAIL" -eq 0 ]

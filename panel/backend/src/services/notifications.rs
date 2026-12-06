@@ -1668,6 +1668,43 @@ pub async fn resolve_alert(
     notify_panel(pool, Some(user_id), &format!("Resolved: {}", title), message, "info", "alert", Some("/monitoring?tab=alerts")).await;
 }
 
+/// Close the SSL-expiry alert of a site whose certificate no longer exists.
+///
+/// `check_ssl_expiry` only walks sites that still have a certificate, so a site
+/// that is deleted (`alerts.site_id` is `ON DELETE SET NULL`, the row survives
+/// orphaned) or whose certificate is revoked is never visited again: its
+/// `ssl_expiry` alert stayed `firing`, kept the Dashboard count up and
+/// `check_escalations` re-paged on-call about it every 30 minutes for the
+/// seven-day window. Nothing renewed, so this closes the alert with a notice
+/// that says why, and drops the warning-ladder stamp so a certificate issued
+/// later starts a fresh ladder. Call it BEFORE the site row is deleted.
+pub async fn close_site_ssl_alert(
+    pool: &PgPool,
+    user_id: Uuid,
+    site_id: Uuid,
+    domain: &str,
+    why: &str,
+) {
+    let _ = sqlx::query(
+        "DELETE FROM alert_state WHERE site_id = $1 AND alert_type = 'ssl_expiry' AND state_key = ''",
+    )
+    .bind(site_id)
+    .execute(pool)
+    .await;
+
+    resolve_alert(
+        pool,
+        user_id,
+        None,
+        Some(site_id),
+        "ssl_expiry",
+        "",
+        &format!("SSL expiry alert closed for {domain}"),
+        &format!("The SSL certificate for {domain} {why}, so there is no expiry left to warn about."),
+    )
+    .await;
+}
+
 // ⚠ MOVED TO THE END OF THE FILE at v2.156.0, and the move is the point.
 // `severity_color_tests` sat at line 136 of 1463. Every pin suite's `prod_lines`
 // helper blanks from the FIRST `#[cfg(test)]` to EOF, so a test module placed

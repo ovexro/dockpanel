@@ -1222,6 +1222,16 @@ pub async fn revoke(
     .await
     .map_err(|e| internal_error("ssl revoke", e))?;
 
+    // The expiry alert this certificate raised has nothing left to track.
+    crate::services::notifications::close_site_ssl_alert(
+        &state.db,
+        site.user_id,
+        id,
+        &site.domain,
+        "was revoked",
+    )
+    .await;
+
     // ⛔ AFTER the clear, never before. The agent's teardown removes
     // `/etc/dockpanel/ssl/{domain}/` while `/etc/nginx/sites-enabled/{domain}.conf`
     // still carries `ssl_certificate` naming it — and `nginx -t` is WHOLE-SERVER,

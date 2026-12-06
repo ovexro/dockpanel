@@ -465,7 +465,7 @@ async fn check_resource_thresholds(pool: &PgPool, maint: &HashSet<Uuid>) {
                         "warning",
                         &format!("Possible memory leak detected on {}", server.name),
                         &format!(
-                            "Memory usage has risen {:.1}% in the last hour (from {:.1}% to {:.1}%). \
+                            "Memory usage has risen {:.1} points over the last 15 minutes (from {:.1}% to {:.1}%). \
                              This sustained increase suggests a memory leak.",
                             increase, older_avg, recent_avg
                         ),
@@ -1616,7 +1616,48 @@ async fn check_service_health(pool: &PgPool, member: &FleetMember) {
         let name = svc["name"].as_str().unwrap_or("");
         let status = svc["status"].as_str().unwrap_or("unknown");
 
-        if name.is_empty() || status == "not_installed" || status == "disabled" {
+        if name.is_empty() {
+            continue;
+        }
+
+        // A service switched off on purpose (or uninstalled) is no longer a
+        // service that should be running, so a `service_down` alert raised while
+        // it was merely stopped has nothing left to track. Skipping these with a
+        // bare `continue` left that row `firing` for good: neither the stopped
+        // arm nor the running arm below is ever reached again, so
+        // `check_escalations` re-paged on-call about a disabled service until the
+        // seven-day window aged the alert out.
+        if status == "not_installed" || status == "disabled" {
+            let was_firing = sqlx::query(
+                "UPDATE alert_state SET current_state = 'ok', fired_at = NULL, last_notified_at = NULL \
+                 WHERE server_id = $1 AND alert_type = 'service_down' AND state_key = $2 \
+                   AND current_state = 'firing'",
+            )
+            .bind(server_id)
+            .bind(name)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected() > 0)
+            .unwrap_or(false);
+
+            if was_firing {
+                notifications::resolve_alert(
+                    pool,
+                    user_id,
+                    Some(server_id),
+                    None,
+                    "service_down",
+                    name,
+                    &format!("Service {} is {} on {}", name, status.replace('_', " "), server_name),
+                    &format!(
+                        "The {} service is {} on server {}, so it is no longer expected to run.",
+                        name,
+                        status.replace('_', " "),
+                        server_name
+                    ),
+                )
+                .await;
+            }
             continue;
         }
 

@@ -2206,6 +2206,17 @@ pub async fn remove(
     // (The pre-delete backup used to be here — see the note above the version that
     // now runs before the destructive steps.)
 
+    // Before the row goes: `alerts.site_id` is ON DELETE SET NULL, so afterwards
+    // the site's firing SSL-expiry alert could no longer be found by site.
+    crate::services::notifications::close_site_ssl_alert(
+        &state.db,
+        site.user_id,
+        id,
+        &site.domain,
+        "was removed with its site",
+    )
+    .await;
+
     // Delete from DB (CASCADE removes databases, backups, crons, etc.)
     sqlx::query("DELETE FROM sites WHERE id = $1")
         .bind(id)

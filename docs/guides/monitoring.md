@@ -147,7 +147,7 @@ The alert engine tracks disk usage over time. If the trend projects the disk wil
 
 ### Memory Leak Detection
 
-If memory usage has risen more than 10% over the past hour and is currently above 60%, a `memory_leak` warning alert fires. This is based on comparing recent 10-minute averages against 20-minute-old averages from the metrics history.
+If the average memory usage of the latest 5 minutes is more than 10 percentage points above the 5-minute average from 10 minutes earlier, and is itself above 60%, a `memory_leak` warning alert fires. It reads the last 30 minutes of the metrics history (one sample every 30 seconds).
 
 ### Docker Container Monitoring
 
