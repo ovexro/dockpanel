@@ -188,6 +188,26 @@ async fn test_destination(
     }
 }
 
+/// True when `file` is exactly `{domain}-YYYYMMDD-HHMMSS.tar.gz`, the name
+/// `services::backups::create_backup` gives a site archive.
+///
+/// Matching on the `{domain}-` prefix alone is not enough, and the failure is a
+/// deletion: the domain `a.com` is a prefix of `a.com-b.org-20260101-000000.tar.gz`,
+/// the archive of a different site (`a.com-b.org` is a valid hostname), so pruning
+/// one site's retention removed another site's newest-but-N backups.
+fn is_site_archive_of(file: &str, domain: &str) -> bool {
+    let Some(rest) = file.strip_prefix(domain).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some(stamp) = rest.strip_suffix(".tar.gz") else {
+        return false;
+    };
+    let b = stamp.as_bytes();
+    b.len() == 15
+        && b[8] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit())
+}
+
 /// POST /backups/prune — Delete old remote backups, keep N newest.
 async fn prune(
     Json(body): Json<PruneRequest>,
@@ -227,12 +247,9 @@ async fn prune(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     // Filter to this domain's backups and sort (filename contains timestamp)
-    let domain_prefix = format!("{}-", body.domain);
     let mut domain_keys: Vec<&String> = keys
         .iter()
-        .filter(|k| {
-            k.split('/').last().map(|f| f.starts_with(&domain_prefix) && f.ends_with(".tar.gz")).unwrap_or(false)
-        })
+        .filter(|k| k.rsplit('/').next().is_some_and(|f| is_site_archive_of(f, &body.domain)))
         .collect();
 
     // Sort by name descending (timestamps sort lexicographically)
@@ -258,4 +275,31 @@ pub fn router() -> Router<AppState> {
         .route("/backups/upload", post(upload))
         .route("/backups/test-destination", post(test_destination))
         .route("/backups/prune", post(prune))
+}
+
+#[cfg(test)]
+mod prune_match_tests {
+    use super::is_site_archive_of;
+
+    #[test]
+    fn a_site_archive_matches_only_its_own_domain() {
+        assert!(is_site_archive_of("a.com-20260101-000000.tar.gz", "a.com"));
+        // Another site whose name begins with this domain plus a hyphen.
+        assert!(!is_site_archive_of("a.com-b.org-20260101-000000.tar.gz", "a.com"));
+        assert!(is_site_archive_of("a.com-b.org-20260101-000000.tar.gz", "a.com-b.org"));
+    }
+
+    #[test]
+    fn anything_that_is_not_a_timestamped_site_archive_is_left_alone() {
+        for f in [
+            "a.com-20260101-000000.tar.gz.enc",
+            "a.com-20260101-000000.sql.gz",
+            "a.com-2026-000000.tar.gz",
+            "a.com-2026010x-000000.tar.gz",
+            "a.com-.tar.gz",
+            "a.com.tar.gz",
+        ] {
+            assert!(!is_site_archive_of(f, "a.com"), "{f}");
+        }
+    }
 }

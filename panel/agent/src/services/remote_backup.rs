@@ -41,6 +41,27 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Write the S3 credentials as a curl config file (`-K`), refusing anything that
+/// would change what that file means.
+///
+/// A curl config is a line-oriented script: `user = "AK:SK"` is one directive, and
+/// a newline in either key starts the next one. Measured (curl, local server): an
+/// `access_key` of `AK"\noutput = "/some/path"\n#` made curl write the response to
+/// that path, as the agent's user (root). The keys come from a destination's stored
+/// config, which no layer above this one validates, so this is the only place that
+/// can refuse them. A quote or backslash would also break out of the string, so the
+/// rule is "no `"`, no `\`, no control characters", not just "no newline". Real
+/// access keys are alphanumeric; secrets may carry `/`, `+`, `=` and are untouched.
+///
+/// One function for all four S3 operations, same reason as [`s3_curl`].
+fn s3_credentials_file(label: &str, access_key: &str, secret_key: &str) -> Result<TempFileGuard, String> {
+    let bad = |s: &str| s.chars().any(|c| c == '"' || c == '\\' || c.is_control());
+    if bad(access_key) || bad(secret_key) {
+        return Err("S3 access key and secret key may not contain quotes, backslashes or control characters".to_string());
+    }
+    TempFileGuard::create(label, &format!("user = \"{access_key}:{secret_key}\""))
+}
+
 /// Run a curl invocation against the S3 endpoint and return `(status, body)`.
 ///
 /// # Why every S3 call goes through here
@@ -152,8 +173,7 @@ pub async fn upload_s3(
     tracing::info!("Uploading {filename} to {url}");
 
     // Write credentials to a temp file so they don't appear in process listing
-    let config_content = format!("user = \"{}:{}\"", access_key, secret_key);
-    let config_guard = TempFileGuard::create("upload", &config_content)?;
+    let config_guard = s3_credentials_file("upload", access_key, secret_key)?;
 
     let (code, body) = s3_curl(
         vec![
@@ -532,8 +552,7 @@ pub async fn test_s3(
     let url = format!("{endpoint}/{bucket}/{key}");
 
     // Write credentials to a temp file so they don't appear in process listing
-    let config_content = format!("user = \"{}:{}\"", access_key, secret_key);
-    let config_guard = TempFileGuard::create("test", &config_content)?;
+    let config_guard = s3_credentials_file("test", access_key, secret_key)?;
 
     let sigv4 = format!("aws:amz:{region}:s3");
     let (code, body) = s3_curl(
@@ -696,8 +715,7 @@ pub async fn list_s3(
     };
 
     // Write credentials to a temp file so they don't appear in process listing
-    let config_content = format!("user = \"{}:{}\"", access_key, secret_key);
-    let config_guard = TempFileGuard::create("list", &config_content)?;
+    let config_guard = s3_credentials_file("list", access_key, secret_key)?;
 
     let (code, body) = s3_curl(
         vec![
@@ -740,8 +758,7 @@ pub async fn delete_s3(
     let url = format!("{endpoint}/{bucket}/{key}");
 
     // Write credentials to a temp file so they don't appear in process listing
-    let config_content = format!("user = \"{}:{}\"", access_key, secret_key);
-    let config_guard = TempFileGuard::create("delete", &config_content)?;
+    let config_guard = s3_credentials_file("delete", access_key, secret_key)?;
 
     let (code, body) = s3_curl(
         vec![
@@ -935,5 +952,32 @@ mod tests {
             .await
             .expect_err("an uncreatable remote path must fail");
         assert!(!err.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod s3_credentials_tests {
+    use super::s3_credentials_file;
+
+    #[test]
+    fn a_key_that_starts_another_curl_directive_is_refused() {
+        // The payload measured to make curl write to a path of the caller's choice.
+        let hostile = "AK\"\noutput = \"/tmp/x\"\n#";
+        assert!(s3_credentials_file("t", hostile, "SK").is_err());
+        assert!(s3_credentials_file("t", "AK", hostile).is_err());
+    }
+
+    #[test]
+    fn quotes_backslashes_and_controls_are_each_refused() {
+        for bad in ["a\"b", "a\\b", "a\nb", "a\rb", "a\0b", "a\tb"] {
+            assert!(s3_credentials_file("t", bad, "SK").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_keys_are_written_verbatim() {
+        let g = s3_credentials_file("t", "AKIAEXAMPLE123", "abc/DEF+ghi==").unwrap();
+        let body = std::fs::read_to_string(&g.path).unwrap();
+        assert_eq!(body, "user = \"AKIAEXAMPLE123:abc/DEF+ghi==\"");
     }
 }
