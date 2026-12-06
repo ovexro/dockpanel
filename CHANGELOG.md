@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.249.0]
+
 ### Fixed — alerts left firing after their subject went away
 
 - **Backend (`routes/sites.rs`, `routes/ssl.rs`, `services/notifications.rs`)**: deleting a site, or revoking its certificate, while its SSL-expiry alert was firing left that alert firing for good. The expiry sweep only visits sites that still have a certificate, and an alert loses its site when the site is deleted, so nothing could resolve it: the Dashboard count stayed up and on-call was re-paged every 30 minutes for up to seven days. The alert is now closed (with a notice saying why) and the warning-ladder state dropped, so a later certificate starts a fresh ladder.
