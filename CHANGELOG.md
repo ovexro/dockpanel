@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - The SSL-expiry alert of a Docker stack stayed `firing` (Dashboard count, escalation re-paging) after the stack was removed, moved to another domain or switched off ACME. The alert of a registered certificate did the same once no stack served it any more or it was deleted. Each is now closed with a notice that says why, and its warning ladder is reset. A certificate another stack still serves keeps its alert.
 
+### Fixed — mail DNSBL check dropped retired SORBS zones and distinguishes refused queries
+
+- **Retired SORBS zones removed (`panel/backend/src/routes/mail.rs`).** Dropped the shut-down `dnsbl.sorbs.net` and `spam.dnsbl.sorbs.net` zones so blacklist checks no longer hang on dead endpoints.
+- **Open-resolver refusal classification (`panel/backend/src/routes/mail.rs`, `panel/frontend/src/pages/Mail.tsx`).** `127.255.255.0/24` DNSBL refusal codes are now classified as `DnsblOutcome::Refused` (`refused: true`, `reason: "open_resolver_blocked"`) with unit tests, and the Mail UI surfaces actionable guidance instead of a generic "no answer". Pin: `tests/mail-dnsbl-refusal-pin-e2e.sh`.
+
 ## [2.249.0]
 
 ### Fixed — alerts left firing after their subject went away

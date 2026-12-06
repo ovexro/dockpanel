@@ -584,6 +584,7 @@ survivable. One-hundred-seventy-six suites, **4976 assertions**, all green at th
 | `dns-changelog-scope-pin-e2e.sh` | 2 |
 | `credentials-revoked-on-credential-change-pin-e2e.sh` | 6 |
 | `reseller-user-slot-release-pin-e2e.sh` | 4 |
+| `mail-dnsbl-refusal-pin-e2e.sh` | 5 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the
