@@ -745,12 +745,13 @@ async fn create_auto_incident(pool: &PgPool, monitor: &MonitorRow, cause: &str) 
 
     // Create managed incident
     let incident_id: uuid::Uuid = match sqlx::query_scalar(
-        "INSERT INTO managed_incidents (user_id, title, status, severity, description, visible_on_status_page) \
-         VALUES ($1, $2, 'investigating', 'major', $3, TRUE) RETURNING id"
+        "INSERT INTO managed_incidents (user_id, title, status, severity, description, visible_on_status_page, monitor_id) \
+         VALUES ($1, $2, 'investigating', 'major', $3, TRUE, $4) RETURNING id"
     )
     .bind(user_id)
     .bind(format!("{} is down", monitor.name))
     .bind(cause)
+    .bind(monitor.id)
     .fetch_one(pool).await {
         Ok(id) => id,
         Err(e) => {
@@ -783,16 +784,15 @@ async fn create_auto_incident(pool: &PgPool, monitor: &MonitorRow, cause: &str) 
 
 /// GAP 3: Auto-resolve managed incident when monitor recovers.
 async fn resolve_auto_incident(pool: &PgPool, monitor: &MonitorRow) -> Result<(), String> {
-    // Find unresolved managed incidents with matching title pattern, scoped to
-    // the monitor's owner. Monitor names are per-tenant and unremarkable ("api",
-    // "website"), so matching on title alone let one tenant's monitor recovering
-    // resolve another tenant's still-open incident and post a "recovered
-    // automatically" update onto their public status page.
+    // Matched on the monitor the incident was opened for (`monitor_id`), never on the
+    // title "<name> is down": a monitor renamed while it was down no longer matched its
+    // own incident, which then stayed "investigating" on the public page for good. The
+    // owner scope stays: the id already pins one monitor, this keeps it one tenant.
     let incidents: Vec<(uuid::Uuid,)> = sqlx::query_as(
         "SELECT id FROM managed_incidents \
-         WHERE title = $1 AND user_id = $2 AND status != 'resolved' AND status != 'postmortem'"
+         WHERE monitor_id = $1 AND user_id = $2 AND status != 'resolved' AND status != 'postmortem'"
     )
-    .bind(format!("{} is down", monitor.name))
+    .bind(monitor.id)
     .bind(monitor.user_id)
     .fetch_all(pool).await.unwrap_or_default();
 

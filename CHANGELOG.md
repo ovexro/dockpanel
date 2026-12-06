@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a status-page incident stayed "investigating" after the outage was over
+
+- **Backend (migration `20261206000004_incident_origin_links.sql`, `services/uptime.rs`, `services/alert_engine.rs`)**: two ways to leave the public status page announcing an outage that had ended. A monitor's incident was closed by matching the title "<name> is down", so renaming the monitor while it was down (or deleting it) orphaned the incident for good. An incident opened from an alert (server offline, container or service down, any critical alert) was never closed when the alert resolved, because `resolve_alert` writes only to `alerts`. An auto-incident now records the monitor or alert that opened it; the monitor's recovery matches on that id, and database triggers close it (with a timeline entry) when its alert resolves from any path or its monitor is removed. Open monitor incidents are linked by the migration. Manually created incidents are never touched.
+- Pin `tests/incident-origin-pin-e2e.sh`; live probe on a real Postgres failed before (alert resolve and monitor delete left the incident open).
+
 ## [2.248.0]
 
 ### Fixed — a `dp_` API key or a passkey survived a password reset, a password change and a 2FA reset

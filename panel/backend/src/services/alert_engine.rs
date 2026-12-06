@@ -209,11 +209,20 @@ async fn fire_alert_with_retry(
                         // table, so two tenants whose servers share a name (the default
                         // hostname, "vps", "web") could have the update land on the
                         // OTHER tenant's investigating incident.
+                        //
+                        // `alert_id` is the alert this call just fired (the newest firing
+                        // row for this owner/type/subject); a database trigger closes the
+                        // incident when that alert resolves, so the public page stops
+                        // announcing an outage that is over.
                         let new_incident: Option<(Uuid,)> = sqlx::query_as(
-                            "INSERT INTO managed_incidents (user_id, title, status, severity, description, visible_on_status_page) \
-                             VALUES ($1, $2, 'investigating', $3, $4, TRUE) RETURNING id"
+                            "INSERT INTO managed_incidents (user_id, title, status, severity, description, visible_on_status_page, alert_id) \
+                             VALUES ($1, $2, 'investigating', $3, $4, TRUE, \
+                                (SELECT id FROM alerts WHERE user_id = $1 AND alert_type = $5 AND state_key = $6 \
+                                   AND server_id IS NOT DISTINCT FROM $7 AND site_id IS NOT DISTINCT FROM $8 \
+                                   AND status = 'firing' ORDER BY created_at DESC LIMIT 1)) RETURNING id"
                         )
                         .bind(user_id).bind(title).bind(incident_severity).bind(message)
+                        .bind(alert_type).bind(state_key).bind(server_id).bind(site_id)
                         .fetch_optional(pool).await.ok().flatten();
 
                         if let Some((incident_id,)) = new_incident {
