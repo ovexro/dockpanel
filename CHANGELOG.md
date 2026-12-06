@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — a 2FA code can be used only once (RFC 6238 section 5.2)
+
+- **Backend (`panel/backend/src/routes/auth.rs`, `routes/users.rs`, migration `20261206000000_totp_last_step.sql`)**: every 2FA door (enrol, login second step, disable, recovery-code regeneration, re-authentication) called the stateless `TOTP::check_current`, so a code stayed redeemable for its whole 30 s step plus one step of skew on each side. Driven against a running panel: the same code was accepted at the login second step three times in a row, including the code that had just enrolled the factor. A new `totp_redeem` helper matches the previous/current/next step in constant time and claims the matched step with one conditional `UPDATE users SET totp_last_step` (strictly increasing), so a replay and two concurrent requests carrying one code cannot both pass (6 concurrent redeems of one code: exactly one 200). A new secret, disabling 2FA and the admin 2FA reset clear the spent step. A code you just used is refused until the next one appears (up to 30 s).
+- **Tests**: `tests/twofa-replay-pin-e2e.sh` (15 assertions, mutation-checked: reverting one door to `check_current` turns it red).
+
 ### Fixed — tri-state WAF (ModSecurity) availability reporting and UI gating
 
 - **Agent (`panel/agent/src/services/pkg.rs`, `routes/service_installer.rs`)**: added a tri-state `pkg::check_availability` (`Available` / `NotAvailable` / `Unknown`) backed by pure parsers (`parse_dnf_repoquery_availability`, `parse_apt_policy_availability`) and a short-timeout (`8 s`) cached probe in `GET /services/install-status` (`5 min` TTL for definite results, `30 s` for `Unknown`, invalidated on install/uninstall). Metadata/network errors and empty `/var/lib/apt/lists` return `Unknown` (`available: null`) instead of claiming the package does not exist; RPM messages note EPEL availability on EL9 vs. absence on EL10; `POST /services/install/waf` returns HTTP `501` only on confirmed `NotAvailable`.

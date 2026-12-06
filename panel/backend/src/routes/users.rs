@@ -542,7 +542,7 @@ pub async fn reset_2fa(
     }
 
     sqlx::query(
-        "UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, recovery_codes = NULL, updated_at = NOW() WHERE id = $1",
+        "UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, totp_last_step = NULL, recovery_codes = NULL, updated_at = NOW() WHERE id = $1",
     )
     .bind(id)
     .execute(&state.db)

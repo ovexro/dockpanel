@@ -1293,7 +1293,7 @@ pub async fn require_enrolment_proof(
                         Some("DockPanel".to_string()),
                         user.email.clone(),
                     ) {
-                        passed = totp.check_current(candidate).unwrap_or(false);
+                        passed = totp_redeem(&state.db, user.id, &totp, candidate).await?;
                     }
                 }
             }
@@ -1393,7 +1393,7 @@ pub async fn twofa_setup(
     let encrypted_secret = crate::services::secrets_crypto::encrypt_credential(&secret_base32, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
     sqlx::query(
-        "UPDATE users SET totp_secret = $1, updated_at = NOW() WHERE id = $2",
+        "UPDATE users SET totp_secret = $1, totp_last_step = NULL, updated_at = NOW() WHERE id = $2",
     )
     .bind(&encrypted_secret)
     .bind(claims.sub)
@@ -1444,7 +1444,7 @@ pub async fn twofa_enable(
     let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, Some("DockPanel".to_string()), user.email.clone())
         .map_err(|e| internal_error("2FA enable", e))?;
 
-    if !totp.check_current(&body.code).map_err(|e| internal_error("2FA enable", e))? {
+    if !totp_redeem(&state.db, claims.sub, &totp, &body.code).await? {
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid 2FA code"));
     }
 
@@ -1559,8 +1559,7 @@ pub async fn twofa_verify(
     let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, Some("DockPanel".to_string()), user.email.clone())
         .map_err(|e| internal_error("2FA verify", e))?;
 
-    let code_valid = totp.check_current(&body.code)
-        .map_err(|e| internal_error("2FA verify", e))?;
+    let code_valid = totp_redeem(&state.db, user_id, &totp, &body.code).await?;
 
     if !code_valid {
         // Try recovery codes
@@ -1607,6 +1606,51 @@ pub async fn twofa_verify(
             }
         })),
     ))
+}
+
+/// Check a TOTP code AND spend it. RFC 6238 section 5.2: a verifier MUST NOT
+/// accept a second authentication attempt with the same one-time password.
+/// `TOTP::check_current` is stateless, so on its own a code stayed good for the
+/// whole 30 s step plus one step of skew either side: anyone who saw it (over a
+/// shoulder, in a screen share, in a phishing proxy) could redeem it again.
+///
+/// The code is matched against the previous, current and next step in constant
+/// time. The matched step is then claimed with one conditional UPDATE, so two
+/// concurrent requests carrying the same code cannot both pass.
+async fn totp_redeem(
+    db: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    totp: &TOTP,
+    code: &str,
+) -> Result<bool, ApiError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| internal_error("totp clock", e))?
+        .as_secs() as i64;
+    let mut matched: Option<i64> = None;
+    for offset in [-1i64, 0, 1] {
+        let t = now + offset * 30;
+        if t < 0 {
+            continue;
+        }
+        let expected = totp.generate(t as u64);
+        if bool::from(expected.as_bytes().ct_eq(code.trim().as_bytes())) {
+            matched = Some(t / 30);
+        }
+    }
+    let Some(step) = matched else {
+        return Ok(false);
+    };
+    let claimed = sqlx::query(
+        "UPDATE users SET totp_last_step = $1 \
+         WHERE id = $2 AND (totp_last_step IS NULL OR totp_last_step < $1)",
+    )
+    .bind(step)
+    .bind(user_id)
+    .execute(db)
+    .await
+    .map_err(|e| internal_error("totp redeem", e))?;
+    Ok(claimed.rows_affected() == 1)
 }
 
 /// Try to use a recovery code. Returns true if a code matched and was consumed.
@@ -1704,9 +1748,7 @@ pub async fn twofa_disable(
     // one door that repairs the account is a lockout wearing a safeguard's
     // clothes. This became urgent when enrolment moved to `/account`, where
     // every role now sees the button that used to refuse them.
-    let code_valid = totp
-        .check_current(&body.code)
-        .map_err(|e| internal_error("2FA disable", e))?;
+    let code_valid = totp_redeem(&state.db, claims.sub, &totp, &body.code).await?;
     if !code_valid && !try_recovery_code(&state.db, &user, &body.code).await? {
         twofa_rate_limit_record(&state, claims.sub);
         return Err(err(
@@ -1717,7 +1759,7 @@ pub async fn twofa_disable(
     twofa_rate_limit_clear(&state, claims.sub);
 
     sqlx::query(
-        "UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, recovery_codes = NULL, updated_at = NOW() WHERE id = $1",
+        "UPDATE users SET totp_enabled = FALSE, totp_secret = NULL, totp_last_step = NULL, recovery_codes = NULL, updated_at = NOW() WHERE id = $1",
     )
     .bind(claims.sub)
     .execute(&state.db)
@@ -1791,9 +1833,7 @@ pub async fn twofa_regenerate_recovery_codes(
     let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, Some("DockPanel".to_string()), user.email.clone())
         .map_err(|e| internal_error("2FA recovery codes", e))?;
 
-    let code_valid = totp
-        .check_current(&body.code)
-        .map_err(|e| internal_error("2FA recovery codes", e))?;
+    let code_valid = totp_redeem(&state.db, claims.sub, &totp, &body.code).await?;
     if !code_valid && !try_recovery_code(&state.db, &user, &body.code).await? {
         twofa_rate_limit_record(&state, claims.sub);
         return Err(err(
