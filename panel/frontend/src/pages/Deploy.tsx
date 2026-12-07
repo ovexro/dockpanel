@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../api";
+import { useAuth } from "../context/AuthContext";
 import { formatDate } from "../utils/format";
 import ProvisionLog from "../components/ProvisionLog";
 import ConfirmDialog from "../components/ConfirmDialog";
@@ -43,6 +44,9 @@ interface ReleaseInfo {
 
 export default function Deploy() {
   const { id } = useParams<{ id: string }>();
+  const { user } = useAuth();
+  // Deploy scripts run as root: the API accepts one only on an administrator's site.
+  const isAdmin = user?.role === "admin";
   const [siteDomain, setSiteDomain] = useState<string | null>(null);
   const [config, setConfig] = useState<DeployConfig | null>(null);
   const [logs, setLogs] = useState<DeployLog[]>([]);
@@ -130,7 +134,7 @@ export default function Deploy() {
       const cfg = await api.put<DeployConfig>(`/sites/${id}/deploy`, {
         repo_url: repoUrl,
         branch: branch || "main",
-        deploy_script: deployScript || undefined,
+        deploy_script: (isAdmin && deployScript) || undefined,
         auto_deploy: autoDeploy,
         atomic_deploy: atomicDeploy,
         keep_releases: keepReleases,
@@ -344,16 +348,18 @@ export default function Deploy() {
               </label>
             </div>
           </div>
-          <div>
-            <label className="block text-sm font-medium text-dark-100 mb-1">Deploy Script (optional)</label>
-            <textarea
-              value={deployScript}
-              onChange={(e) => setDeployScript(e.target.value)}
-              placeholder={"# Runs after git pull. Example:\nnpm install\nnpm run build"}
-              rows={4}
-              className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
-            />
-          </div>
+          {isAdmin && (
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Deploy Script (optional)</label>
+              <textarea
+                value={deployScript}
+                onChange={(e) => setDeployScript(e.target.value)}
+                placeholder={"# Runs after git pull. Example:\nnpm install\nnpm run build"}
+                rows={4}
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              />
+            </div>
+          )}
 
           {/* Zero-Downtime Deploy */}
           <div className="border border-dark-500 rounded-lg p-4 space-y-3">

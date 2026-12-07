@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — site restore keeps group-write, deploy script field only for admins, dev proxy port
+
+- **Restoring a site backup keeps group-writable modes (`services/backups.rs`).** `tar` filtered the archived modes through the agent's umask, so a 660 file came back as 640 and a 775 directory as 755. Full and single-file restores now drop only the world-write bit; setuid/setgid are still not restored.
+- **Deploy page (`Deploy.tsx`).** The deploy script field is no longer shown to non-admins, who could only get a 403 from it.
+- **Development (`vite.config.ts`).** The dev server now proxies `/api` to `127.0.0.1:3080`, the address CONTRIBUTING.md and the backend default use.
+
 ### Fixed — PHP in use can no longer be uninstalled, alert text stays off hand-written incidents, email bodies are escaped
 
 - **Uninstalling PHP checks the sites first (`routes/sites.rs`, `routes/system.rs`).** Removing a PHP version (or all of PHP) while sites still ran on it left them answering 502. Both calls now answer 409 and name the sites.

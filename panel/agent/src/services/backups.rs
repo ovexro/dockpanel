@@ -631,6 +631,23 @@ async fn extract_payload(archive: &str, stage: &Path) -> Result<Option<Manifest>
     Ok(Some(manifest))
 }
 
+/// `tar` for unpacking into a live site.
+///
+/// `--no-same-permissions` keeps setuid/setgid bits out of the site, but it also
+/// filters every mode through the umask. The agent's own 022 turned a
+/// group-writable 660 into 640; with 002 only the world-write bit is dropped.
+fn restore_tar() -> tokio::process::Command {
+    let mut cmd = safe_command("tar");
+    // SAFETY: umask(2) is async-signal-safe and cannot fail.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    cmd
+}
+
 /// Restore a backup to the site's webroot, and restore any databases the
 /// archive carries.
 ///
@@ -699,7 +716,7 @@ async fn restore_inner(
     //    directory full of database dumps under its document root.
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(300),
-        safe_command("tar")
+        restore_tar()
             .args([
                 "xzf", filepath_str,
                 "--no-same-owner", "--no-same-permissions",
@@ -909,7 +926,7 @@ pub async fn restore_single_file(domain: &str, filename: &str, file_path: &str) 
 
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        safe_command("tar")
+        restore_tar()
             .args(["xzf", backup_str, "--no-same-owner", "--no-same-permissions", "-C", &target, &extract_path])
             .kill_on_drop(true)
             .output(),
@@ -1230,6 +1247,30 @@ mod db_payload_tests {
         assert!(!r.ok(), "files restored + database failed is a FAILURE");
         let r2 = RestoreReport { files_restored: false, ..Default::default() };
         assert!(!r2.ok());
+    }
+
+    /// A group-writable file came back from a restore as 640: `tar` filtered the
+    /// archived mode through the agent's umask.
+    #[tokio::test]
+    async fn restore_keeps_group_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let site = TestSite::new("restore-modes");
+        let domain = site.domain();
+        let file = site.root().join("public/shared.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let set = |m| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        set(0o660);
+        let backup = create_backup(domain, &[]).await.expect("backup");
+
+        set(0o600);
+        restore_backup(domain, &backup.filename, &[]).await.expect("restore");
+        assert_eq!(mode(), 0o660);
+
+        set(0o600);
+        restore_single_file(domain, &backup.filename, "public/shared.txt").await.expect("single");
+        assert_eq!(mode(), 0o660);
     }
 }
 
