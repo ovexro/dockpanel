@@ -52,4 +52,18 @@ cf-pages-api deploy dockpanel-docs docs/book
 echo "== deploy: website =="
 cf-pages-api deploy dockpanel website/client/dist
 
+# Ask ONLY for the page until it names this build's files. Asking for a new asset
+# before the domain has switched gets the SPA page back with status 200, and the
+# edge then keeps that page under the asset's URL as an immutable file.
+echo "== wait: dockpanel.dev serves this build =="
+want="$(grep -o 'assets/index-[^"]*' website/client/dist/index.html | sort)"
+[ -n "$want" ] || { echo "no asset names in the built index.html" >&2; exit 1; }
+got=""
+for _ in $(seq 1 60); do
+  got="$(curl -fsS -m 10 https://dockpanel.dev/ | grep -o 'assets/index-[^"]*' | sort || true)"
+  [ "$got" = "$want" ] && break
+  sleep 5
+done
+[ "$got" = "$want" ] || { echo "TIMEOUT: deployed, but dockpanel.dev still does not name this build's files" >&2; exit 3; }
+
 echo "Both sites deployed. Check Live Surfaces before pushing the release."
