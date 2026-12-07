@@ -165,16 +165,16 @@ export default function Landing() {
       </Band>
 
       <Band>
-        <div className="grid gap-8 pt-9 lg:grid-cols-[2fr_1fr] lg:items-start lg:gap-12 lg:pt-16">
-          <div className="min-w-0">
+        <div className="pt-9 text-center lg:pt-16">
+          <div className="mx-auto max-w-3xl">
             <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.025em] sm:text-[3.5rem] lg:text-[4rem]">
               Run your server.<br />Not a stack of panels.
             </h1>
-            <p className="mt-5 max-w-xl text-lg leading-relaxed sm:text-xl">
+            <p className="mx-auto mt-5 max-w-xl text-lg leading-relaxed sm:text-xl">
               Sites, Docker apps, databases, mail, monitoring, backups and Git deploys, in one static binary. Free and open source.
             </p>
             <div id="install" className="mt-8 scroll-mt-4">
-              <div className="flex flex-col border-2 border-ink bg-card sm:flex-row">
+              <div className="flex flex-col border-2 border-ink bg-card text-left sm:flex-row">
                 <code className="min-w-0 flex-1 px-4 py-4 text-sm text-ink sm:text-[15px]">{COMMAND}</code>
                 <button type="button" onClick={copy} className="shrink-0 cursor-pointer bg-green px-5 py-3 font-bold text-white hover:bg-green-deep">
                   {copied ? 'Copied' : 'Copy command'}
@@ -183,14 +183,14 @@ export default function Landing() {
               <p className={`mt-2.5 ${small}`}>Ubuntu · Debian · Rocky · Alma · CentOS · Fedora · arm64</p>
             </div>
           </div>
-          <dl>
+          <dl className="mt-12 grid grid-cols-2 gap-x-6 gap-y-6 lg:grid-cols-4">
             {figures.map(([value, label, note]) => (
-              <div key={label} className="flex items-baseline justify-between gap-4 border-t border-ink py-2.5">
-                <dt className="min-w-0">
+              <div key={label} className="flex min-w-0 flex-col border-t border-ink pt-3">
+                <dt>
                   {label}
                   <span className="block text-[13px] leading-snug text-dim">{note}</span>
                 </dt>
-                <dd className="shrink-0 font-display text-[1.75rem] font-black text-ink">{value}</dd>
+                <dd className="order-first font-display text-[2rem] font-bold leading-tight text-ink">{value}</dd>
               </div>
             ))}
           </dl>
