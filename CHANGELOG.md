@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.251.0]
+
+### Security — cron jobs and deploy scripts run as the site's user unless root is ticked for them
+
+Update as soon as you can. On a site owned by an administrator, **every** cron job, including the WordPress cron the panel creates itself, and the Git Deploy script ran as root while working on files the site's own PHP can write. Anyone able to change those files could take over the server.
+
+**What changes for you:** both now run as the site's user. A job or script that really needs root (restarting a service, cleaning a system log) stops working until an administrator ticks **Run as root** on it: open the site's **Cron Jobs** page or its **Git Deploy** settings. Existing jobs are rewritten when the panel starts. Remote servers need their agent updated too: an older agent still runs deploy scripts as root.
+
+Do not tick it on a job that runs files from the site itself (`wp-cron.php`, `artisan`, `vendor/`, `node_modules/`).
+
+### Fixed — Git Deploy and SFTP on the same site, and 502 after switching SFTP off
+
+- **Switching SFTP off no longer leaves a PHP site on 502 (`services/sftp_accounts.rs`).** The teardown removed the PHP-FPM pool that had just been rewritten for the web user.
+- **Switching SFTP on or off no longer breaks Git Deploy.** The site's repository was handed to the new account, so the next deploy discarded it and then refused to clone over the existing files.
+- **Zero-downtime releases of an SFTP site belong to its account,** not to the web user.
+- **SFTP sites whose files an earlier version handed to the web user are repaired when the agent starts,** so they do not fail after PHP restarts.
+- **Cron templates (`Crons.tsx`).** WordPress and Laravel templates were refused by the command filter; the disk-usage template, which could never run, is gone.
+- **Deploy page.** The script field now says what it takes: the path of a script in the repository.
+- **Dependencies.** `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ### Fixed — SFTP sites: terminal and scheduled commands could not write the site; domain rename left SFTP and cron behind
 
 - **Site terminal and scheduled commands run as the site's account (`routes/terminal.rs`, `routes/crons.rs`, `services/wordpress.rs`).** On a site with SFTP enabled they ran as the web user, which can read the files but not change them. This covers the terminal, cron jobs that do not run as root (including "run now" and WP-Cron) and the WordPress auto-update schedule. Existing lines are corrected after the update.
