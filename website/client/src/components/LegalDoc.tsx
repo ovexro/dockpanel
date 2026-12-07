@@ -53,10 +53,10 @@ export function LegalDoc({
 
       {sections.map((s) => (
         <DocSection key={s.id} id={s.id} label={s.label}>
-          <h2 className="text-xl font-semibold leading-snug tracking-[-0.015em] text-[#f4f4f5] sm:text-[1.375rem]">
+          <h2 className="text-xl font-semibold leading-snug tracking-[-0.015em] text-ink sm:text-[1.375rem]">
             {s.title}
           </h2>
-          <div className="mt-3 space-y-3 text-[15px] leading-relaxed text-[#a3a3ad]">
+          <div className="mt-3 space-y-3 text-[15px] leading-relaxed text-body">
             {s.body}
           </div>
         </DocSection>

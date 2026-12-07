@@ -9,12 +9,11 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 // Bundling them removes the third-party request entirely, which is also the
 // only honest thing to do on a page whose argument is one binary, no
 // dependencies. Latin subsets only, and only the weights actually used.
-import '@fontsource/ibm-plex-sans/latin-400.css';
-import '@fontsource/ibm-plex-sans/latin-500.css';
-import '@fontsource/ibm-plex-sans/latin-600.css';
-import '@fontsource/ibm-plex-sans/latin-700.css';
-import '@fontsource/ibm-plex-mono/latin-400.css';
-import '@fontsource/ibm-plex-mono/latin-500.css';
+import '@fontsource/besley/latin-700.css';
+import '@fontsource/besley/latin-900.css';
+import '@fontsource/atkinson-hyperlegible-next/latin-400.css';
+import '@fontsource/atkinson-hyperlegible-next/latin-700.css';
+import '@fontsource/red-hat-mono/latin-400.css';
 
 import './index.css';
 import Landing from './pages/Landing';

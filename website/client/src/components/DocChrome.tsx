@@ -28,8 +28,8 @@ import { Logo } from './Logo';
 
 /** Body links. Findable without a hue: the underline carries it. */
 export const docLink =
-  'text-[#f4f4f5] underline decoration-[#3f3f46] underline-offset-2 ' +
-  'transition-colors hover:decoration-[#a3a3ad]';
+  'text-ink underline decoration-line underline-offset-2 ' +
+  'transition-colors hover:decoration-body';
 
 const FOOTER_LINKS = [
   { to: '/privacy', label: 'Privacy' },
@@ -43,17 +43,17 @@ const FOOTER_LINKS = [
  */
 export function DocHeader() {
   return (
-    <header className="border-b border-[#1e1e22]">
+    <header className="border-b border-line">
       <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-6">
         <Link to="/" className="flex items-center gap-2.5">
           <Logo className="h-6 w-6" />
-          <span className="text-[17px] font-semibold tracking-[-0.01em] text-[#f4f4f5]">
+          <span className="text-[17px] font-semibold tracking-[-0.01em] text-ink">
             DockPanel
           </span>
         </Link>
         <Link
           to="/"
-          className="text-[13px] text-[#8d8d97] transition-colors hover:text-white"
+          className="text-[13px] text-dim transition-colors hover:text-ink"
         >
           &larr; Back to home
         </Link>
@@ -71,11 +71,11 @@ export function DocFooter() {
         <div className="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
           <Link to="/" className="flex items-center gap-2.5">
             <Logo className="h-5 w-5" />
-            <span className="text-[14px] font-semibold tracking-[-0.01em] text-[#f4f4f5]">
+            <span className="text-[14px] font-semibold tracking-[-0.01em] text-ink">
               DockPanel
             </span>
           </Link>
-          <div className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] text-[#7c7c86]">
+          <div className="flex flex-wrap gap-x-6 gap-y-2 text-[13px] text-dim">
             {FOOTER_LINKS.map((l) => {
               const here = l.to === pathname;
               return (
@@ -84,7 +84,7 @@ export function DocFooter() {
                   to={l.to}
                   aria-current={here ? 'page' : undefined}
                   className={
-                    here ? 'text-[#a3a3ad]' : 'transition-colors hover:text-zinc-300'
+                    here ? 'text-body' : 'transition-colors hover:text-ink'
                   }
                 >
                   {l.label}
@@ -93,7 +93,7 @@ export function DocFooter() {
             })}
             <a
               href="https://github.com/ovexro/dockpanel"
-              className="transition-colors hover:text-zinc-300"
+              className="transition-colors hover:text-ink"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -101,9 +101,9 @@ export function DocFooter() {
             </a>
           </div>
         </div>
-        <div className="mt-8 flex flex-col items-start justify-between gap-2 border-t border-[#1e1e22] pt-6 sm:flex-row sm:items-center">
-          <span className="text-[12px] text-[#7c7c86]">&copy; 2026 DockPanel</span>
-          <span className="text-[11px] text-[#7c7c86]">Solo-developed &middot; AGPL v3</span>
+        <div className="mt-8 flex flex-col items-start justify-between gap-2 border-t border-line pt-6 sm:flex-row sm:items-center">
+          <span className="text-[12px] text-dim">&copy; 2026 DockPanel</span>
+          <span className="text-[11px] text-dim">Solo-developed &middot; AGPL v3</span>
         </div>
       </div>
     </footer>
@@ -113,7 +113,7 @@ export function DocFooter() {
 /** Ground, header, footer. A page supplies only what sits between them. */
 export function DocShell({ children }: { children: ReactNode }) {
   return (
-    <div className="min-h-screen bg-[#0a0a0b] text-[#a3a3ad] selection:bg-white/15 selection:text-white">
+    <div className="min-h-screen bg-paper text-body selection:bg-green selection:text-white">
       <DocHeader />
       {children}
       <DocFooter />
@@ -142,11 +142,11 @@ export function DocTitle({
       <div className="measure mx-auto max-w-5xl px-6">
         <p className="eyebrow lg:pt-2">{eyebrow}</p>
         <div className="min-w-0 max-w-2xl">
-          <h1 className="text-[2rem] font-semibold leading-[1.15] tracking-[-0.02em] text-[#f4f4f5] sm:text-[2.5rem]">
+          <h1 className="text-[2rem] font-semibold leading-[1.15] tracking-[-0.02em] text-ink sm:text-[2.5rem]">
             {title}
           </h1>
-          <p className="mt-4 text-[15px] leading-relaxed text-[#a3a3ad]">{standfirst}</p>
-          {meta && <p className="mono tnum mt-6 text-[12px] text-[#7c7c86]">{meta}</p>}
+          <p className="mt-4 text-[15px] leading-relaxed text-body">{standfirst}</p>
+          {meta && <p className="mono tnum mt-6 text-[12px] text-dim">{meta}</p>}
         </div>
       </div>
     </section>

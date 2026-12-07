@@ -1,47 +1,56 @@
 @import "tailwindcss";
 
-html {
-  scroll-behavior: smooth;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+/* ── Palette and type ──────────────────────────────────────────────────
+   A workshop manual: cool paper, black rules, one green. The product's own
+   UI is dark, so on a light page every screenshot reads as the exhibit.
+
+   Besley (a Clarendon, the face of equipment plates and manuals) sets the
+   headings, Atkinson Hyperlegible Next the prose, Red Hat Mono anything you
+   would type. All three are OFL and bundled (see main.tsx).               */
+@theme {
+  --color-paper: #f3f5f1;
+  --color-card: #ffffff;
+  --color-ink: #0f1511;
+  --color-body: #2c332e;
+  --color-dim: #566059;
+  --color-line: #b9c0ba;
+  --color-track: #e2e7e1;
+  --color-green: #0d6b3c;
+  --color-green-deep: #094e2c;
+
+  --font-sans: 'Atkinson Hyperlegible Next', system-ui, sans-serif;
+  --font-display: 'Besley', Georgia, serif;
+  --font-mono: 'Red Hat Mono', ui-monospace, monospace;
 }
 
-/* ── Type ──────────────────────────────────────────────────────────────
-   IBM Plex, one family in two voices. Drawn for technical and systems
-   documentation, which is this subject's actual world, and picked over the
-   grotesque-of-the-month precisely because sans and mono share their
-   skeleton: a product whose whole argument is "one thing, not a stack of
-   things" should not be set in two unrelated families.
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
 
-   The MONO is the instrument voice — every measurement, label, eyebrow and
-   command. The SANS is for prose. That split is the page's structure: if it
-   is a number the machine reported, it is set in mono.                    */
-:root {
-  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  body {
+    font-family: var(--font-sans);
+    background: var(--color-paper);
+    color: var(--color-body);
+    overflow-wrap: break-word;
+  }
 
-  /* Ink. Deliberately narrow: near-black ground, four greys, one white.
-     There is no accent hue on this page — the product has no brand colour
-     to fake, and the restraint is the point. Green appears in exactly one
-     place, where the terminal itself reports success. */
-  --ink-bg:    #0a0a0b;
-  --ink-panel: #101012;
-  --ink-line:  #1e1e22;
-  --ink-dim:   #6b6b74;
-  --ink-body:  #a3a3ad;
-  --ink-loud:  #f4f4f5;
-}
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    color: var(--color-ink);
+  }
 
-body {
-  font-family: var(--font-sans);
-  background: var(--ink-bg);
-  color: var(--ink-body);
-  font-feature-settings: 'ss02' 1;
-}
+  ::selection {
+    background: var(--color-green);
+    color: white;
+  }
 
-::selection {
-  background: rgba(255, 255, 255, 0.15);
-  color: white;
+  :focus-visible {
+    outline: 2px solid var(--color-green);
+    outline-offset: 3px;
+  }
 }
 
 code, pre, .mono {
@@ -51,38 +60,20 @@ code, pre, .mono {
 /* Measurements are read in columns, so their digits must line up. */
 .tnum { font-variant-numeric: tabular-nums; }
 
-/* The one structural device on the page: a small mono label, letterspaced,
-   sitting in the left margin. It marks what KIND of thing a section is —
-   which is information, not decoration. */
+/* ── Document pages (security, privacy, terms) ─────────────────────────
+   A label in the left margin names what kind of section this is; a hairline
+   separates sections. Collapses to one column on narrow screens.          */
 .eyebrow {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--ink-dim);
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--color-green);
 }
 
-/* ── Removed s271: four ambient effects that encoded nothing ────────────
-   A fixed noise-grain overlay, a 64px hero grid, a centred "glow divider"
-   and a pulsing box-shadow on the install command. Each was atmosphere
-   applied to the page rather than anything the page had to say, and
-   together they were most of what made a deliberately minimal design read
-   as generated. What replaces them is one rule and one measure: a hairline
-   at full bleed, and a left margin that every section shares.
-
-   ── The page rule ─────────────────────────────────────────────────────
-   Sections are separated by an actual line, edge to edge, not a fading
-   smudge. It is the same hairline the product's own UI uses.             */
 .rule {
-  border-top: 1px solid var(--ink-line);
+  border-top: 1px solid var(--color-line);
 }
 
-/* ── The margin column ─────────────────────────────────────────────────
-   The single structural idea: a fixed-width left column carrying the
-   section's mono label, with the content set beside it. Everything on the
-   page hangs off this one left edge instead of floating down the centre,
-   which is what gives a minimal layout a spine. Collapses to stacked on
-   narrow screens, where a margin column would just steal width.          */
 .measure {
   display: grid;
   grid-template-columns: 1fr;
@@ -94,37 +85,9 @@ code, pre, .mono {
   }
 }
 
-/* ── Terminal cursor blink ────────────────────────────────────────── */
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
-}
-
-.terminal-cursor {
-  animation: blink 1s step-end infinite;
-  color: #e4e4e7;
-}
-
-/* Nothing on this page animates unless it is reporting something. Anyone who
-   has asked their system not to animate is taken at their word. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
 }
-
-/* Keyboard focus must be visible against a near-black ground. */
-:focus-visible {
-  outline: 2px solid var(--ink-loud);
-  outline-offset: 3px;
-  border-radius: 2px;
-}
-
-/* ── Scrollbar ────────────────────────────────────────────────────── */
-::-webkit-scrollbar { width: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #3f3f46; }

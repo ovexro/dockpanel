@@ -176,9 +176,9 @@ const CHANGELOG_MD = 'https://github.com/ovexro/dockpanel/blob/main/CHANGELOG.md
 
 /** Section headings. Sized as sections rather than clauses — these are units. */
 const h2 =
-  'text-[1.5rem] sm:text-[1.75rem] font-semibold leading-[1.15] tracking-[-0.02em] text-[#f4f4f5]';
+  'text-[1.5rem] sm:text-[1.75rem] font-semibold leading-[1.15] tracking-[-0.02em] text-ink';
 /** The line under a heading that says what the section is for. */
-const standfirst = 'mt-3 text-[14px] leading-relaxed text-[#a3a3ad]';
+const standfirst = 'mt-3 text-[14px] leading-relaxed text-body';
 
 export default function Security() {
   // See the note on POSTURE: the release number is read from GitHub rather
@@ -221,18 +221,18 @@ export default function Security() {
           everywhere else on this site. Tabular figures so the digits line up,
           which is what makes them comparable at all.                       */}
       <DocSection id="posture" label="Posture" contentClassName="max-w-2xl">
-        <dl className="mono border-t border-[#1e1e22] text-[13px]">
+        <dl className="mono border-t border-line text-[13px]">
           {posture.map(([k, v]) => (
             <div
               key={k}
-              className="flex items-baseline justify-between gap-6 border-b border-[#1e1e22] py-3"
+              className="flex items-baseline justify-between gap-6 border-b border-line py-3"
             >
-              <dt className="text-[#8d8d97]">{k}</dt>
-              <dd className="tnum text-[#f4f4f5]">{v}</dd>
+              <dt className="text-dim">{k}</dt>
+              <dd className="tnum text-ink">{v}</dd>
             </div>
           ))}
         </dl>
-        <p className="mt-4 text-[12px] leading-relaxed text-[#8d8d97]">
+        <p className="mt-4 text-[12px] leading-relaxed text-dim">
           Latest audit: Round {POSTURE.latestAuditRound} ({POSTURE.latestAuditDate}). Counts
           cover all rounds combined.
         </p>
@@ -246,33 +246,33 @@ export default function Security() {
           DockPanel is ready today.
         </p>
 
-        <ul className="mt-8 border-t border-[#1e1e22]">
+        <ul className="mt-8 border-t border-line">
           {SUPPLY_CHAIN.map((row) => (
-            <li key={row.title} className="border-b border-[#1e1e22] py-4">
+            <li key={row.title} className="border-b border-line py-4">
               <div className="flex items-baseline justify-between gap-4">
-                <h3 className="text-[14px] font-semibold text-[#f4f4f5]">{row.title}</h3>
-                <span className="mono shrink-0 text-[11px] text-[#7c7c86]">{row.since}</span>
+                <h3 className="text-[14px] font-semibold text-ink">{row.title}</h3>
+                <span className="mono shrink-0 text-[11px] text-dim">{row.since}</span>
               </div>
-              <p className="mt-2 text-[13px] leading-relaxed text-[#8d8d97]">{row.text}</p>
+              <p className="mt-2 text-[13px] leading-relaxed text-dim">{row.text}</p>
             </li>
           ))}
         </ul>
 
         {/* The one thing on this page a reader can run. It is a command, so it
             is set as one — no rounded panel, just the rule and the mono. */}
-        <figure className="mt-8 border border-[#1e1e22]">
-          <figcaption className="flex items-center justify-between gap-4 border-b border-[#1e1e22] px-4 py-2.5">
+        <figure className="mt-8 border border-line">
+          <figcaption className="flex items-center justify-between gap-4 border-b border-line px-4 py-2.5">
             <span className="eyebrow">Verify a downloaded binary</span>
             <a
               href={`${SECURITY_MD}#verifying-release-signatures`}
-              className="mono text-[11px] text-[#8d8d97] transition-colors hover:text-[#f4f4f5]"
+              className="mono text-[11px] text-dim transition-colors hover:text-ink"
               target="_blank"
               rel="noopener noreferrer"
             >
               Docs &#8599;
             </a>
           </figcaption>
-          <pre className="overflow-x-auto px-4 py-3.5 text-[12px] leading-relaxed text-[#a3a3ad]">
+          <pre className="overflow-x-auto px-4 py-3.5 text-[12px] leading-relaxed text-body">
             <code>{VERIFY_CMD}</code>
           </pre>
         </figure>
@@ -289,16 +289,16 @@ export default function Security() {
           . We don&apos;t pursue legal action against good-faith researchers.
         </p>
 
-        <dl className="mt-8 border-t border-[#1e1e22]">
+        <dl className="mt-8 border-t border-line">
           {SLA.map((row) => (
             <div
               key={row.window}
-              className="flex flex-col gap-1 border-b border-[#1e1e22] py-3.5 sm:flex-row sm:items-baseline sm:gap-6"
+              className="flex flex-col gap-1 border-b border-line py-3.5 sm:flex-row sm:items-baseline sm:gap-6"
             >
-              <dt className="mono tnum shrink-0 text-[13px] text-[#f4f4f5] sm:w-[7rem]">
+              <dt className="mono tnum shrink-0 text-[13px] text-ink sm:w-[7rem]">
                 {row.window}
               </dt>
-              <dd className="min-w-0 text-[13px] leading-relaxed text-[#8d8d97]">{row.text}</dd>
+              <dd className="min-w-0 text-[13px] leading-relaxed text-dim">{row.text}</dd>
             </div>
           ))}
         </dl>
@@ -311,20 +311,20 @@ export default function Security() {
           Seven rounds. Each linked back to fixes in the public CHANGELOG. Most-recent first.
         </p>
 
-        <div className="mt-8 border-t border-[#1e1e22]">
+        <div className="mt-8 border-t border-line">
           {AUDIT_HISTORY.map((r) => (
-            <article key={r.round} className="border-b border-[#1e1e22] py-5">
+            <article key={r.round} className="border-b border-line py-5">
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-                <span className="mono tnum shrink-0 text-[13px] text-[#f4f4f5]">
+                <span className="mono tnum shrink-0 text-[13px] text-ink">
                   Round {r.round}
                 </span>
-                <h3 className="min-w-0 text-[14px] font-semibold text-[#f4f4f5]">{r.title}</h3>
-                <span className="mono ml-auto shrink-0 text-[11px] text-[#7c7c86]">{r.date}</span>
+                <h3 className="min-w-0 text-[14px] font-semibold text-ink">{r.title}</h3>
+                <span className="mono ml-auto shrink-0 text-[11px] text-dim">{r.date}</span>
               </div>
-              <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed text-[#8d8d97]">
+              <ul className="mt-3 space-y-1.5 text-[13px] leading-relaxed text-dim">
                 {r.bullets.map((b, i) => (
                   <li key={i} className="flex gap-3">
-                    <span aria-hidden="true" className="mono select-none text-[#7c7c86]">
+                    <span aria-hidden="true" className="mono select-none text-dim">
                       &mdash;
                     </span>
                     <span className="min-w-0 break-words">{b}</span>
@@ -335,7 +335,7 @@ export default function Security() {
           ))}
         </div>
 
-        <p className="mt-5 text-[12px] text-[#8d8d97]">
+        <p className="mt-5 text-[12px] text-dim">
           Full write-ups in{' '}
           <a
             href={`${SECURITY_MD}#past-security-work`}
@@ -360,19 +360,19 @@ export default function Security() {
           .
         </p>
 
-        <div className="mt-8 border-t border-[#1e1e22]">
+        <div className="mt-8 border-t border-line">
           {RECENT_ADVISORIES.map((a, i) => (
             <div
               key={i}
-              className="flex flex-col gap-1 border-b border-[#1e1e22] py-3.5 sm:flex-row sm:items-baseline sm:gap-6"
+              className="flex flex-col gap-1 border-b border-line py-3.5 sm:flex-row sm:items-baseline sm:gap-6"
             >
-              <span className="mono tnum shrink-0 text-[12px] text-[#f4f4f5] sm:w-[3.5rem]">
+              <span className="mono tnum shrink-0 text-[12px] text-ink sm:w-[3.5rem]">
                 {a.ver}
               </span>
-              <span className="mono tnum shrink-0 text-[12px] text-[#7c7c86] sm:w-[5rem]">
+              <span className="mono tnum shrink-0 text-[12px] text-dim sm:w-[5rem]">
                 {a.date}
               </span>
-              <span className="min-w-0 text-[13px] leading-relaxed text-[#8d8d97]">{a.text}</span>
+              <span className="min-w-0 text-[13px] leading-relaxed text-dim">{a.text}</span>
             </div>
           ))}
         </div>
@@ -383,11 +383,11 @@ export default function Security() {
         <h2 className={h2}>Defense in depth</h2>
         <p className={standfirst}>The properties every DockPanel install ships with by default.</p>
 
-        <dl className="mt-8 grid border-t border-[#1e1e22] md:grid-cols-2 md:gap-x-12">
+        <dl className="mt-8 grid border-t border-line md:grid-cols-2 md:gap-x-12">
           {DEFAULTS.map(([t, d]) => (
-            <div key={t} className="border-b border-[#1e1e22] py-3.5">
-              <dt className="mono text-[13px] text-[#f4f4f5]">{t}</dt>
-              <dd className="mt-1 text-[13px] leading-relaxed text-[#8d8d97]">{d}</dd>
+            <div key={t} className="border-b border-line py-3.5">
+              <dt className="mono text-[13px] text-ink">{t}</dt>
+              <dd className="mt-1 text-[13px] leading-relaxed text-dim">{d}</dd>
             </div>
           ))}
         </dl>
@@ -396,7 +396,7 @@ export default function Security() {
       {/* ── Disclosure ────────────────────────────────────────────────── */}
       <DocSection id="disclosure" label="Disclosure" contentClassName="max-w-2xl">
         <h2 className={h2}>Report a vulnerability</h2>
-        <p className="mt-3 text-[15px] leading-relaxed text-[#a3a3ad]">
+        <p className="mt-3 text-[15px] leading-relaxed text-body">
           Please don&apos;t open a public GitHub issue for security vulnerabilities. Email us
           with reproduction steps, impact, and any PoC. We acknowledge within 48 hours and
           credit researchers (with permission) who follow responsible disclosure.
@@ -404,7 +404,7 @@ export default function Security() {
         <div className="mt-7 flex flex-wrap items-center gap-x-6 gap-y-3">
           <a
             href="mailto:security@dockpanel.dev"
-            className="mono inline-flex items-center gap-2 text-[13px] text-[#f4f4f5] underline decoration-[#3f3f46] underline-offset-4 transition-colors hover:decoration-[#f4f4f5]"
+            className="mono inline-flex items-center gap-2 text-[13px] text-ink underline decoration-line underline-offset-4 transition-colors hover:decoration-ink"
           >
             <Mail className="h-3.5 w-3.5" /> security@dockpanel.dev
           </a>
@@ -412,7 +412,7 @@ export default function Security() {
             href="https://github.com/ovexro/dockpanel/security/advisories/new"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 text-[13px] font-medium text-[#a3a3ad] transition-colors hover:text-[#f4f4f5]"
+            className="inline-flex items-center gap-2 text-[13px] font-medium text-body transition-colors hover:text-ink"
           >
             <Github className="h-3.5 w-3.5" /> GitHub Security Advisory
           </a>
@@ -420,7 +420,7 @@ export default function Security() {
             href={SECURITY_MD}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[13px] font-medium text-[#a3a3ad] transition-colors hover:text-[#f4f4f5]"
+            className="text-[13px] font-medium text-body transition-colors hover:text-ink"
           >
             Full SECURITY.md
           </a>
@@ -429,7 +429,7 @@ export default function Security() {
 
       {/* ── Sources ───────────────────────────────────────────────────── */}
       <DocSection id="sources" label="Sources" contentClassName="max-w-2xl">
-        <p className="text-[13px] leading-relaxed text-[#8d8d97]">
+        <p className="text-[13px] leading-relaxed text-dim">
           Audit and finding counts are tracked in{' '}
           <a href={SECURITY_MD} className={docLink} target="_blank" rel="noopener noreferrer">
             SECURITY.md
