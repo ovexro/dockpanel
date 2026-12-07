@@ -3139,6 +3139,8 @@ fn spawn_deploy_task(
                                  <p>Commit: <code>{notify_commit}</code></p>\
                                  <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
                                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                                notify_name = crate::helpers::html_escape(&notify_name),
+                                notify_commit = crate::helpers::html_escape(&notify_commit),
                             );
                             crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
                         }
@@ -3302,7 +3304,9 @@ fn spawn_deploy_task(
                                                 let html = format!(
                                                     "<div style=\"font-family:sans-serif\"><h2 style=\"color:#f59e0b\">Auto-Rollback</h2>\
                                                      <p>Container <strong>{monitor_name}</strong> crashed after deployment.</p>\
-                                                     <p>Automatically rolled back to commit <code>{prev_commit}</code>.</p></div>"
+                                                     <p>Automatically rolled back to commit <code>{prev_commit}</code>.</p></div>",
+                                                    monitor_name = crate::helpers::html_escape(&monitor_name),
+                                                    prev_commit = crate::helpers::html_escape(&prev_commit),
                                                 );
                                                 crate::services::notifications::send_notification(&monitor_db, &channels, &subject, &message, &html, None).await;
                                             }
@@ -3400,6 +3404,9 @@ fn spawn_deploy_task(
                                  <p>Error: {notify_err}</p>\
                                  <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
                                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                                notify_name = crate::helpers::html_escape(&notify_name),
+                                notify_commit = crate::helpers::html_escape(&notify_commit),
+                                notify_err = crate::helpers::html_escape(&notify_err),
                             );
                             crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
                         }
@@ -4169,7 +4176,7 @@ pub async fn trigger_deploy_task(
             if let Some(channels) = crate::services::notifications::get_user_channels(&db, user_id, None).await {
                 let subject = format!("Deploy successful: {} ({})", config.name, triggered_by);
                 let msg = format!("Git deploy '{}' deployed successfully (commit: {commit_hash})", config.name);
-                crate::services::notifications::send_notification(&db, &channels, &subject, &msg, &msg, None).await;
+                crate::services::notifications::send_notification(&db, &channels, &subject, &msg, &crate::helpers::html_escape(&msg), None).await;
             }
 
             tracing::info!("Deploy success ({}): {} ({commit_hash})", triggered_by, config.name);

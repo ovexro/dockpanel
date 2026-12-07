@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — PHP in use can no longer be uninstalled, alert text stays off hand-written incidents, email bodies are escaped
+
+- **Uninstalling PHP checks the sites first (`routes/sites.rs`, `routes/system.rs`).** Removing a PHP version (or all of PHP) while sites still ran on it left them answering 502. Both calls now answer 409 and name the sites.
+- **Alerts are only folded into incidents the panel opened (`services/alert_engine.rs`).** A critical alert was appended to any of the owner's incidents opened in the last five minutes, including a hand-written one on the public status page.
+- **Email bodies escape their values.** Monitor names and URLs, alert titles and messages, deploy errors, status-page notices and security notices were interpolated into HTML as they were. One shared `html_escape` now covers them, including custom email templates.
+
 ## [2.250.0]
 
 ### Fixed — error text of user/group/label commands was lost on SELinux-enforcing hosts; mail install no longer duplicates `mydestination`

@@ -745,8 +745,8 @@ async fn send_alerts(pool: &PgPool, monitor: &MonitorRow, message: &str, severit
          <p><strong>{}</strong></p>\
          <p>URL: {}</p>\
          <p>Time: {}</p>",
-        message,
-        monitor.url,
+        crate::helpers::html_escape(message),
+        crate::helpers::html_escape(&monitor.url),
         chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
     );
 

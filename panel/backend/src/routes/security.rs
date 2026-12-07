@@ -12,18 +12,6 @@ use crate::error::{internal_error, err, agent_error, ApiError};
 use crate::services::{activity, security_hardening};
 use crate::AppState;
 
-/// Escape a value for interpolation into `compliance_report`'s HTML. Findings
-/// come from filesystem paths under scanned websites (security_scanner.rs's
-/// malware/secrets scans) — an attacker who compromises any one hosted site
-/// can name a file so its path becomes a stored-XSS payload the admin's
-/// browser executes the next time they open the report.
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
 
 /// GET /api/security/overview — Security overview.
 pub async fn overview(
@@ -781,6 +769,8 @@ pub async fn compliance_report(
         .map(|(_, _, f, c, w, i, _)| (*f, *c, *w, *i))
         .unwrap_or((0, 0, 0, 0));
 
+    // Findings carry filesystem paths from scanned sites: whoever controls one
+    // hosted site chooses that text, so every field is escaped.
     let findings_html: String = findings.iter().map(|(severity, title, description, _file, remediation)| {
         let color = match severity.as_str() {
             "critical" => "#ef4444",
@@ -792,10 +782,10 @@ pub async fn compliance_report(
              <td style=\"padding:8px;border-bottom:1px solid #333;\">{}</td>\
              <td style=\"padding:8px;border-bottom:1px solid #333;\">{}</td>\
              <td style=\"padding:8px;border-bottom:1px solid #333;\">{}</td></tr>",
-            html_escape(severity),
-            html_escape(title),
-            html_escape(description),
-            remediation.as_deref().map(html_escape).unwrap_or_default(),
+            crate::helpers::html_escape(severity),
+            crate::helpers::html_escape(title),
+            crate::helpers::html_escape(description),
+            remediation.as_deref().map(crate::helpers::html_escape).unwrap_or_default(),
         )
     }).collect();
 

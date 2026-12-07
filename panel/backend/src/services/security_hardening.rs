@@ -348,8 +348,11 @@ pub async fn alert_suspicious_ip(
          <p><strong>Location:</strong> {}, {}</p>\
          <p><strong>ISP:</strong> {}{}</p>\
          <p><strong>Time:</strong> {}</p>",
-        geo.country, geo.city, geo.isp, proxy_tag,
-        chrono::Utc::now().to_rfc3339()
+        crate::helpers::html_escape(&geo.country), crate::helpers::html_escape(&geo.city), crate::helpers::html_escape(&geo.isp), proxy_tag,
+        chrono::Utc::now().to_rfc3339(),
+        event = crate::helpers::html_escape(event),
+        email = crate::helpers::html_escape(email),
+        ip = crate::helpers::html_escape(ip),
     );
 
     // Send to all admin users' notification channels
@@ -397,7 +400,9 @@ pub async fn alert_lockdown(pool: &PgPool, reason: &str, triggered_by: &str) {
         "<h2 style='color:red'>🔒 System Lockdown</h2>\
          <p><strong>Triggered by:</strong> {triggered_by}</p>\
          <p><strong>Reason:</strong> {reason}</p>\
-         <p>All terminals disabled. Registration blocked. Admin action required.</p>"
+         <p>All terminals disabled. Registration blocked. Admin action required.</p>",
+        triggered_by = crate::helpers::html_escape(triggered_by),
+        reason = crate::helpers::html_escape(reason),
     );
 
     let admins: Vec<(uuid::Uuid,)> = sqlx::query_as(

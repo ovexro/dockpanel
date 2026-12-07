@@ -190,7 +190,7 @@ pub async fn create(
                 <p>Please log in and change your password at your earliest convenience.</p>
                 <p style="color: #9ca3af; font-size: 12px;">If you did not expect this account, please contact your administrator.</p>
             </div>"#,
-            user.email, panel_url, panel_url
+            crate::helpers::html_escape(&user.email), crate::helpers::html_escape(panel_url), crate::helpers::html_escape(panel_url)
         );
         if let Err(e) = crate::services::email::send_email(
             &state.db, &user.email, "Welcome to DockPanel", &welcome_html

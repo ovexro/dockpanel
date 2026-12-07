@@ -145,8 +145,8 @@ fi
 # ── §B security.rs: compliance_report escapes scan-derived HTML ─────────
 echo "── §B security.rs: compliance_report HTML-escapes findings before interpolation ──"
 
-if has "$SECURITY_C" 'fn html_escape'; then
-  ok "B1 an html_escape helper exists in security.rs"
+if has "$SECURITY_C" 'crate::helpers::html_escape' && grep -q 'pub fn html_escape' "$(dirname "${BASH_SOURCE[0]}")/../panel/backend/src/helpers.rs"; then
+  ok "B1 security.rs uses the shared html_escape helper"
 else
   bad "B1 no html_escape helper found"
 fi
@@ -159,7 +159,7 @@ else
   bad "B2 one of severity/title/description is no longer escaped — regressed"
 fi
 
-if has "$COMPLIANCE_BODY" 'remediation\.as_deref\(\)\.map\(html_escape\)'; then
+if has "$COMPLIANCE_BODY" 'remediation\.as_deref\(\)\.map\(crate::helpers::html_escape\)'; then
   ok "B3 remediation is escaped via its Option map, not interpolated raw"
 else
   bad "B3 remediation is no longer escaped"

@@ -191,13 +191,17 @@ async fn fire_alert_with_retry(
                 if severity == "critical" || alert_type == "offline" || alert_type == "service_down" {
                     let incident_severity = if severity == "critical" { "critical" } else { "major" };
 
-                    // Check if there's already an active incident for this user within the last 5 minutes
+                    // Fold this alert into an incident the panel opened itself (from an
+                    // alert or a monitor) in the last 5 minutes. Never into one without an
+                    // origin: that is what a person writes by hand, and appending put an
+                    // unrelated alert's text on their public status page.
                     let existing: Option<(Uuid,)> = sqlx::query_as(
                         "SELECT id FROM managed_incidents \
                          WHERE user_id = $1 \
                          AND status NOT IN ('resolved', 'postmortem') \
                          AND created_at > NOW() - INTERVAL '5 minutes' \
-                         LIMIT 1"
+                         AND (alert_id IS NOT NULL OR monitor_id IS NOT NULL) \
+                         ORDER BY created_at DESC LIMIT 1"
                     )
                     .bind(user_id)
                     .fetch_optional(pool)
@@ -2419,8 +2423,8 @@ async fn check_escalations(pool: &PgPool, maint: &HashSet<Uuid>) {
              <p style=\"color:{esc_color};font-weight:bold\">This alert has not been acknowledged. Please investigate immediately.</p>\
              <p style=\"color:#6b7280;font-size:14px\">Time: {}</p>\
              </div>",
-            row.title,
-            row.message,
+            crate::helpers::html_escape(&row.title),
+            crate::helpers::html_escape(&row.message),
             now.format("%Y-%m-%d %H:%M:%S UTC"),
         );
 

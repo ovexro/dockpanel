@@ -300,6 +300,8 @@ async fn auto_restart_services(pool: &PgPool, agents: &AgentRegistry) {
                          <p style=\"color:#6b7280;font-size:14px\">Time: {}</p>\
                          </div>",
                         chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                        subject = crate::helpers::html_escape(&subject),
+                        incident_msg = crate::helpers::html_escape(&incident_msg),
                     );
                     notifications::send_notification(pool, &channels, &subject, &incident_msg, &html, None).await;
                 }
@@ -2137,7 +2139,8 @@ async fn security_check_canary_files(pool: &PgPool) {
                 "<h2 style='color:red'>Canary File Triggered</h2>\
                  <p><strong>File:</strong> {path}</p>\
                  <p>This indicates unauthorized filesystem exploration.</p>\
-                 <p>Check forensic snapshot and audit log immediately.</p>"
+                 <p>Check forensic snapshot and audit log immediately.</p>",
+                path = crate::helpers::html_escape(path),
             );
 
             for (admin_id,) in &admins {

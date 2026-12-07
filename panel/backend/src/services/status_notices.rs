@@ -120,7 +120,8 @@ pub fn start_worker(pool: PgPool) {
                     },
                     &notice.subject,
                     &notice.message,
-                    &notice.message,
+                    // The same text is the HTML part: it names monitors and causes.
+                    &crate::helpers::html_escape(&notice.message),
                     None,
                 )
                 .await;

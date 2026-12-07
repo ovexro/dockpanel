@@ -1796,13 +1796,55 @@ pub async fn php_install(
     .await
 }
 
+/// Refuse to remove PHP that sites on this server still run on: their vhosts keep
+/// pointing at the removed FPM socket and answer 502. `None` = every version.
+pub(crate) async fn ensure_php_unused(
+    db: &sqlx::PgPool,
+    server_id: uuid::Uuid,
+    version: Option<&str>,
+) -> Result<(), ApiError> {
+    let users: Vec<(String,)> = sqlx::query_as(
+        "SELECT domain FROM sites WHERE server_id = $1 AND runtime = 'php' \
+         AND ($2::text IS NULL OR php_version = $2) ORDER BY domain",
+    )
+    .bind(server_id)
+    .bind(version)
+    .fetch_all(db)
+    .await
+    .map_err(|e| internal_error("php uninstall", e))?;
+
+    match php_in_use_message(&users, version) {
+        Some(msg) => Err(err(StatusCode::CONFLICT, &msg)),
+        None => Ok(()),
+    }
+}
+
+fn php_in_use_message(users: &[(String,)], version: Option<&str>) -> Option<String> {
+    const NAMED: usize = 5;
+    if users.is_empty() {
+        return None;
+    }
+    let mut names = users.iter().take(NAMED).map(|(d,)| d.as_str()).collect::<Vec<_>>().join(", ");
+    if users.len() > NAMED {
+        names.push_str(&format!(" and {} more", users.len() - NAMED));
+    }
+    let (what, fix) = match version {
+        Some(v) => (format!("PHP {v}"), "another PHP version"),
+        None => ("PHP".to_string(), "another runtime"),
+    };
+    Some(format!(
+        "Cannot uninstall {what}: {} site(s) still use it ({names}). Switch them to {fix} or delete them first.",
+        users.len()
+    ))
+}
+
 /// POST /api/php/uninstall — Uninstall a specific PHP version (admin only).
 ///
 /// Accepted and logged, like the install: same 202 + `install_id`, same SSE.
 pub async fn php_uninstall(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
     Json(body): Json<InstallPhpRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if claims.role != "admin" {
@@ -1815,6 +1857,8 @@ pub async fn php_uninstall(
             &format!("Invalid PHP version. Allowed: {}", PHP_VERSIONS.join(", ")),
         ));
     }
+
+    ensure_php_unused(&state.db, server_id, Some(&body.version)).await?;
 
     // Same inversion the install had, in the other direction: the agent budgets
     // 300s for the purge and its `apt-get autoremove` afterwards, and this side
@@ -4659,5 +4703,20 @@ mod tests {
         assert!(is_safe_proxy_port(3000));
         assert!(is_safe_proxy_port(5001));
         assert!(is_safe_proxy_port(65535));
+    }
+}
+
+#[cfg(test)]
+mod php_in_use_tests {
+    use super::php_in_use_message;
+
+    #[test]
+    fn unused_php_may_be_removed_and_used_php_names_its_sites() {
+        assert_eq!(php_in_use_message(&[], Some("8.3")), None);
+        let one = vec![("a.test".to_string(),)];
+        assert!(php_in_use_message(&one, Some("8.3")).unwrap().contains("PHP 8.3: 1 site(s) still use it (a.test)"));
+        let seven: Vec<(String,)> = (1..=7).map(|i| (format!("s{i}.test"),)).collect();
+        let msg = php_in_use_message(&seven, None).unwrap();
+        assert!(msg.contains("s5.test and 2 more") && !msg.contains("s6.test"), "{msg}");
     }
 }

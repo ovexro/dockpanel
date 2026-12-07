@@ -1015,8 +1015,9 @@ pub async fn install_cloudflared(
 pub async fn uninstall_php(
     State(state): State<AppState>,
     AdminUser(claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    crate::routes::sites::ensure_php_unused(&state.db, server_id, None).await?;
     install_service_with_log(&state, agent, claims.sub, &claims.email, "PHP (uninstall)", "/services/uninstall/php", None).await
 }
 

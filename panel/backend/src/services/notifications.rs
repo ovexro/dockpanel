@@ -1,3 +1,4 @@
+use crate::helpers::html_escape;
 use sqlx::PgPool;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -250,8 +251,8 @@ pub async fn send_notification(
 
         let html = if let Some((tmpl,)) = email_template {
             if !tmpl.is_empty() {
-                tmpl.replace("{{title}}", subject)
-                    .replace("{{message}}", message)
+                tmpl.replace("{{title}}", &html_escape(subject))
+                    .replace("{{message}}", &html_escape(message))
                     .replace("{{severity}}", severity)
                     .replace("{{timestamp}}", &chrono::Utc::now().to_rfc3339())
             } else {
@@ -411,8 +412,8 @@ pub async fn send_notification_with_runbook(
 
         let html = if let Some((tmpl,)) = email_template {
             if !tmpl.is_empty() {
-                tmpl.replace("{{title}}", subject)
-                    .replace("{{message}}", message)
+                tmpl.replace("{{title}}", &html_escape(subject))
+                    .replace("{{message}}", &html_escape(message))
                     .replace("{{severity}}", severity)
                     .replace("{{timestamp}}", &chrono::Utc::now().to_rfc3339())
                     .replace("{{runbook_excerpt}}", &runbook_html)
@@ -514,12 +515,6 @@ fn render_runbook_html(md: &str) -> String {
             html_escape(md)
         }
     }
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn append_runbook_to_html(body_html: &str, runbook_html: &str, runbook_url: &str) -> String {
@@ -1421,10 +1416,11 @@ pub async fn try_fire_alert(
     // Build the notification payload once — both the NULL-policy fan-out and the
     // policy-driven fan-out reuse it.
     let subject = format!("DockPanel Alert: {title}");
+    let (title_html, message_html) = (html_escape(title), html_escape(message));
     let html = format!(
         "<div style=\"font-family:sans-serif;max-width:600px;margin:0 auto\">\
-         <h2 style=\"color:{}\">{title}</h2>\
-         <p>{message}</p>\
+         <h2 style=\"color:{}\">{title_html}</h2>\
+         <p>{message_html}</p>\
          <p style=\"color:#6b7280;font-size:14px\">Time: {}</p>\
          </div>",
         severity_color(severity),
@@ -1651,10 +1647,11 @@ pub async fn resolve_alert(
             tracing::debug!("Alert type '{alert_type}' muted for user {user_id} — skipping recovery notice");
         } else {
             let subject = format!("DockPanel Resolved: {title}");
+            let (title_html, message_html) = (html_escape(title), html_escape(message));
             let html = format!(
                 "<div style=\"font-family:sans-serif;max-width:600px;margin:0 auto\">\
-                 <h2 style=\"color:#10b981\">{title}</h2>\
-                 <p>{message}</p>\
+                 <h2 style=\"color:#10b981\">{title_html}</h2>\
+                 <p>{message_html}</p>\
                  <p style=\"color:#6b7280;font-size:14px\">Time: {}</p>\
                  </div>",
                 chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),

@@ -311,7 +311,7 @@ pub async fn invite(
              <p>{} has invited you to join <strong>{}</strong> as a <strong>{role}</strong>.</p>\
              <p><a href=\"{invite_url}\" style=\"padding:10px 20px;background:#4F46E5;color:#fff;text-decoration:none;border-radius:6px\">Accept Invitation</a></p>\
              <p>This invitation expires in 7 days.</p>",
-            esc(&claims.email), esc(&team_name.0),
+            crate::helpers::html_escape(&claims.email), crate::helpers::html_escape(&team_name.0),
         ),
     )
     .await;
@@ -462,14 +462,6 @@ pub async fn remove_member(
 /// Minimal HTML-text escape for values interpolated into invite email bodies
 /// (team name, inviter email). Prevents a crafted team name from injecting markup
 /// into the outbound HTML email.
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
-
 async fn get_member_role(state: &AppState, team_id: Uuid, user_id: Uuid) -> Result<String, ApiError> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2",

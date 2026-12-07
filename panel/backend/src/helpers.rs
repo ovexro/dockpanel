@@ -360,6 +360,16 @@ pub fn cf_headers(token: &str, email: Option<&str>) -> reqwest::header::HeaderMa
     headers
 }
 
+/// Escape a value for interpolation into HTML (email bodies, reports). Monitor
+/// names, alert messages, build errors and scanned file paths are not markup.
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 #[cfg(test)]
 mod suspend_restore_tests {
     use super::role_to_restore;
@@ -2244,6 +2254,17 @@ mod provision_log_tests {
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed)
             ),
             "dropping the map entry must close the receiver, or the SSE stream hangs"
+        );
+    }
+}
+
+#[cfg(test)]
+mod html_escape_tests {
+    #[test]
+    fn markup_and_attribute_breakers_are_neutralised() {
+        assert_eq!(
+            super::html_escape("<a href=\"x\">'&'</a>"),
+            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
         );
     }
 }
