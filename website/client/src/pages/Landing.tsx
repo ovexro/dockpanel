@@ -8,7 +8,7 @@ const REPO = 'https://github.com/ovexro/dockpanel';
 const DOCS = 'https://docs.dockpanel.dev';
 const COMMAND = 'curl -sL https://dockpanel.dev/install.sh | sudo bash';
 
-const wrap = 'mx-auto max-w-[92rem] px-4.5 sm:px-8';
+const wrap = 'mx-auto max-w-7xl px-4.5 sm:px-8';
 const link = 'underline decoration-line underline-offset-4 hover:decoration-ink';
 const h2 = 'text-[1.75rem] font-bold leading-[1.15] tracking-[-0.015em] sm:text-[2.5rem]';
 const small = 'text-sm leading-relaxed text-dim';
