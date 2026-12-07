@@ -135,7 +135,8 @@ Once a destination is configured, edit your backup schedule and select it as the
 3. Click **Restore**
 4. Confirm the restore
 
-The restore replaces the site's files with the backup contents, then loads each database dump the
+The restore unpacks the archive over the site: files in the backup are overwritten, and files added
+since the backup stay where they are. It then loads each database dump the
 archive carries **over the live database**, dropping and recreating its tables. The current state
 is not automatically backed up before a restore — create a manual backup first if you want a
 safety net.
