@@ -720,7 +720,10 @@ export default function Landing() {
           </div>
 
           <motion.div initial={{ opacity: 0, y: 15 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true }}
-            className="max-w-4xl overflow-x-auto border border-[#1e1e22]"
+            // `relative` keeps the absolutely positioned sr-only labels inside this
+            // scroll box. Without it they widen the whole page on phones as soon as
+            // the reveal transform is gone.
+            className="relative max-w-4xl overflow-x-auto border border-[#1e1e22]"
           >
             <table className="w-full text-left min-w-[580px]">
               <thead>

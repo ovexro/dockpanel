@@ -327,7 +327,7 @@ export default function Security() {
                     <span aria-hidden="true" className="mono select-none text-[#7c7c86]">
                       &mdash;
                     </span>
-                    <span className="min-w-0">{b}</span>
+                    <span className="min-w-0 break-words">{b}</span>
                   </li>
                 ))}
               </ul>
