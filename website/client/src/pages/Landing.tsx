@@ -25,7 +25,7 @@ const things = [
     title: `${m.templates} apps, one click`,
     text: 'WordPress, Postgres, Grafana, n8n, Immich. SSL, reverse proxy and networking are set up for you.',
     shot: '/screenshots/dp-apps.png',
-    caption: 'Running Docker apps, with logs, shell and snapshots beside each one.',
+    caption: 'The template catalogue: pick one and deploy it.',
   },
   {
     title: 'Monitoring that wakes you up',
@@ -187,7 +187,10 @@ export default function Landing() {
 
         <div className="mt-12 lg:mt-14">
           <Figure n={1} caption="The dashboard: load, memory and disk, now and over 24 hours." onZoom={() => setZoom('/screenshots/dp-dashboard.png')}>
-            <img src="/screenshots/dp-dashboard.png" alt="DockPanel dashboard with CPU, memory and disk usage" className="block w-full" />
+            <picture>
+              <source media="(max-width: 639px)" srcSet="/screenshots/dp-dashboard-phone.png" width={780} height={1016} />
+              <img src="/screenshots/dp-dashboard.png" alt="DockPanel dashboard with CPU, memory and disk usage" width={2208} height={1528} className="block h-auto w-full" />
+            </picture>
           </Figure>
         </div>
 
