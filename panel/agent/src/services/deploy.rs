@@ -188,9 +188,12 @@ fn discard_repo_we_do_not_own(site_dir: &str, output_buf: &mut String) {
 /// and taking `.git` back would leave a window in which the application can
 /// write a file that root then owns and executes.
 async fn hand_tree_to_web_user(dir: &str) {
-    let (u, g) = crate::services::host_env::php_site_owner();
-    let owner = format!("{u}:{g}");
-    let root_group = format!("root:{g}");
+    let Some(user) = crate::services::site_user::of_path(Path::new(dir)) else {
+        tracing::warn!("No user to hand {dir} to");
+        return;
+    };
+    let owner = user.owner();
+    let root_group = format!("root:{}", user.group);
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_name() == std::ffi::OsStr::new(".git") {

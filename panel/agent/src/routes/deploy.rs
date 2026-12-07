@@ -7,7 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{is_valid_domain, AppState};
-use crate::safe_cmd::web_command;
+use crate::safe_cmd::site_command;
 use crate::services::deploy;
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
@@ -274,7 +274,7 @@ async fn laravel_migrate(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         // `artisan` is a file in the site's own repository.
-        web_command("php")
+        site_command(&site_dir, "php")
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
             .args(["artisan", "migrate", "--force"])
             .current_dir(&site_dir)

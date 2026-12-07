@@ -2122,7 +2122,9 @@ async fn set_env(Path(domain): Path<String>, Json(body): Json<serde_json::Value>
     services::files::write_file_as(
         &target,
         &content,
-        services::files::WriteAs::Keep { new_owner: services::files::web_user() },
+        services::files::WriteAs::Keep {
+            new_owner: services::site_user::of(&domain).map(|u| u.ids()),
+        },
     )
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;

@@ -173,6 +173,11 @@ pub fn create_app_service(
     };
 
     let web_user = crate::safe_cmd::web_user_name();
+    // An SFTP site's tree is its own account's (see `site_user`), and so is the app.
+    let (run_user, run_group) = match crate::services::site_user::of(domain) {
+        Some(u) if u.name != web_user => (u.name, u.group),
+        _ => (web_user.to_string(), web_user.to_string()),
+    };
     let unit = format!(
         r#"[Unit]
 Description=DockPanel App: {domain}
@@ -180,8 +185,8 @@ After=network.target
 
 [Service]
 Type=simple
-User={web_user}
-Group={web_user}
+User={run_user}
+Group={run_group}
 WorkingDirectory={working_dir}
 ExecStart={AGENT_BIN} {env_flag} /var/www/{domain}/.env -- {exec_start}
 Restart=always

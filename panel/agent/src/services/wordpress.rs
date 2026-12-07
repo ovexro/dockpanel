@@ -1,6 +1,6 @@
 use std::process::Stdio;
 use crate::services::crontab::as_web_user;
-use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_unsandboxed, web_command};
+use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_unsandboxed, site_command};
 
 const WP_CLI: &str = "/usr/local/bin/wp";
 const WP_ROOT: &str = "/var/www";
@@ -61,20 +61,22 @@ async fn wp_inner(domain: &str, args: &[&str], skip_plugins: bool) -> Result<Str
     wp_at_root(&path, args, skip_plugins).await
 }
 
-/// wp-cli as the web user: it loads the site's `wp-config.php` and, for some
+/// wp-cli as the user that owns the site at `root`: it loads the site's `wp-config.php` and, for some
 /// verbs, its plugins and themes, all of which the site owner can write.
-async fn wp_command() -> Result<tokio::process::Command, String> {
+async fn wp_command(root: &str) -> Result<tokio::process::Command, String> {
     ensure_cli().await?;
-    let mut cmd = web_command(WP_CLI).map_err(|e| format!("wp-cli: {e}"))?;
+    let mut cmd = site_command(root, WP_CLI).map_err(|e| format!("wp-cli: {e}"))?;
     cmd.env("WP_CLI_CACHE_DIR", "/nonexistent");
     Ok(cmd)
 }
 
-/// Give the docroot to the web user before wp-cli writes into it as that user.
+/// Give the docroot to the site's user before wp-cli writes into it as that user.
 async fn hand_to_web_user(path: &str) {
-    let (user, group) = crate::services::host_env::php_site_owner();
+    let Some(user) = crate::services::site_user::of_path(std::path::Path::new(path)) else {
+        return;
+    };
     safe_command("chown")
-        .args(["-R", &format!("{user}:{group}"), path])
+        .args(["-R", &user.owner(), path])
         .output()
         .await
         .ok();
@@ -100,7 +102,7 @@ pub(crate) async fn wp_at_root(
     args: &[&str],
     skip_plugins: bool,
 ) -> Result<String, String> {
-    let mut cmd = wp_command().await?;
+    let mut cmd = wp_command(root).await?;
     cmd.args(args)
         .arg("--allow-root")
         .arg(format!("--path={root}"));
@@ -181,13 +183,7 @@ pub async fn themes(domain: &str) -> Result<serde_json::Value, String> {
 /// Hand a WordPress tree to the host's PHP-FPM user/group and label standard
 /// writable directories (`wp-content`) for SELinux.
 async fn chown_wp_tree(path: &str) {
-    let (u, g) = crate::services::host_env::php_site_owner();
-    let owner = format!("{u}:{g}");
-    safe_command("chown")
-        .args(["-R", &owner, path])
-        .output()
-        .await
-        .ok();
+    hand_to_web_user(path).await;
     crate::services::host_env::label_php_writable_dirs(path).await;
 }
 
@@ -300,7 +296,7 @@ pub async fn install(
     // widening this session's diff into a call-site migration).
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        wp_command()
+        wp_command(&path)
             .await?
             .args([
                 "config",
@@ -333,7 +329,7 @@ pub async fn install(
     // Install WordPress (--skip-plugins --skip-themes for safety)
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        wp_command()
+        wp_command(&path)
             .await?
             .args([
                 "core",
@@ -642,7 +638,7 @@ async fn import_database(domain: &str, dump: &str) -> Result<(), String> {
 
 async fn run_web_stream(domain: &str, args: &[&str], stdin: Stdio, stdout: Stdio) -> Result<(), String> {
     let path = site_path(domain)?;
-    let child = wp_command()
+    let child = wp_command(&path)
         .await?
         .args(args)
         .args(["--allow-root", "--skip-plugins", "--skip-themes"])
@@ -669,13 +665,13 @@ pub async fn rollback_from_snapshot(domain: &str, snapshot_path: &str) -> Result
         return Err("Snapshot file not found".to_string());
     }
 
-    // Extract as the web user: the tree being written over is the tenant's, and
+    // Extract as the site's user: the tree being written over is the tenant's, and
     // a folder swapped for a symlink must not steer a root write elsewhere.
     hand_to_web_user(&format!("/var/www/{domain}/public")).await;
     let archive = std::fs::File::open(snapshot_path).map_err(|e| format!("Rollback: {e}"))?;
     let restore = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        web_command("tar")
+        site_command(&format!("/var/www/{domain}"), "tar")
             .map_err(|e| format!("Rollback tar: {e}"))?
             .args(["xzf", "-", "-C", "/var/www"])
             .stdin(archive)
@@ -710,7 +706,7 @@ pub async fn health_check(domain: &str) -> bool {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         async {
-            wp_command()
+            wp_command(&site_path(domain)?)
                 .await?
                 .args(["eval", "echo 'OK';", "--skip-plugins", "--skip-themes", "--allow-root",
                        &format!("--path={}", site_path(domain).unwrap_or_default())])

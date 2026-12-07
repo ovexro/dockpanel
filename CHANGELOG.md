@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — PHP sites with SFTP enabled: 502 after a restart, and files taken over by the web user
+
+- **No more 502 after PHP-FPM restarts or a reboot (`services/nginx.rs`).** An SFTP site's pool socket was owned by the site's own account, which nginx cannot connect to. A reload kept the old socket, so it showed only after a full restart. The socket now belongs to the web user while the workers still run as the site's account. Existing pools are repaired when the agent starts.
+- **An SFTP site's files stay its own (`services/site_user.rs`).** Backup restore, staging sync, migration, Git Deploy, upload, `.env` save, WordPress and CMS actions and Node/Python app start handed files to the shared web user, so the site's PHP and its SFTP account could no longer write them. They now use the site's account. A site already affected is put right by restoring it again, or by disabling and re-enabling SFTP.
+
 ### Fixed — site restore keeps group-write, deploy script field only for admins, dev proxy port
 
 - **Restoring a site backup keeps group-writable modes (`services/backups.rs`).** `tar` filtered the archived modes through the agent's umask, so a 660 file came back as 640 and a 775 directory as 755. Full and single-file restores now drop only the world-write bit; setuid/setgid are still not restored.

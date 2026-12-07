@@ -416,8 +416,13 @@ fn tree_handover_plan(dir: &Path) -> (Vec<PathBuf>, bool) {
 /// Blocking: call from async code through [`hand_tree_except_git_async`].
 pub fn hand_tree_except_git(dir: &str) {
     let dir = Path::new(dir.trim_end_matches('/'));
-    let (u, g) = php_site_owner();
-    let owner = format!("{u}:{g}");
+    let owner = match crate::services::site_user::of_path(dir) {
+        Some(user) => user.owner(),
+        None => {
+            tracing::warn!("No user to hand {} to", dir.display());
+            return;
+        }
+    };
     let (children, has_git) = tree_handover_plan(dir);
     for child in children {
         let out = crate::safe_cmd::safe_command_sync("chown")

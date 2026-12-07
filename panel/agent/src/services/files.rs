@@ -529,10 +529,11 @@ pub async fn upload_file(target: &SitePath, bytes: &[u8]) -> Result<(), String> 
     // existing one without a check-then-open race.
     let file = match OpenOptions::new().write(true).create_new(true).mode(0o644).open(&path) {
         Ok(f) => {
-            if let Some((uid, gid)) = web_user() {
+            let user = crate::services::site_user::of_path(&target.root);
+            if let Some((uid, gid)) = user.map(|u| u.ids()) {
                 // Best effort: a refused chown leaves the file as it always was.
                 if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
-                    tracing::warn!("upload: could not hand {} to the web user: {}", path.display(), io::Error::last_os_error());
+                    tracing::warn!("upload: could not hand {} to the site's user: {}", path.display(), io::Error::last_os_error());
                 }
             }
             f

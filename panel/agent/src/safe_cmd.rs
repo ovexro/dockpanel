@@ -64,12 +64,25 @@ pub(crate) fn web_ids() -> std::io::Result<(u32, u32)> {
 /// supplementary groups when a uid is set.
 pub fn web_command(binary: &str) -> std::io::Result<tokio::process::Command> {
     let (uid, gid) = web_ids()?;
+    Ok(command_as(uid, gid, binary))
+}
+
+/// [`web_command`] for something that runs inside one site's tree: as the user
+/// that owns it, which for an SFTP site is not the web user.
+pub fn site_command(dir: &str, binary: &str) -> std::io::Result<tokio::process::Command> {
+    let (uid, gid) = crate::services::site_user::of_path(std::path::Path::new(dir))
+        .ok_or_else(|| std::io::Error::other("no user for this site"))?
+        .ids();
+    Ok(command_as(uid, gid, binary))
+}
+
+fn command_as(uid: u32, gid: u32, binary: &str) -> tokio::process::Command {
     let mut cmd = safe_command(binary);
     cmd.env("HOME", "/nonexistent");
     cmd.env_remove("DOCKER_CONFIG");
     cmd.current_dir("/");
     cmd.uid(uid).gid(gid);
-    Ok(cmd)
+    cmd
 }
 
 pub fn safe_command(binary: &str) -> tokio::process::Command {

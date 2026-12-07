@@ -1177,14 +1177,18 @@ pub fn write_php_pool_config(
     // site's directory is re-chowned. `None` (every non-SFTP site, the common
     // case) keeps the original shared identity.
     let (user, group) = pool_owner.unwrap_or(("www-data", "www-data"));
+    // The socket is nginx's way in, so it stays the web user's whoever the
+    // workers run as. Owned by an SFTP account it answered every request with
+    // 502 from the first full restart on (a reload keeps the old socket).
+    let (listen_owner, listen_group) = crate::services::host_env::php_site_owner();
 
     let config = format!(
         r#"[{pool_name}]
 user = {user}
 group = {group}
 listen = /run/php/php{php_version}-fpm-{pool_name}.sock
-listen.owner = {user}
-listen.group = {group}
+listen.owner = {listen_owner}
+listen.group = {listen_group}
 listen.mode = 0660
 
 pm = dynamic
@@ -1209,6 +1213,71 @@ php_admin_value[max_execution_time] = 300
 
     tracing::info!("PHP-FPM pool config written: {pool_path} (user={user}, workers={max_workers}, memory={memory_mb}M)");
     Ok(())
+}
+
+/// A pool written before the socket was split from the workers' user, rewritten
+/// so nginx can connect. `None` when the pool needs no change.
+fn pool_with_reachable_socket(config: &str, owner: &str, group: &str) -> Option<String> {
+    let sftp_socket = |line: &str| line.starts_with("listen.owner = sftp");
+    if !config.lines().any(sftp_socket) {
+        return None;
+    }
+    Some(
+        config
+            .lines()
+            .map(|line| {
+                if line.starts_with("listen.owner = ") {
+                    format!("listen.owner = {owner}\n")
+                } else if line.starts_with("listen.group = ") {
+                    format!("listen.group = {group}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Repair SFTP sites' pools at agent start, which is how the fix reaches an
+/// existing install. A changed pool needs a full restart: a reload keeps the
+/// socket it already has.
+pub async fn heal_sftp_pool_sockets() {
+    let (owner, group) = crate::services::host_env::php_site_owner();
+    let Ok(versions) = std::fs::read_dir("/etc/php") else {
+        return;
+    };
+    for version in versions.flatten() {
+        let Ok(pools) = std::fs::read_dir(version.path().join("fpm/pool.d")) else {
+            continue;
+        };
+        let mut changed = false;
+        for pool in pools.flatten() {
+            let path = pool.path();
+            let Ok(config) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(repaired) = pool_with_reachable_socket(&config, owner, group) {
+                match std::fs::write(&path, repaired) {
+                    Ok(()) => changed = true,
+                    Err(e) => tracing::warn!("Could not repair {}: {e}", path.display()),
+                }
+            }
+        }
+        if changed {
+            let version = version.file_name().to_string_lossy().into_owned();
+            let service = crate::services::pkg::php_fpm_unit_for(&version).await;
+            match safe_command("systemctl").args(["restart", &service]).output().await {
+                Ok(o) if o.status.success() => {
+                    tracing::info!("Repaired SFTP pool sockets and restarted {service}")
+                }
+                Ok(o) => tracing::warn!(
+                    "Repaired SFTP pool sockets, but restarting {service} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => tracing::warn!("Could not restart {service}: {e}"),
+            }
+        }
+    }
 }
 
 /// Reload PHP-FPM for a given version.
@@ -2108,5 +2177,19 @@ mod tests {
         .unwrap();
         assert_eq!(proxy_https.matches("server_tokens off;").count(), 2);
         assert!(proxy_https.contains("proxy_hide_header X-Powered-By;"));
+    }
+
+    #[test]
+    fn an_sftp_pool_socket_is_handed_back_to_the_web_user() {
+        let broken = "[a]\nuser = sftp30000\ngroup = sftpg30000\nlisten = /run/php/a.sock\nlisten.owner = sftp30000\nlisten.group = sftpg30000\nlisten.mode = 0660\n";
+        let repaired = pool_with_reachable_socket(broken, "www-data", "www-data").unwrap();
+        // The workers stay the site's own account; only the socket changes.
+        assert_eq!(
+            repaired,
+            broken
+                .replace("listen.owner = sftp30000", "listen.owner = www-data")
+                .replace("listen.group = sftpg30000", "listen.group = www-data")
+        );
+        assert!(pool_with_reachable_socket(&repaired, "www-data", "www-data").is_none());
     }
 }

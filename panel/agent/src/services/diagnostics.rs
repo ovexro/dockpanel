@@ -817,12 +817,13 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
                     .ok();
             }
 
-            // Set ownership to www-data
-            let (u, g) = crate::services::host_env::php_site_owner();
-            let _ = safe_command("chown")
-                .args(["-R", &format!("{u}:{g}"), target])
-                .output()
-                .await;
+            // Hand it to the site's user
+            if let Some(user) = crate::services::site_user::of_path(std::path::Path::new(target)) {
+                let _ = safe_command("chown")
+                    .args(["-R", &user.owner(), target])
+                    .output()
+                    .await;
+            }
 
             Ok(format!("Created document root: {target}"))
         }

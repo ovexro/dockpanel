@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use sha2::{Digest, Sha256};
-use crate::safe_cmd::{safe_command, web_command};
+use crate::safe_cmd::{safe_command, site_command};
 use crate::services::files;
 use crate::services::nginx::is_placeholder_page;
 
@@ -59,9 +59,9 @@ async fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<Stri
 }
 
 /// Run a program FROM a site's or a new project's tree (Composer, artisan,
-/// drush, Joomla's CLI), as the web user: none of those files are root's.
+/// drush, Joomla's CLI), as the site's user: none of those files are root's.
 async fn run_cmd_in(dir: &str, program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let fut = web_command(program)
+    let fut = site_command(dir, program)
         .map_err(|e| format!("Failed to execute {program}: {e}"))?
         .args(args)
         .current_dir(dir)
@@ -126,7 +126,8 @@ async fn rewrite_env(
         .map_err(|e| format!("Failed to read {source}: {e}"))?
         .content;
     let to = files::resolve_safe_path(domain, target)?;
-    let owner = files::WriteAs::Keep { new_owner: files::web_user() };
+    let new_owner = crate::services::site_user::of(domain).map(|u| u.ids());
+    let owner = files::WriteAs::Keep { new_owner };
     files::write_file_as(&to, &edit(content), owner)
         .await
         .map_err(|e| format!("Failed to write {target}: {e}"))
@@ -184,7 +185,7 @@ impl Stage {
             Ok((project, site))
         };
         let (project, site) = open().map_err(|e| format!("Failed to open the site folder: {e}"))?;
-        let owner = files::web_user().ok_or("no web user")?;
+        let owner = crate::services::site_user::of(domain).ok_or("no web user")?.ids();
         move_project(&project, &site, owner).map_err(|e| format!("Failed to move the project into the site: {e}"))
     }
 }
@@ -468,7 +469,9 @@ fn hand_docroot_to_web_user(domain: &str) -> std::io::Result<()> {
     let public = files::PinnedDir::open(std::path::Path::new(SITE_ROOT))?
         .child(domain, true)?
         .child("public", true)?;
-    let (uid, gid) = files::web_user().ok_or_else(|| std::io::Error::other("no web user"))?;
+    let (uid, gid) = crate::services::site_user::of(domain)
+        .ok_or_else(|| std::io::Error::other("no web user"))?
+        .ids();
     std::os::unix::fs::chown(public.proc_path(), Some(uid), Some(gid))
 }
 
@@ -615,7 +618,9 @@ pub async fn install_symfony(domain: &str, title: &str) -> Result<String, String
         let var = files::PinnedDir::open(Path::new(SITE_ROOT))?
             .child(domain, false)?
             .child("var", true)?;
-        let (uid, gid) = files::web_user().ok_or_else(|| std::io::Error::other("no web user"))?;
+        let (uid, gid) = crate::services::site_user::of(domain)
+            .ok_or_else(|| std::io::Error::other("no web user"))?
+            .ids();
         std::os::unix::fs::chown(var.proc_path(), Some(uid), Some(gid))
     };
     make_var().map_err(|e| format!("Failed to prepare var/: {e}"))?;

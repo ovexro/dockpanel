@@ -298,6 +298,9 @@ async fn main() {
     // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
     tokio::spawn(routes::mail::heal_postfix_submissions());
 
+    // Give nginx back its way into SFTP sites' PHP-FPM pools. No-op without one.
+    tokio::spawn(services::nginx::heal_sftp_pool_sockets());
+
     // Same shape, one file over: the agent's OWN unit is written only by an
     // installer, so the sandbox `install-agent.sh` never applied could not
     // reach a single fleet member that already existed. The binary is the one
