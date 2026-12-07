@@ -1,6 +1,7 @@
 import { useState, useEffect, FormEvent } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../api";
+import { useAuth } from "../context/AuthContext";
 import { formatDate } from "../utils/format";
 
 interface Cron {
@@ -10,6 +11,7 @@ interface Cron {
   command: string;
   schedule: string;
   enabled: boolean;
+  run_as_root: boolean;
   last_run: string | null;
   last_status: string | null;
   last_output: string | null;
@@ -36,6 +38,8 @@ const PRESETS = [
 
 export default function Crons() {
   const { id } = useParams<{ id: string }>();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [site, setSite] = useState<Site | null>(null);
   const [crons, setCrons] = useState<Cron[]>([]);
   const [loading, setLoading] = useState(true);
@@ -47,6 +51,7 @@ export default function Crons() {
   const [command, setCommand] = useState("");
   const [schedule, setSchedule] = useState("0 * * * *");
   const [submitting, setSubmitting] = useState(false);
+  const [runAsRoot, setRunAsRoot] = useState(false);
 
   // Run state
   const [running, setRunning] = useState<string | null>(null);
@@ -80,11 +85,12 @@ export default function Crons() {
     setSubmitting(true);
     setMessage({ text: "", type: "" });
     try {
-      await api.post(`/sites/${id}/crons`, { label, command, schedule });
+      await api.post(`/sites/${id}/crons`, { label, command, schedule, run_as_root: runAsRoot });
       setShowForm(false);
       setLabel("");
       setCommand("");
       setSchedule("0 * * * *");
+      setRunAsRoot(false);
       setMessage({ text: "Cron job created", type: "success" });
       loadCrons();
     } catch (e) {
@@ -132,7 +138,7 @@ export default function Crons() {
     if (editId === cron.id) {
       // Save
       try {
-        await api.put(`/sites/${id}/crons/${cron.id}`, { label, command, schedule });
+        await api.put(`/sites/${id}/crons/${cron.id}`, { label, command, schedule, run_as_root: isAdmin ? runAsRoot : undefined });
         setEditId(null);
         setMessage({ text: "Cron job updated", type: "success" });
         loadCrons();
@@ -145,6 +151,7 @@ export default function Crons() {
       setLabel(cron.label);
       setCommand(cron.command);
       setSchedule(cron.schedule);
+      setRunAsRoot(cron.run_as_root);
     }
   };
 
@@ -166,7 +173,7 @@ export default function Crons() {
           <p className="text-sm text-dark-200 font-mono mt-1">{site?.domain}</p>
         </div>
         <button
-          onClick={() => { setShowForm(!showForm); setEditId(null); setLabel(""); setCommand(""); setSchedule("0 * * * *"); }}
+          onClick={() => { setShowForm(!showForm); setEditId(null); setLabel(""); setCommand(""); setSchedule("0 * * * *"); setRunAsRoot(false); }}
           className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 transition-colors"
         >
           {showForm ? "Cancel" : "Add Cron Job"}
@@ -197,17 +204,17 @@ export default function Crons() {
               value=""
               onChange={(e) => {
                 const domain = site?.domain || "DOMAIN";
-                const templates: Record<string, { label: string; command: string; schedule: string }> = {
-                  "wp-cron": { label: "WordPress Cron", command: `cd /var/www/${domain}/public && php wp-cron.php > /dev/null 2>&1`, schedule: "*/15 * * * *" },
-                  "laravel-schedule": { label: "Laravel Scheduler", command: `cd /var/www/${domain} && php artisan schedule:run > /dev/null 2>&1`, schedule: "* * * * *" },
-                  "log-cleanup": { label: "Log Cleanup (30 days)", command: `find /var/log/nginx -name '*.log' -mtime +30 -delete`, schedule: "0 3 * * 0" },
-                  "disk-check": { label: "Disk Usage Alert", command: `df -h / | awk 'NR==2{if($5+0>90)print "DISK WARNING: "$5}'`, schedule: "0 */6 * * *" },
+                const templates: Record<string, { label: string; command: string; schedule: string; root?: boolean }> = {
+                  "wp-cron": { label: "WordPress Cron", command: `cd /var/www/${domain}/public && php wp-cron.php`, schedule: "*/15 * * * *" },
+                  "laravel-schedule": { label: "Laravel Scheduler", command: `cd /var/www/${domain} && php artisan schedule:run`, schedule: "* * * * *" },
+                  "log-cleanup": { label: "Log Cleanup (30 days)", command: `find /var/log/nginx -name '*.log' -mtime +30 -delete`, schedule: "0 3 * * 0", root: true },
                 };
                 const tmpl = templates[e.target.value];
                 if (tmpl) {
                   setLabel(tmpl.label);
                   setCommand(tmpl.command);
                   setSchedule(tmpl.schedule);
+                  setRunAsRoot(!!tmpl.root);
                 }
               }}
               className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 outline-none text-sm bg-dark-800"
@@ -215,8 +222,7 @@ export default function Crons() {
               <option value="">Custom (no template)</option>
               <option value="wp-cron">WordPress Cron</option>
               <option value="laravel-schedule">Laravel Scheduler</option>
-              <option value="log-cleanup">Log Cleanup (30 days)</option>
-              <option value="disk-check">Disk Usage Alert</option>
+              {isAdmin && <option value="log-cleanup">Log Cleanup (30 days)</option>}
             </select>
           </div>
           <div>
@@ -272,6 +278,15 @@ export default function Crons() {
               <p className="text-xs text-dark-300 mt-1">Cron expression, e.g., */5 * * * * for every 5 minutes</p>
             </div>
           </div>
+          {isAdmin && (
+            <label className="flex items-start gap-2 cursor-pointer">
+              <input type="checkbox" checked={runAsRoot} onChange={(e) => setRunAsRoot(e.target.checked)} className="w-4 h-4 mt-0.5 text-rust-500 border-dark-500 rounded focus:ring-accent-500" />
+              <span className="text-sm text-dark-100">
+                Run as root
+                <span className="block text-xs text-dark-300">Off: runs as the site's own user. Tick only if the job needs root; anyone who can change a file it runs then controls the server.</span>
+              </span>
+            </label>
+          )}
           <div className="flex gap-3">
             <button
               type="submit"
@@ -328,6 +343,9 @@ export default function Crons() {
                       <span className="text-sm font-medium text-dark-50 truncate">
                         {cron.label || cron.command}
                       </span>
+                      {cron.run_as_root && (
+                        <span className="px-1.5 py-0.5 bg-warn-500/10 text-warn-400 rounded text-xs font-medium">root</span>
+                      )}
                     </div>
                     {cron.label && (
                       <p className="text-xs font-mono text-dark-200 mt-1 ml-12 truncate">{cron.command}</p>
@@ -429,6 +447,15 @@ export default function Crons() {
                         className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono"
                       />
                     </div>
+                    {isAdmin && (
+                      <label className="flex items-start gap-2 cursor-pointer">
+                        <input type="checkbox" checked={runAsRoot} onChange={(e) => setRunAsRoot(e.target.checked)} className="w-4 h-4 mt-0.5 text-rust-500 border-dark-500 rounded focus:ring-accent-500" />
+                        <span className="text-sm text-dark-100">
+                          Run as root
+                          <span className="block text-xs text-dark-300">Off: runs as the site's own user. Tick only if the job needs root; anyone who can change a file it runs then controls the server.</span>
+                        </span>
+                      </label>
+                    )}
                     <div className="flex gap-2">
                       <button
                         onClick={() => handleEdit(cron)}

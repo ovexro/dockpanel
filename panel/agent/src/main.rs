@@ -303,6 +303,7 @@ async fn main() {
     tokio::spawn(async {
         services::nginx::heal_sftp_pool_sockets().await;
         services::sftp_accounts::heal_renamed_accounts().await;
+        services::sftp_accounts::heal_web_owned_files().await;
     });
 
     // Same shape, one file over: the agent's OWN unit is written only by an

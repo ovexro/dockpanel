@@ -134,7 +134,7 @@ hasml "$DEPLOY" 'config\.webhook_secret = crate::services::secrets_crypto::decry
 # Ordering/correctness control: ON CONFLICT's DO UPDATE never assigns
 # webhook_secret, so an update-existing call must return the ORIGINAL stored
 # secret, not the freshly-generated one that was silently discarded.
-has "$DEPLOY" 'repo_url = \$2, branch = \$3, deploy_script = \$4, auto_deploy = \$5, atomic_deploy = \$7, keep_releases = \$8, updated_at = NOW\(\)' \
+has "$DEPLOY" 'repo_url = \$2, branch = \$3, deploy_script = \$4, auto_deploy = \$5, atomic_deploy = \$7, keep_releases = \$8, script_as_root = \$9, updated_at = NOW\(\)' \
   "D4 CONTROL: DO UPDATE's SET list still omits webhook_secret (confirms decrypt-what-came-back is the correct fix, not a stale assumption)"
 has "$DEPLOY" 'let config = config\.map\(\|mut c\| \{' \
   "D5 get_config decrypts before returning"

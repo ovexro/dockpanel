@@ -52,8 +52,13 @@ client met a refusal on a page they were in fact entitled to use.
 
 ## What runs as root
 
-Cron jobs run as root only on a site whose **owner** is an administrator; on every other site they run as
-`www-data`. Deploy scripts can exist only on an administrator's site. wp-cli and `artisan` run as `www-data` on
+A cron job or a deploy script runs as the site's own user (`www-data`, or the site's SFTP account) unless an
+administrator ticks **Run as root** on it, which is possible only on a site whose **owner** is an
+administrator. The tick belongs to the command it was given for: changing the command clears it unless it is
+ticked again. Tick it only when the job needs root, because anyone who can change a file it runs then
+controls the server.
+
+Deploy scripts can exist only on an administrator's site. wp-cli and `artisan` run as the site's user on
 every site. Changing an owner or a role rewrites the affected cron lines.
 
 ## Giving a client a domain

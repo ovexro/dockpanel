@@ -315,6 +315,51 @@ pub async fn heal_renamed_accounts() {
     }
 }
 
+/// Run at agent start: give an SFTP site back the files earlier versions handed
+/// to the web user, which its own PHP then cannot read (500).
+///
+/// Only where the site's PHP runs as the account, and only entries the web user
+/// owns. Without such a pool (RPM family) PHP IS the web user and those files
+/// are its own.
+pub async fn heal_web_owned_files() {
+    let Ok(markers) = std::fs::read_dir(OWNER_MARKER_DIR) else {
+        return;
+    };
+    let web = crate::services::host_env::php_site_owner().0;
+    for marker in markers.flatten() {
+        let Ok(content) = std::fs::read_to_string(marker.path()) else {
+            continue;
+        };
+        let Some(domain) = content.lines().find_map(|l| l.strip_prefix("Domain=")) else {
+            continue;
+        };
+        let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
+            continue;
+        };
+        let has_own_pool = ["8.1", "8.2", "8.3", "8.4", "8.5"].iter().any(|version| {
+            let pool = format!("/etc/php/{version}/fpm/pool.d/{}.conf", domain.replace('.', "_"));
+            std::fs::read_to_string(pool).is_ok_and(|p| pool_runs_as(&p, &user.name))
+        });
+        let site_dir = format!("/var/www/{domain}");
+        if !has_own_pool || !std::path::Path::new(&site_dir).is_dir() {
+            continue;
+        }
+        let out = safe_command("chown")
+            .args(["-R", &format!("--from={web}"), &user.owner(), &site_dir])
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!(
+                "Could not return the files of {domain} to {}: {}",
+                user.name,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!("Could not run chown for {domain}: {e}"),
+        }
+    }
+}
+
 /// Provision the SFTP account for `domain`: shared group (once), per-site
 /// user+group, the jail tree, the bind-mount unit, and re-owns the site's real
 /// content directory. Idempotent on the group/sshd-group-membership steps;
@@ -408,17 +453,7 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
     // is re-pointed at this same identity by the caller (`put_site`, driven by
     // `pool_user`/`pool_group` on the next vhost rebuild — the backend sends
     // those the moment `sftp_enabled` flips true).
-    let out = safe_command_unsandboxed("chown", &[])
-        .args(["-R", &format!("{username}:{groupname}"), &site_dir])
-        .output()
-        .await
-        .map_err(|e| format!("chown failed to run: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "chown -R {username}:{groupname} {site_dir} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    hand_site(&site_dir, &username, &groupname).await?;
 
     // 6. Owner marker — written last, only once every step above has actually
     // succeeded, so a marker on disk is never a promise this function did not
@@ -434,6 +469,63 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
 
     tracing::info!("SFTP provisioned for {domain}: user={username} uid={uid} gid={gid}");
     Ok(())
+}
+
+/// The `chown` runs that move a site tree to `user:group`.
+///
+/// A Git Deploy site keeps its repository, and the site folder itself, root's:
+/// git runs as root there and refuses (or the next deploy discards) anything
+/// another account owns. A `.git` that is not root's is the site's own file.
+fn handover_runs(site_dir: &std::path::Path, user: &str, group: &str) -> Vec<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = format!("{user}:{group}");
+    let root_repo = std::fs::symlink_metadata(site_dir.join(".git"))
+        .is_ok_and(|m| m.is_dir() && m.uid() == 0);
+    handover_plan(site_dir, &owner, group, root_repo)
+}
+
+fn handover_plan(site_dir: &std::path::Path, owner: &str, group: &str, root_repo: bool) -> Vec<Vec<String>> {
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    if !root_repo {
+        return vec![vec!["-R".into(), owner.into(), path(site_dir)]];
+    }
+    let mut children = vec!["-R".to_string(), owner.to_string()];
+    children.extend(
+        std::fs::read_dir(site_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name() != std::ffi::OsStr::new(".git"))
+            .map(|e| path(&e.path())),
+    );
+    let mut runs = vec![vec![format!("root:{group}"), path(site_dir)]];
+    if children.len() > 2 {
+        runs.push(children);
+    }
+    runs
+}
+
+async fn hand_site(site_dir: &str, user: &str, group: &str) -> Result<(), String> {
+    for args in handover_runs(std::path::Path::new(site_dir), user, group) {
+        let out = safe_command_unsandboxed("chown", &[])
+            .args(&args)
+            .output()
+            .await
+            .map_err(|e| format!("chown failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Could not hand {site_dir} to {user}:{group}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn pool_runs_as(pool: &str, username: &str) -> bool {
+    pool.lines()
+        .filter_map(|line| line.split_once('='))
+        .any(|(key, value)| key.trim() == "user" && value.trim() == username)
 }
 
 /// Tear down everything [`provision`] created. `last_sftp_site` tells us
@@ -465,10 +557,9 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     // `www-data` and neither reads the other's intermediate state.
     if std::path::Path::new(&site_dir).exists() {
         let (u, g) = crate::services::host_env::php_site_owner();
-        let _ = safe_command_unsandboxed("chown", &[])
-            .args(["-R", &format!("{u}:{g}"), &site_dir])
-            .output()
-            .await;
+        if let Err(e) = hand_site(&site_dir, u, g).await {
+            tracing::warn!("{e}");
+        }
     }
 
     // 3. Remove the jail scaffolding — this is agent-created infrastructure,
@@ -485,26 +576,17 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
         Ok(_) => {}
     }
 
-    // 3.5. Stop this domain's PHP-FPM pool entirely — removed, not merely
-    // reverted, and RELOADED before any process is killed.
+    // 3.5. Stop a PHP-FPM pool still running as this account — the file removed
+    // and RELOADED before any process is killed: the root-owned master respawns
+    // workers for as long as the config names the uid, so `pkill` alone loses
+    // that race and `userdel` then refuses.
     //
-    // Live-verified this is the actual fix step 4's `pkill` alone is not:
-    // killing the pool's workers does not stop the php-fpm MASTER (running
-    // as root, unaffected by `pkill -u <uid>`) from immediately respawning
-    // new ones under the same uid per `pm.start_servers`/`pm.min_spare_
-    // servers` in the pool config that is STILL ON DISK — a pkill-then-
-    // userdel sequence lost this race every time, new worker PIDs appearing
-    // between the two calls. Only removing the pool file itself and
-    // reloading stops the master from wanting workers under this identity
-    // at all. Every caller converges on this domain having NO SFTP-owned
-    // pool afterward regardless of what it separately does next: `disable`'s
-    // vhost rebuild recreates a fresh www-data pool moments later; site
-    // deletion's own later pool-file removal (`nginx.rs::delete_site`) finds
-    // nothing left and is a no-op, exactly like every other `if path.exists()`
-    // step there already tolerates.
+    // Only a pool of THIS account. `disable` has already rewritten the pool for
+    // the web user by the time this runs; removing that one left the vhost
+    // pointing at a socket nobody served (502).
     for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
         let pool_path = format!("/etc/php/{version}/fpm/pool.d/{}.conf", domain.replace('.', "_"));
-        if std::path::Path::new(&pool_path).exists() {
+        if std::fs::read_to_string(&pool_path).is_ok_and(|pool| pool_runs_as(&pool, &username)) {
             if let Err(e) = std::fs::remove_file(&pool_path) {
                 tracing::warn!("Failed to remove PHP-FPM pool {pool_path} before SFTP teardown: {e}");
             }
@@ -731,5 +813,29 @@ mod tests {
                 .is_err(),
             "a wrong password must not verify"
         );
+    }
+
+    #[test]
+    fn a_root_repository_is_never_handed_over() {
+        let dir = std::env::temp_dir().join(format!("dp-handover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+
+        let runs = super::handover_plan(&dir, "u:g", "g", true);
+        assert_eq!(runs[0], ["root:g".to_string(), dir.to_string_lossy().into_owned()]);
+        assert_eq!(runs[1], ["-R".to_string(), "u:g".into(), dir.join("public").to_string_lossy().into_owned()]);
+        assert!(!runs.iter().flatten().any(|a| a.ends_with(".git")));
+
+        let whole = super::handover_plan(&dir, "u:g", "g", false);
+        assert_eq!(whole, [["-R".to_string(), "u:g".into(), dir.to_string_lossy().into_owned()]]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_this_accounts_pool_is_removed() {
+        use super::pool_runs_as;
+        assert!(pool_runs_as("[a]\nuser = sftp30001\ngroup = sftpg30001\n", "sftp30001"));
+        assert!(!pool_runs_as("[a]\nuser = www-data\nlisten.owner = www-data\n", "sftp30001"));
+        assert!(!pool_runs_as("[a]\nuser = sftp300010\n", "sftp30001"));
     }
 }

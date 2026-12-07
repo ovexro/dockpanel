@@ -65,10 +65,24 @@ else bad "a cron path ignores run_as_root"; fi
 
 echo "4. who gets root"
 P=$(code_of "$B/routes/crons.rs")
-if has "$P" 'let run_as_root = site_owner_is_admin\(db, site_id\)' \
-   && has "$P" '"run_as_root": site_owner_is_admin\(&state\.db, id\)'; then
-  ok "the panel grants root by the site owner's role"
-else bad "the panel does not derive run_as_root from the owner"; fi
+if has "$P" '"run_as_root": c\.run_as_root && owner_is_admin' \
+   && has "$P" '"run_as_root": cron\.run_as_root && site_owner_is_admin\(&state\.db, id\)'; then
+  ok "root needs the job's own tick and an administrator owner, scheduled and run-now"
+else bad "the panel grants root without the job's tick or the owner's role"; fi
+if has "$(body "$B/routes/crons.rs" 'async fn require_root_grant')" 'claims\.role == "admin" && site_owner_is_admin' \
+   && has "$P" 'require_root_grant\(&state\.db, id, &claims\)'; then
+  ok "only an administrator can tick a job, on an administrator's site"
+else bad "the root tick is not restricted"; fi
+SD=$(code_of "$A/services/deploy.rs")
+if has "$(body "$A/services/deploy.rs" 'fn script_shell')" 'site_command\(site_dir, "bash"\)' \
+   && [ "$(grep -c 'script_shell(&site_dir, ' <<<"$SD")" -eq 2 ] \
+   && [ "$(grep -c 'safe_command("bash")' <<<"$SD")" -eq 1 ]; then
+  ok "both deploy paths run the script as the site's user unless root is ticked"
+else bad "a deploy path picks the script's identity on its own"; fi
+if [ "$(grep -B2 'pub script_as_root: bool' "$A/routes/deploy.rs" | grep -c '#\[serde(default)\]')" -eq 2 ] \
+   && has "$(code_of "$B/routes/deploy.rs")" 'config\.script_as_root && deploy_script\.is_some\(\)'; then
+  ok "a deploy request without the tick does not run as root"
+else bad "script_as_root does not default to false"; fi
 if has "$(code_of "$B/main.rs")" 'routes::crons::run_resync' \
    && has "$(code_of "$B/routes/sites.rs")" 'crons::resync_all' \
    && has "$(code_of "$B/routes/users.rs")" 'crons::resync_all'; then

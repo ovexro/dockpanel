@@ -24,6 +24,8 @@ pub struct CreateCronRequest {
     pub label: Option<String>,
     pub command: String,
     pub schedule: String,
+    #[serde(default)]
+    pub run_as_root: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -32,6 +34,7 @@ pub struct UpdateCronRequest {
     pub command: Option<String>,
     pub schedule: Option<String>,
     pub enabled: Option<bool>,
+    pub run_as_root: Option<bool>,
 }
 
 #[derive(serde::Serialize, sqlx::FromRow)]
@@ -42,6 +45,7 @@ pub struct Cron {
     pub command: String,
     pub schedule: String,
     pub enabled: bool,
+    pub run_as_root: bool,
     pub last_run: Option<chrono::DateTime<chrono::Utc>>,
     pub last_status: Option<String>,
     pub last_output: Option<String>,
@@ -60,6 +64,24 @@ fn validate_label(label: &str) -> Result<(), ApiError> {
         return Err(err(StatusCode::BAD_REQUEST, "Label must not contain control characters or line breaks"));
     }
     Ok(())
+}
+
+/// Root is granted by an administrator, on an administrator's own site.
+async fn require_root_grant(db: &sqlx::PgPool, site_id: Uuid, claims: &Claims) -> Result<(), ApiError> {
+    if claims.role == "admin" && site_owner_is_admin(db, site_id).await {
+        return Ok(());
+    }
+    Err(err(
+        StatusCode::FORBIDDEN,
+        "Only an administrator can run a job as root, and only on a site an administrator owns",
+    ))
+}
+
+/// The stored root tick after an edit. It covers the command it was ticked for:
+/// a new command, or an edit by anyone but an administrator, drops it unless the
+/// request ticks it again.
+fn root_after_edit(requested: Option<bool>, stored: bool, command_changed: bool, admin: bool) -> bool {
+    requested.unwrap_or(stored && !command_changed && admin)
 }
 
 /// Helper: resolve a site this caller may act on, and return its domain.
@@ -89,9 +111,10 @@ pub(crate) async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, 
     .await
     .map_err(|e| internal_error("unknown", e))?;
 
-    // A cron line goes into root's crontab. Only an administrator's own site
-    // may have it run as root; everybody else's runs as the web user.
-    let run_as_root = site_owner_is_admin(db, site_id).await;
+    // A cron line goes into root's crontab. A job runs as root only when it was
+    // ticked for it AND an administrator still owns the site; every other job
+    // runs as the site's own user.
+    let owner_is_admin = site_owner_is_admin(db, site_id).await;
     // The agent picks a non-root line's user from the site it belongs to.
     let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id = $1")
         .bind(site_id)
@@ -108,7 +131,7 @@ pub(crate) async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, 
                 "schedule": c.schedule,
                 "label": c.label,
                 "enabled": c.enabled,
-                "run_as_root": run_as_root,
+                "run_as_root": c.run_as_root && owner_is_admin,
                 "domain": domain,
             })
         })
@@ -220,14 +243,18 @@ pub async fn create(
 
     let label = body.label.unwrap_or_default();
     validate_label(&label)?;
+    if body.run_as_root {
+        require_root_grant(&state.db, id, &claims).await?;
+    }
 
     let cron: Cron = sqlx::query_as(
-        "INSERT INTO crons (site_id, label, command, schedule) VALUES ($1, $2, $3, $4) RETURNING *",
+        "INSERT INTO crons (site_id, label, command, schedule, run_as_root) VALUES ($1, $2, $3, $4, $5) RETURNING *",
     )
     .bind(id)
     .bind(&label)
     .bind(body.command.trim())
     .bind(body.schedule.trim())
+    .bind(body.run_as_root)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create crons", e))?;
@@ -254,17 +281,26 @@ pub async fn update(
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
     // Verify cron belongs to this site
-    let existing: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM crons WHERE id = $1 AND site_id = $2")
+    let existing: Option<(String, bool)> =
+        sqlx::query_as("SELECT command, run_as_root FROM crons WHERE id = $1 AND site_id = $2")
             .bind(cron_id)
             .bind(id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| internal_error("update crons", e))?;
 
-    if existing.is_none() {
+    let Some((old_command, old_root)) = existing else {
         return Err(err(StatusCode::NOT_FOUND, "Cron job not found"));
+    };
+    if body.run_as_root == Some(true) {
+        require_root_grant(&state.db, id, &claims).await?;
     }
+    let run_as_root = root_after_edit(
+        body.run_as_root,
+        old_root,
+        body.command.as_ref().is_some_and(|c| *c != old_command),
+        claims.role == "admin",
+    );
 
     // Validate command for injection if provided
     if let Some(ref command) = body.command {
@@ -292,6 +328,7 @@ pub async fn update(
          command = COALESCE($2, command), \
          schedule = COALESCE($3, schedule), \
          enabled = COALESCE($4, enabled), \
+         run_as_root = $6, \
          updated_at = NOW() \
          WHERE id = $5 RETURNING *",
     )
@@ -300,6 +337,7 @@ pub async fn update(
     .bind(body.schedule.as_deref())
     .bind(body.enabled)
     .bind(cron_id)
+    .bind(run_as_root)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("update crons", e))?;
@@ -383,7 +421,7 @@ pub async fn run_now(
                 "id": cron.id.to_string(),
                 "command": cron.command,
                 "schedule": cron.schedule,
-                "run_as_root": site_owner_is_admin(&state.db, id).await,
+                "run_as_root": cron.run_as_root && site_owner_is_admin(&state.db, id).await,
                 "domain": domain,
             })),
         )
@@ -448,4 +486,19 @@ pub async fn run_now(
         "output": output,
         "status": status_str,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_after_edit;
+
+    #[test]
+    fn the_root_tick_covers_only_what_it_was_ticked_for() {
+        assert!(root_after_edit(None, true, false, true));
+        assert!(!root_after_edit(None, true, true, true));
+        assert!(!root_after_edit(None, true, false, false));
+        assert!(!root_after_edit(None, false, false, true));
+        assert!(!root_after_edit(Some(false), true, false, true));
+        assert!(root_after_edit(Some(true), false, true, true));
+    }
 }

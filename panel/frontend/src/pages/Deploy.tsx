@@ -12,6 +12,7 @@ interface DeployConfig {
   repo_url: string;
   branch: string;
   deploy_script: string;
+  script_as_root: boolean;
   auto_deploy: boolean;
   webhook_secret: string;
   deploy_key_public: string | null;
@@ -66,6 +67,7 @@ export default function Deploy() {
   const [repoUrl, setRepoUrl] = useState("");
   const [branch, setBranch] = useState("main");
   const [deployScript, setDeployScript] = useState("");
+  const [scriptAsRoot, setScriptAsRoot] = useState(false);
   const [autoDeploy, setAutoDeploy] = useState(false);
   const [atomicDeploy, setAtomicDeploy] = useState(false);
   const [keepReleases, setKeepReleases] = useState(5);
@@ -88,6 +90,7 @@ export default function Deploy() {
         setRepoUrl(cfg.repo_url);
         setBranch(cfg.branch);
         setDeployScript(cfg.deploy_script);
+        setScriptAsRoot(cfg.script_as_root);
         setAutoDeploy(cfg.auto_deploy);
         setAtomicDeploy(cfg.atomic_deploy);
         setKeepReleases(cfg.keep_releases);
@@ -135,6 +138,7 @@ export default function Deploy() {
         repo_url: repoUrl,
         branch: branch || "main",
         deploy_script: (isAdmin && deployScript) || undefined,
+        script_as_root: isAdmin && scriptAsRoot,
         auto_deploy: autoDeploy,
         atomic_deploy: atomicDeploy,
         keep_releases: keepReleases,
@@ -350,14 +354,21 @@ export default function Deploy() {
           </div>
           {isAdmin && (
             <div>
-              <label className="block text-sm font-medium text-dark-100 mb-1">Deploy Script (optional)</label>
-              <textarea
+              <label className="block text-sm font-medium text-dark-100 mb-1">Deploy Script (optional): path of a script in the repository</label>
+              <input
+                type="text"
                 value={deployScript}
                 onChange={(e) => setDeployScript(e.target.value)}
-                placeholder={"# Runs after git pull. Example:\nnpm install\nnpm run build"}
-                rows={4}
+                placeholder=".dockpanel/deploy.sh"
                 className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
               />
+              <label className="flex items-start gap-2 mt-2 cursor-pointer">
+                <input type="checkbox" checked={scriptAsRoot} onChange={(e) => setScriptAsRoot(e.target.checked)} className="w-4 h-4 mt-0.5 text-rust-500 border-dark-500 rounded focus:ring-accent-500" />
+                <span className="text-sm text-dark-100">
+                  Run as root
+                  <span className="block text-xs text-dark-300">Off: runs as the site's own user. Tick only if the script needs root; anyone who can change a file it runs then controls the server.</span>
+                </span>
+              </label>
             </div>
           )}
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
-use crate::safe_cmd::{safe_command, safe_command_sync};
+use crate::safe_cmd::{safe_command, safe_command_sync, site_command};
 use crate::services::files::PinnedDir;
 
 const WEBROOT: &str = "/var/www";
@@ -187,8 +187,10 @@ fn discard_repo_we_do_not_own(site_dir: &str, output_buf: &mut String) {
 /// The repository is never handed over even momentarily: chowning the whole tree
 /// and taking `.git` back would leave a window in which the application can
 /// write a file that root then owns and executes.
-async fn hand_tree_to_web_user(dir: &str) {
-    let Some(user) = crate::services::site_user::of_path(Path::new(dir)) else {
+///
+/// `site` names whose tree it is: `dir` can be a `/proc` handle on a release.
+async fn hand_tree_to_web_user(dir: &str, site: &str) {
+    let Some(user) = crate::services::site_user::of_path(Path::new(site)) else {
         tracing::warn!("No user to hand {dir} to");
         return;
     };
@@ -207,7 +209,10 @@ async fn hand_tree_to_web_user(dir: &str) {
     }
 
     let _ = safe_command("chown").args([&root_group, dir]).output().await;
-    let _ = safe_command("chmod").args(["3775", dir]).output().await;
+    // Group-writable so a deploy script running as the site's user can create
+    // `vendor/` and the like; sticky for `.git`. No setgid: the agent's unit
+    // restricts it, and asking for it fails the whole chmod.
+    let _ = safe_command("chmod").args(["1775", dir]).output().await;
 
     let git_dir = format!("{dir}/.git");
     if Path::new(&git_dir).exists() {
@@ -423,7 +428,7 @@ pub async fn clone_or_pull(
     // PHP-FPM runs as www-data and must be able to write the application's own
     // directory; root runs git and must not be steerable by what the application
     // writes. Both, without handing over `.git`.
-    hand_tree_to_web_user(&site_dir).await;
+    hand_tree_to_web_user(&site_dir, &site_dir).await;
 
     // Get current commit hash
     let hash = safe_command("git")
@@ -448,10 +453,27 @@ pub async fn clone_or_pull(
     })
 }
 
+/// The shell for a deploy script: the site's own user unless root was ticked.
+/// Fails closed, like [`site_command`].
+fn script_shell(site_dir: &str, as_root: bool) -> Result<tokio::process::Command, String> {
+    if as_root {
+        return Ok(safe_command("bash"));
+    }
+    site_command(site_dir, "bash").map_err(|e| format!("Cannot run the deploy script: {e}"))
+}
+
+fn script_banner(as_root: bool) -> &'static str {
+    if as_root {
+        "==> Running as root\n"
+    } else {
+        "==> Running as the site's user (tick \"Run as root\" in the deploy settings if it needs root)\n"
+    }
+}
+
 /// Run a deploy script file from the site directory.
 /// The `script` parameter is treated as a relative path within the site dir
 /// (e.g., ".dockpanel/deploy.sh"), NOT as arbitrary bash code.
-pub async fn run_script(domain: &str, script: &str) -> Result<(bool, String), String> {
+pub async fn run_script(domain: &str, script: &str, as_root: bool) -> Result<(bool, String), String> {
     if script.trim().is_empty() {
         return Ok((true, String::new()));
     }
@@ -490,7 +512,7 @@ pub async fn run_script(domain: &str, script: &str) -> Result<(bool, String), St
 
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(300),
-        safe_command("bash")
+        script_shell(&site_dir, as_root)?
             .arg(&script_str)
             .current_dir(&site_dir)
             .env("HOME", &site_dir)
@@ -502,7 +524,8 @@ pub async fn run_script(domain: &str, script: &str) -> Result<(bool, String), St
     .map_err(|e| format!("Failed to run deploy script: {e}"))?;
 
     let out = format!(
-        "{}{}",
+        "{}{}{}",
+        script_banner(as_root),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -666,6 +689,7 @@ pub async fn atomic_deploy(
     branch: &str,
     key_path: Option<&str>,
     deploy_script: Option<&str>,
+    script_as_root: bool,
     keep_releases: u32,
     shared_dirs: &[&str],
 ) -> Result<DeployResult, String> {
@@ -785,6 +809,7 @@ pub async fn atomic_deploy(
     if let Some(script) = deploy_script {
         if !script.trim().is_empty() {
             output_buf.push_str("==> Running deploy script\n");
+            output_buf.push_str(script_banner(script_as_root));
 
             let script_path = Path::new(&release_dir).join(script.trim_start_matches('/'));
 
@@ -798,9 +823,15 @@ pub async fn atomic_deploy(
                     return Err("Deploy script must be within the release directory".into());
                 }
 
+                // The script writes into the release (`vendor/`, build output),
+                // so its user needs the tree before it runs, not only after.
+                if !script_as_root {
+                    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await;
+                }
+
                 let script_out = tokio::time::timeout(
                     std::time::Duration::from_secs(300),
-                    safe_command("bash")
+                    script_shell(&site_dir, script_as_root)?
                         .arg(canon_script.to_string_lossy().as_ref())
                         .current_dir(&release_dir)
                         .env("HOME", &release_dir)
@@ -868,7 +899,7 @@ pub async fn atomic_deploy(
     // has always been handed to www-data wholesale, which is why `list_releases`
     // could never read its commit hash back without an ownership exception — and
     // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release.proc_path().to_string_lossy()).await;
+    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await;
 
     // Clean up old releases (keep N most recent)
     for old in expired_releases(&releases, keep_releases) {
@@ -1374,7 +1405,7 @@ mod ownership_tests {
         let path = dir.to_str().unwrap().to_string();
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(hand_tree_to_web_user(&path));
+            .block_on(hand_tree_to_web_user(&path, &path));
 
         assert!(
             owned_by_root(&format!("{path}/.git")),

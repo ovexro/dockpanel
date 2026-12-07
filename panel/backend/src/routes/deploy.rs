@@ -23,6 +23,7 @@ pub struct DeployConfig {
     pub repo_url: String,
     pub branch: String,
     pub deploy_script: String,
+    pub script_as_root: bool,
     pub auto_deploy: bool,
     pub webhook_secret: String,
     pub deploy_key_public: Option<String>,
@@ -52,6 +53,7 @@ pub struct SetDeployRequest {
     pub repo_url: String,
     pub branch: Option<String>,
     pub deploy_script: Option<String>,
+    pub script_as_root: Option<bool>,
     pub auto_deploy: Option<bool>,
     pub atomic_deploy: Option<bool>,
     pub keep_releases: Option<i32>,
@@ -148,11 +150,16 @@ pub async fn set_config(
         if !site_owner_is_admin(&state.db, id).await {
             return Err(err(
                 StatusCode::FORBIDDEN,
-                "Deploy scripts run as root, so only sites owned by an administrator can have one",
+                "Only sites owned by an administrator can have a deploy script",
             ));
         }
         is_safe_shell_command(deploy_script)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    }
+    // This PUT replaces the whole config, so an omitted tick is no tick.
+    let script_as_root = !deploy_script.is_empty() && body.script_as_root.unwrap_or(false);
+    if script_as_root && claims.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Only an administrator can run a deploy script as root"));
     }
     let auto_deploy = body.auto_deploy.unwrap_or(false);
     let atomic_deploy = body.atomic_deploy.unwrap_or(false);
@@ -169,10 +176,10 @@ pub async fn set_config(
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
     let mut config: DeployConfig = sqlx::query_as(
-        "INSERT INTO deploy_configs (site_id, repo_url, branch, deploy_script, auto_deploy, webhook_secret, atomic_deploy, keep_releases) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        "INSERT INTO deploy_configs (site_id, repo_url, branch, deploy_script, auto_deploy, webhook_secret, atomic_deploy, keep_releases, script_as_root) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (site_id) DO UPDATE SET \
-         repo_url = $2, branch = $3, deploy_script = $4, auto_deploy = $5, atomic_deploy = $7, keep_releases = $8, updated_at = NOW() \
+         repo_url = $2, branch = $3, deploy_script = $4, auto_deploy = $5, atomic_deploy = $7, keep_releases = $8, script_as_root = $9, updated_at = NOW() \
          RETURNING *",
     )
     .bind(id)
@@ -183,6 +190,7 @@ pub async fn set_config(
     .bind(&encrypted_webhook_secret)
     .bind(atomic_deploy)
     .bind(keep_releases)
+    .bind(script_as_root)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("set config", e))?;
@@ -240,7 +248,7 @@ pub async fn trigger(
     }
 
     // The same rule the webhook path below already follows: this clones a repository into
-    // the site's webroot and runs its build script as root on whichever host it is handed.
+    // the site's webroot and runs its build script on whichever host it is handed.
     // The webhook was fixed because it has no caller to take a host from; this one had a
     // caller, took the host from them, and was left as it was. Both need the site's own row.
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
@@ -518,6 +526,8 @@ async fn execute_deploy(
     if script_blocked {
         tracing::warn!("Deploy script for {domain} skipped: the site is not owned by an administrator");
     }
+    // `deploy_script` is already None unless an administrator owns the site.
+    let script_as_root = config.script_as_root && deploy_script.is_some();
 
     // Choose atomic or standard deploy path
     let result = if config.atomic_deploy {
@@ -526,6 +536,7 @@ async fn execute_deploy(
             "repo_url": config.repo_url,
             "branch": config.branch,
             "deploy_script": deploy_script,
+            "script_as_root": script_as_root,
             "key_path": config.deploy_key_path,
             "keep_releases": config.keep_releases,
         });
@@ -539,6 +550,7 @@ async fn execute_deploy(
             "repo_url": config.repo_url,
             "branch": config.branch,
             "deploy_script": deploy_script,
+            "script_as_root": script_as_root,
             "key_path": config.deploy_key_path,
         });
         agent
@@ -549,7 +561,7 @@ async fn execute_deploy(
 
     let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
     let blocked_note = if script_blocked {
-        "==> Deploy script NOT run: scripts run as root, so only sites owned by an administrator may have one.\n"
+        "==> Deploy script NOT run: only sites owned by an administrator may have one.\n"
     } else {
         ""
     };

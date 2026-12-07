@@ -257,8 +257,8 @@ fi
 # The site directory carries the sticky bit, or the application can simply
 # unlink a root-owned `.git` and leave a repository of its own in its place —
 # which would defeat every arm above without touching one of them.
-if grep -qE 'args\(\["3775", dir\]\)' <<< "$SHIPPED"; then
-  ok "and the site directory is setgid+sticky, so the site cannot replace .git wholesale"
+if grep -qE 'args\(\["1775", dir\]\)' <<< "$SHIPPED"; then
+  ok "and the site directory is sticky, so the site cannot replace .git wholesale"
 else
   bad "the site directory is not sticky — the application can unlink .git and plant its own"
 fi

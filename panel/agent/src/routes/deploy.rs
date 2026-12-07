@@ -22,6 +22,9 @@ pub struct DeployRequest {
     pub repo_url: String,
     pub branch: String,
     pub deploy_script: Option<String>,
+    /// Absent means no: the script runs as the site's user.
+    #[serde(default)]
+    pub script_as_root: bool,
     pub key_path: Option<String>,
 }
 
@@ -31,6 +34,9 @@ pub struct AtomicDeployRequest {
     pub repo_url: String,
     pub branch: String,
     pub deploy_script: Option<String>,
+    /// Absent means no: the script runs as the site's user.
+    #[serde(default)]
+    pub script_as_root: bool,
     pub key_path: Option<String>,
     pub keep_releases: Option<u32>,
     pub shared_dirs: Option<Vec<String>>,
@@ -108,7 +114,7 @@ async fn run_deploy(
         if !script.trim().is_empty() {
             total_output.push_str("\n--- Deploy Script ---\n");
 
-            let (script_ok, script_output) = deploy::run_script(&body.domain, script)
+            let (script_ok, script_output) = deploy::run_script(&body.domain, script, body.script_as_root)
                 .await
                 .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
@@ -200,6 +206,7 @@ async fn atomic_deploy(
         &body.branch,
         body.key_path.as_deref(),
         body.deploy_script.as_deref(),
+        body.script_as_root,
         keep,
         &shared_refs,
     )
