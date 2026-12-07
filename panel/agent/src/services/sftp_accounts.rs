@@ -70,6 +70,251 @@ async fn mount_unit_name(content_dir: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Write and start the unit that bind-mounts `domain`'s site into its jail.
+async fn mount_jail(domain: &str) -> Result<(), String> {
+    let site_dir = format!("/var/www/{domain}");
+    let content_dir = jail_content_dir(domain);
+    let unit_name = mount_unit_name(&content_dir).await?;
+    let unit = format!(
+        "[Unit]\n\
+         Description=DockPanel SFTP jail content mount: {domain}\n\
+         \n\
+         [Mount]\n\
+         What={site_dir}\n\
+         Where={content_dir}\n\
+         Type=none\n\
+         Options=bind\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    );
+    let unit_path = format!("/etc/systemd/system/{unit_name}");
+    if let Err(e) = std::fs::write(&unit_path, &unit) {
+        return Err(format!("Failed to write mount unit {unit_path}: {e}"));
+    }
+    let _ = safe_command("systemctl").args(["daemon-reload"]).output().await;
+    let out = safe_command("systemctl")
+        .args(["enable", "--now", &unit_name])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to start {unit_name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Failed to start {unit_name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Stop and remove the jail's mount unit. An error means the mount may still be
+/// there, so nothing under the jail may be removed.
+async fn unmount_jail(domain: &str) -> Result<(), String> {
+    let unit_name = mount_unit_name(&jail_content_dir(domain)).await?;
+    let unit_path = format!("/etc/systemd/system/{unit_name}");
+    if !std::path::Path::new(&unit_path).exists() {
+        return Ok(());
+    }
+    let out = safe_command("systemctl")
+        .args(["stop", &unit_name])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to stop {unit_name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Failed to stop {unit_name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let _ = safe_command("systemctl").args(["disable", &unit_name]).output().await;
+    let _ = std::fs::remove_file(&unit_path);
+    let _ = safe_command("systemctl").args(["daemon-reload"]).output().await;
+    Ok(())
+}
+
+/// The uid of `domain`'s SFTP account, if it has one.
+pub fn account_of(domain: &str) -> Option<i32> {
+    crate::services::site_user::of(domain)
+        .filter(|u| u.dedicated)
+        .map(|u| u.uid as i32)
+}
+
+fn jail_domain(home: &str) -> Option<&str> {
+    home.strip_prefix("/var/dockpanel-sftp/")
+}
+
+fn uid_is_busy(uid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir("/proc").is_ok_and(|procs| {
+        procs.flatten().any(|p| {
+            p.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                && p.metadata().is_ok_and(|m| m.uid() == uid as u32)
+        })
+    })
+}
+
+/// Point the account at another home. `usermod` refuses while anything runs as
+/// the account, and the site's PHP-FPM pool always does, so the pool is taken
+/// out for the change and put back whatever the outcome.
+async fn set_home(uid: i32, home: &str) -> Result<(), String> {
+    let username = sftp_username(uid);
+    let runs_as_account = format!("user = {username}");
+    let mut paused: Vec<(&str, std::path::PathBuf, String)> = Vec::new();
+    for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
+        let Ok(pools) = std::fs::read_dir(format!("/etc/php/{version}/fpm/pool.d")) else {
+            continue;
+        };
+        for pool in pools.flatten() {
+            let path = pool.path();
+            let Ok(config) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if config.lines().any(|l| l == runs_as_account) && std::fs::remove_file(&path).is_ok() {
+                paused.push((version, path, config));
+            }
+        }
+    }
+    for (version, ..) in &paused {
+        if let Err(e) = crate::services::nginx::reload_php_fpm(version).await {
+            tracing::warn!("Failed to reload PHP {version} while moving {username}: {e}");
+        }
+    }
+
+    // Workers leave on their own after the reload; what is still there after
+    // that is a session of the account, which cannot outlive its old home.
+    for _ in 0..50 {
+        if !uid_is_busy(uid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if uid_is_busy(uid) {
+        let _ = safe_command_unsandboxed("pkill", &[]).args(["-9", "-u", &uid.to_string()]).output().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let result = safe_command_unsandboxed("usermod", &[])
+        .args(["-d", home, &username])
+        .output()
+        .await;
+
+    for (version, path, config) in &paused {
+        if let Err(e) = std::fs::write(path, config) {
+            tracing::error!("Could not restore PHP-FPM pool {}: {e}", path.display());
+        }
+        if let Err(e) = crate::services::nginx::reload_php_fpm(version).await {
+            tracing::warn!("Failed to reload PHP {version} after moving {username}: {e}");
+        }
+    }
+
+    let out = result.map_err(|e| format!("usermod failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "usermod -d {home} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Move a site's SFTP account to its new name, after the site directory has
+/// moved: owner marker, jail, mount unit and the account's home. The marker goes
+/// first, because every ownership decision about the site reads it.
+pub async fn move_account(old: &str, new: &str, uid: i32) -> Result<(), String> {
+    // The new name is accepted too, so that an interrupted move can be finished.
+    if !crate::services::ownership::sftp_user(uid, old).may_delete()
+        && !crate::services::ownership::sftp_user(uid, new).may_delete()
+    {
+        return Err(format!("uid {uid} does not carry an owner marker naming {old}"));
+    }
+    std::fs::write(owner_marker_path(uid), format!("Domain={new}\n"))
+        .map_err(|e| format!("Failed to rewrite the owner marker: {e}"))?;
+    unmount_jail(old).await?;
+
+    let (old_jail, new_jail) = (jail_root(old), jail_root(new));
+    let content_dir = jail_content_dir(new);
+    let out = safe_command_unsandboxed("mkdir", &[])
+        .args(["-p", &content_dir])
+        .output()
+        .await
+        .map_err(|e| format!("mkdir failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Failed to create jail tree {content_dir}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let _ = safe_command_unsandboxed("chmod", &[]).args(["0755", &new_jail]).output().await;
+    mount_jail(new).await?;
+
+    set_home(uid, &new_jail).await?;
+
+    // `rmdir`, never a recursive delete: it removes only what is empty, so a
+    // mount that is somehow still attached cannot take the site with it.
+    let old_content = jail_content_dir(old);
+    let _ = safe_command_unsandboxed("rmdir", &[]).args([&old_content, &old_jail]).output().await;
+    Ok(())
+}
+
+/// The name a site renamed by an earlier version now has: its account stayed on
+/// the old one. `sites` pairs each directory under the webroot with its owner's
+/// uid. Only [`provision`] hands a whole site directory to an account, and the
+/// webroot itself is root's, so one directory owned by this uid is that site.
+fn renamed_to<'a>(marked: &str, uid: u32, sites: &'a [(String, u32)]) -> Option<&'a str> {
+    if sites.iter().any(|(name, _)| name == marked) {
+        return None;
+    }
+    let mut owned = sites.iter().filter(|(_, owner)| *owner == uid);
+    match (owned.next(), owned.next()) {
+        (Some((name, _)), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// Run at agent start: bring the account of an already renamed site to its name.
+/// Until then SFTP cannot be switched off, and the site's files are treated as
+/// the web user's. The account's home says which name it was left on.
+pub async fn heal_renamed_accounts() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return;
+    };
+    let Ok(webroot) = std::fs::read_dir("/var/www") else {
+        return;
+    };
+    let sites: Vec<(String, u32)> = webroot
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|m| m.is_dir())?;
+            Some((entry.file_name().into_string().ok()?, meta.uid()))
+        })
+        .collect();
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        let [name, _, uid, _, _, home, _] = fields[..] else {
+            continue;
+        };
+        let Ok(uid) = uid.parse::<i32>() else {
+            continue;
+        };
+        let Some(old) = jail_domain(home).filter(|_| name == sftp_username(uid)) else {
+            continue;
+        };
+        let Some(new) = renamed_to(old, uid as u32, &sites) else {
+            continue;
+        };
+        match move_account(old, new, uid).await {
+            Ok(()) => tracing::info!("SFTP account of {old} moved to {new}, which it was renamed to"),
+            Err(e) => tracing::warn!("Could not move the SFTP account of {old} to {new}: {e}"),
+        }
+        if let Err(e) = crate::services::wordpress::rename_auto_update_line(old, new).await {
+            tracing::warn!("Could not move the auto-update cron of {old} to {new}: {e}");
+        }
+        if let Err(e) = crate::services::wordpress::resync_auto_update_user(new).await {
+            tracing::warn!("Could not move the auto-update cron of {new} to its user: {e}");
+        }
+    }
+}
+
 /// Provision the SFTP account for `domain`: shared group (once), per-site
 /// user+group, the jail tree, the bind-mount unit, and re-owns the site's real
 /// content directory. Idempotent on the group/sshd-group-membership steps;
@@ -157,36 +402,7 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
     let _ = safe_command_unsandboxed("chmod", &[]).args(["0755", &jail]).output().await;
 
     // 4. Bind-mount content/ onto the REAL, unmoved site directory.
-    let unit_name = mount_unit_name(&content_dir).await?;
-    let unit = format!(
-        "[Unit]\n\
-         Description=DockPanel SFTP jail content mount: {domain}\n\
-         \n\
-         [Mount]\n\
-         What={site_dir}\n\
-         Where={content_dir}\n\
-         Type=none\n\
-         Options=bind\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    );
-    let unit_path = format!("/etc/systemd/system/{unit_name}");
-    if let Err(e) = std::fs::write(&unit_path, &unit) {
-        return Err(format!("Failed to write mount unit {unit_path}: {e}"));
-    }
-    let _ = safe_command("systemctl").args(["daemon-reload"]).output().await;
-    let out = safe_command("systemctl")
-        .args(["enable", "--now", &unit_name])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to start {unit_name}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Failed to start {unit_name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    mount_jail(domain).await?;
 
     // 5. The actual isolation: re-own the real site directory. PHP-FPM's pool
     // is re-pointed at this same identity by the caller (`put_site`, driven by
@@ -240,16 +456,7 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     // mounted into the jail is safe either way (the mount is transparent to
     // path-based tools), but tearing down in this order means a failure here
     // leaves the account still enabled rather than half-disabled.
-    let content_dir = jail_content_dir(domain);
-    if let Ok(unit_name) = mount_unit_name(&content_dir).await {
-        let unit_path = format!("/etc/systemd/system/{unit_name}");
-        if std::path::Path::new(&unit_path).exists() {
-            let _ = safe_command("systemctl").args(["stop", &unit_name]).output().await;
-            let _ = safe_command("systemctl").args(["disable", &unit_name]).output().await;
-            let _ = std::fs::remove_file(&unit_path);
-            let _ = safe_command("systemctl").args(["daemon-reload"]).output().await;
-        }
-    }
+    unmount_jail(domain).await?;
 
     // 2. Revert the real content back to the shared identity every other site
     // uses. The caller updates `sftp_enabled = false` and rebuilds the vhost
@@ -454,6 +661,17 @@ async fn reload_sshd_validated() -> Result<(), String> {
 mod tests {
     use super::*;
     use sha_crypt::PasswordVerifier;
+
+    #[test]
+    fn only_an_unambiguous_renamed_site_is_followed() {
+        let sites = [("new.test".to_string(), 30001), ("other.test".to_string(), 33)];
+        assert_eq!(renamed_to("old.test", 30001, &sites), Some("new.test"));
+        // The marked site still exists: nothing was renamed.
+        assert_eq!(renamed_to("new.test", 30001, &sites), None);
+        assert_eq!(renamed_to("old.test", 30002, &sites), None);
+        let two = [("a.test".to_string(), 30001), ("b.test".to_string(), 30001)];
+        assert_eq!(renamed_to("old.test", 30001, &two), None);
+    }
 
     /// The live-verified bug this pins: `$6$rounds=5000$8mwPPcuR8m7wfnYuiMKDK.$...`
     /// (a real hash this code produced before the fix) has a 22-character

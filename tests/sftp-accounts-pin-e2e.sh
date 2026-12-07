@@ -160,6 +160,22 @@ must_contain "$SVC_FLAT" 'systemd-escape' \
   "the mount unit name is computed via systemd-escape, not hand-rolled path escaping"
 
 echo
+echo "── E2: SFTP follows a rename, and crons follow the site's owner ──"
+NGINX_RS=$(< panel/agent/src/routes/nginx.rs)
+SITES_RS=$(< "$BACKEND")
+case "$NGINX_RS" in
+  *'sftp_accounts::move_account(&old_domain, new_domain, uid)'*) ok "a domain rename moves the SFTP account with the site" ;;
+  *) bad "a domain rename leaves the SFTP jail, mount unit and owner marker on the old name" ;;
+esac
+for fn in enable_sftp disable_sftp rename_domain; do
+  body=$(awk -v f="pub async fn $fn[(]" '$0 ~ f{g=1} g{print} g&&/^}/{exit}' <<<"$SITES_RS")
+  case "$body" in
+    *'resync_site_crons('*) ok "$fn rewrites the site's cron lines" ;;
+    *) bad "$fn leaves cron lines running as the previous owner or on the previous path" ;;
+  esac
+done
+
+echo
 echo "── E2: /var/dockpanel-sftp creation/removal goes through the unsandboxed escape ──"
 # Live-verified bug (fresh-VPS drive, this session): the agent's own systemd
 # unit runs under ProtectSystem=strict, namespacing its writable set at unit

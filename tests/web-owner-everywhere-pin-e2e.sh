@@ -31,7 +31,7 @@ for f in services/sftp_accounts.rs services/site_user.rs; do
 done
 grep -q 'site_user::of_path' "$SRC/services/diagnostics.rs" && ok "services/diagnostics.rs hands a docroot to the site's user" || bad "services/diagnostics.rs does not ask site_user"
 grep -qF 'listen.owner = {listen_owner}' "$SRC/services/nginx.rs" && ok "a pool's socket is the web user's, not the workers'" || bad "the pool socket follows the pool user (502 on SFTP sites after a restart)"
-grep -q 'spawn(services::nginx::heal_sftp_pool_sockets())' "$SRC/main.rs" && ok "existing SFTP pools are repaired at agent start" || bad "the SFTP pool repair is not run at start"
+grep -q 'services::nginx::heal_sftp_pool_sockets().await' "$SRC/main.rs" && ok "existing SFTP pools are repaired at agent start" || bad "the SFTP pool repair is not run at start"
 n=$(grep -c 'hand_tree_except_git_async' "$SRC/services/staging.rs" || true)
 [ "$n" -eq 2 ] && ok "staging clone and sync both hand the tree over" || bad "staging uses the handover $n times, want 2"
 if grep -q 'fn tree_handover_plan' "$SRC/services/host_env.rs" && grep -q 'OsStr::new(".git")' "$SRC/services/host_env.rs"; then

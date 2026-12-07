@@ -699,6 +699,15 @@ fn copy_dir_shallow(src: &str, dst: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A vhost or pool config with a site's per-site pool renamed. The pool and its
+/// socket spell the domain with `_` for `.`, so replacing the domain misses them.
+fn rename_pool_names(config: &str, old_domain: &str, new_domain: &str) -> String {
+    let (old, new) = (old_domain.replace('.', "_"), new_domain.replace('.', "_"));
+    config
+        .replace(&format!("-fpm-{old}.sock"), &format!("-fpm-{new}.sock"))
+        .replace(&format!("[{old}]"), &format!("[{new}]"))
+}
+
 /// The backup trees this agent keys by site domain.
 ///
 /// Two trees, two spellings of the same site, and each one is rebuilt from
@@ -744,6 +753,19 @@ fn undo_backup_carry(carried: &[(String, String)], old_domain: &str) {
             tracing::error!(
                 "Rolling back the rename of {old_domain}, but {new_tree} could not be put back                  at {old_tree}: {e}. Those archives are on disk under the new name while the                  panel will look for them under the old one."
             );
+        }
+    }
+}
+
+async fn undo_pool_rename(moved: &[(String, String, String)], new_domain: &str) {
+    let new_pool = new_domain.replace('.', "_");
+    for (version, old_path, content) in moved {
+        std::fs::remove_file(format!("/etc/php/{version}/fpm/pool.d/{new_pool}.conf")).ok();
+        if let Err(e) = std::fs::write(old_path, content) {
+            tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
+        }
+        if let Err(e) = services::nginx::reload_php_fpm(version).await {
+            tracing::warn!("Failed to reload PHP {version} after restoring its pool: {e}");
         }
     }
 }
@@ -802,6 +824,9 @@ async fn rename_site(
         }
     }
 
+    // Read before anything moves: the owner marker names the old domain.
+    let sftp_uid = services::sftp_accounts::account_of(&old_domain);
+
     // 1. Rename site directory
     let old_dir = format!("/var/www/{old_domain}");
     let new_dir = format!("/var/www/{new_domain}");
@@ -816,7 +841,8 @@ async fn rename_site(
 
     // 2. Read nginx config and replace domain references
     let config_content = std::fs::read_to_string(&old_conf).unwrap_or_default();
-    let new_content = config_content.replace(&old_domain, new_domain);
+    let new_content = rename_pool_names(&config_content, &old_domain, new_domain)
+        .replace(&old_domain, new_domain);
 
     // 3. Write new nginx config.
     //
@@ -862,7 +888,8 @@ async fn rename_site(
     if std::path::Path::new(&old_parked).exists() {
         match std::fs::read_to_string(&old_parked) {
             Ok(parked) => {
-                let carried = parked.replace(&old_domain, new_domain);
+                let carried = rename_pool_names(&parked, &old_domain, new_domain)
+                    .replace(&old_domain, new_domain);
                 if std::fs::write(&new_parked, &carried).is_ok() {
                     std::fs::remove_file(&old_parked).ok();
                     tracing::info!(
@@ -922,18 +949,25 @@ async fn rename_site(
         }
     }
 
-    // 7. Rename PHP-FPM pool configs
+    // 7. Rename PHP-FPM pool configs. The pool is reloaded here, before nginx
+    // is, so the socket the new vhost names exists when it starts serving.
     let old_pool = old_domain.replace('.', "_");
     let new_pool = new_domain.replace('.', "_");
-    for version in &["8.1", "8.2", "8.3", "8.4", "8.5"] {
+    let mut moved_pools: Vec<(String, String, String)> = Vec::new();
+    for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
         let old_pool_path = format!("/etc/php/{version}/fpm/pool.d/{old_pool}.conf");
         let new_pool_path = format!("/etc/php/{version}/fpm/pool.d/{new_pool}.conf");
-        if std::path::Path::new(&old_pool_path).exists() {
-            if let Ok(pool_content) = std::fs::read_to_string(&old_pool_path) {
-                let updated = pool_content.replace(&old_domain, new_domain);
-                std::fs::write(&new_pool_path, updated).ok();
-                std::fs::remove_file(&old_pool_path).ok();
+        let Ok(pool_content) = std::fs::read_to_string(&old_pool_path) else {
+            continue;
+        };
+        let updated = rename_pool_names(&pool_content, &old_domain, new_domain)
+            .replace(&old_domain, new_domain);
+        if std::fs::write(&new_pool_path, updated).is_ok() {
+            std::fs::remove_file(&old_pool_path).ok();
+            if let Err(e) = services::nginx::reload_php_fpm(version).await {
+                tracing::warn!("Failed to reload PHP {version} after renaming its pool: {e}");
             }
+            moved_pools.push((version.to_string(), old_pool_path, pool_content));
         }
     }
 
@@ -1014,6 +1048,7 @@ async fn rename_site(
             }
             Err(e) => {
                 undo_backup_carry(&carried, &old_domain);
+                undo_pool_rename(&moved_pools, new_domain).await;
                 std::fs::write(&old_conf, &config_content).ok();
                 services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
                 if std::path::Path::new(&new_dir).exists() {
@@ -1087,16 +1122,33 @@ async fn rename_site(
                 })));
             }
             tracing::info!("Domain renamed: {old_domain} → {new_domain}");
-            Ok(Json(NginxResponse {
-                success: true,
-                message: format!("Domain renamed from {old_domain} to {new_domain}"),
-            }))
+            // Past the last point that can roll the rename back, so a failure
+            // here is reported rather than returned as one.
+            let mut message = format!("Domain renamed from {old_domain} to {new_domain}");
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(uid) = sftp_uid {
+                if let Err(e) = services::sftp_accounts::move_account(&old_domain, new_domain, uid).await {
+                    tracing::error!("SFTP did not follow {old_domain} to {new_domain}: {e}");
+                    warnings.push(format!(
+                        "SFTP did not follow the new name ({e}). Switch SFTP off and on again."
+                    ));
+                }
+            }
+            if let Err(e) = services::wordpress::rename_auto_update_line(&old_domain, new_domain).await {
+                tracing::error!("Auto-update cron did not follow {old_domain}: {e}");
+                warnings.push(format!("The WordPress auto-update schedule was not moved ({e})."));
+            }
+            if !warnings.is_empty() {
+                message = format!("{message}. {}", warnings.join(" "));
+            }
+            Ok(Json(NginxResponse { success: true, message }))
         }
         Ok(output) => {
             // Rollback: restore old config, and put back whatever we displaced
             // at the destination rather than deleting it.
             std::fs::write(&old_conf, &config_content).ok();
             undo_backup_carry(&carried, &old_domain);
+            undo_pool_rename(&moved_pools, new_domain).await;
             let restored = services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
             if std::path::Path::new(&new_dir).exists() {
                 std::fs::rename(&new_dir, &old_dir).ok();
@@ -1113,6 +1165,7 @@ async fn rename_site(
         Err(e) => {
             std::fs::write(&old_conf, &config_content).ok();
             undo_backup_carry(&carried, &old_domain);
+            undo_pool_rename(&moved_pools, new_domain).await;
             services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
             if std::path::Path::new(&new_dir).exists() {
                 std::fs::rename(&new_dir, &old_dir).ok();
@@ -2981,5 +3034,19 @@ mod document_root_tests {
         assert!(!document_root_is_allowed("/var/www/../etc"));
         assert!(!document_root_is_allowed("/var/wwwx/a"));
         assert!(!document_root_is_allowed("/etc"));
+    }
+}
+
+#[cfg(test)]
+mod rename_pool_tests {
+    use super::rename_pool_names;
+
+    #[test]
+    fn the_pool_and_its_socket_follow_the_domain_and_a_longer_one_does_not() {
+        let config = "[a_test]\nlisten = /run/php/php8.4-fpm-a_test.sock\n\
+                      fastcgi_pass unix:/run/php/php8.4-fpm-aa_test.sock;\n";
+        let renamed = rename_pool_names(config, "a.test", "b.test");
+        assert!(renamed.starts_with("[b_test]\nlisten = /run/php/php8.4-fpm-b_test.sock\n"));
+        assert!(renamed.contains("-fpm-aa_test.sock"));
     }
 }

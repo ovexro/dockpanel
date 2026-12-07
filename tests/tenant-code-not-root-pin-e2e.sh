@@ -50,15 +50,16 @@ else bad "run_cmd_in runs a program from the site tree as root"; fi
 
 echo "3. scheduled commands"
 W=$(code_of "$A/services/wordpress.rs")
-if has "$W" 'as_web_user\(&update\)' && has "$(code_of "$A/main.rs")" 'migrate_auto_update_lines'; then
-  ok "the auto-update line drops to the web user, and old lines are rewritten at start"
+if has "$W" 'as_site_user\(Some\(domain\), &update\)' && has "$(code_of "$A/main.rs")" 'migrate_auto_update_lines'; then
+  ok "the auto-update line drops to the site's user, and old lines are rewritten at start"
 else bad "an auto-update cron line can run wp-cli as root"; fi
 C=$(code_of "$A/routes/crons.rs")
 if has "$(grep -B2 'pub run_as_root: bool' <<<"$C")" '#\[serde\(default\)\]'; then
   ok "a cron without the flag does not run as root"
 else bad "run_as_root does not default to false"; fi
-if has "$(body "$A/routes/crons.rs" 'async fn sync_crons')" 'as_web_user\(&cron\.command\)' \
-   && has "$(body "$A/routes/crons.rs" 'async fn run_cron')" 'web_command\("bash"\)'; then
+if has "$(body "$A/routes/crons.rs" 'async fn sync_crons')" 'as_site_user\(cron\.domain\.as_deref\(\), &cron\.command\)' \
+   && has "$(body "$A/routes/crons.rs" 'async fn run_cron')" 'web_command\("bash"\)' \
+   && has "$(body "$A/routes/crons.rs" 'async fn run_cron')" 'site_command\('; then
   ok "both the scheduled line and run-now honour the flag"
 else bad "a cron path ignores run_as_root"; fi
 

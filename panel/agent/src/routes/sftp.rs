@@ -12,7 +12,7 @@ use axum::{
 use serde::Deserialize;
 
 use super::{is_valid_domain, AppState};
-use crate::services::sftp_accounts;
+use crate::services::{sftp_accounts, wordpress};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -41,6 +41,13 @@ struct SetPasswordRequest {
     password: String,
 }
 
+/// The site changed owner, so its WordPress auto-update line must too.
+async fn resync_auto_update(domain: &str) {
+    if let Err(e) = wordpress::resync_auto_update_user(domain).await {
+        tracing::warn!("Could not move the auto-update cron of {domain} to its new user: {e}");
+    }
+}
+
 /// POST /sftp/sites/{domain}/enable
 async fn enable(
     Path(domain): Path<String>,
@@ -52,6 +59,7 @@ async fn enable(
     sftp_accounts::provision(&domain, body.uid, body.gid)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    resync_auto_update(&domain).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -66,6 +74,7 @@ async fn disable(
     sftp_accounts::deprovision(&domain, body.uid, body.gid, body.last_sftp_site)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    resync_auto_update(&domain).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

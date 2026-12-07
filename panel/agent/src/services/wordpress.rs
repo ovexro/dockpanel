@@ -1,5 +1,5 @@
 use std::process::Stdio;
-use crate::services::crontab::as_web_user;
+use crate::services::crontab::{as_site_user, as_web_user};
 use crate::safe_cmd::{safe_command, safe_command_sync, safe_command_unsandboxed, site_command};
 
 const WP_CLI: &str = "/usr/local/bin/wp";
@@ -478,7 +478,7 @@ pub async fn set_auto_update(domain: &str, enabled: bool) -> Result<(), String> 
          {WP_CLI} plugin update --all --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1 && \
          {WP_CLI} theme update --all --skip-plugins --skip-themes --allow-root --path={path} > /dev/null 2>&1"
     );
-    let cron_line = format!("0 3 * * * {} {marker}", as_web_user(&update));
+    let cron_line = format!("0 3 * * * {} {marker}", as_site_user(Some(domain), &update));
     if enabled {
         hand_to_web_user(&path).await;
     }
@@ -528,14 +528,36 @@ fn rewrapped_auto_update_line(line: &str) -> Option<String> {
         .then(|| format!("0 3 * * * {} # wp-auto-update-{marker}", as_web_user(command)))
 }
 
-/// Run at agent start: move existing auto-update lines off root.
-pub async fn migrate_auto_update_lines() -> Result<usize, String> {
+/// The same auto-update line, running as `domain`'s current user. `None` when
+/// the line is not that site's, or already does.
+fn auto_update_line_for(line: &str, domain: &str, user: &str, group: &str) -> Option<String> {
+    if !line_marked_for(line, &auto_update_marker(domain)) {
+        return None;
+    }
+    let (head, tail) = line.split_once("setpriv --reuid=")?;
+    let (_, rest) = tail.split_once(" --clear-groups ")?;
+    let new = format!("{head}setpriv --reuid={user} --regid={group} --clear-groups {rest}");
+    (new != line).then_some(new)
+}
+
+/// An auto-update line renamed with its site: the marker and the `--path=`.
+fn renamed_auto_update_line(line: &str, old: &str, new: &str) -> Option<String> {
+    let marker = auto_update_marker(old);
+    if !line_marked_for(line, &marker) {
+        return None;
+    }
+    let body = line.trim_end().strip_suffix(&marker)?;
+    let body = body.replace(&format!("/var/www/{old}/"), &format!("/var/www/{new}/"));
+    Some(format!("{body}{}", auto_update_marker(new)))
+}
+
+async fn edit_crontab(edit: impl Fn(&str) -> Option<String>) -> Result<usize, String> {
     let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
     let current = crate::services::crontab::read_crontab().await?;
     let mut changed = 0;
     let lines: Vec<String> = current
         .lines()
-        .map(|line| match rewrapped_auto_update_line(line) {
+        .map(|line| match edit(line) {
             Some(new) => {
                 changed += 1;
                 new
@@ -547,6 +569,38 @@ pub async fn migrate_auto_update_lines() -> Result<usize, String> {
         crate::services::crontab::write_crontab(&lines.join("\n")).await?;
     }
     Ok(changed)
+}
+
+/// Make `domain`'s auto-update line run as whoever owns the site now: called
+/// when SFTP is switched on or off.
+pub async fn resync_auto_update_user(domain: &str) -> Result<usize, String> {
+    let Some(user) = crate::services::site_user::of(domain) else {
+        return Ok(0);
+    };
+    edit_crontab(|line| auto_update_line_for(line, domain, &user.name, &user.group)).await
+}
+
+/// Carry a renamed site's auto-update line to its new name.
+pub async fn rename_auto_update_line(old: &str, new: &str) -> Result<usize, String> {
+    edit_crontab(|line| renamed_auto_update_line(line, old, new)).await
+}
+
+/// Run at agent start: move existing auto-update lines off root, and an SFTP
+/// site's line onto its own account.
+pub async fn migrate_auto_update_lines() -> Result<usize, String> {
+    edit_crontab(|line| {
+        let unrooted = rewrapped_auto_update_line(line);
+        let current = unrooted.as_deref().unwrap_or(line);
+        let owned = current
+            .split_once("# wp-auto-update-")
+            .map(|(_, domain)| domain.trim_end())
+            .and_then(|domain| {
+                let user = crate::services::site_user::of(domain).filter(|u| u.dedicated)?;
+                auto_update_line_for(current, domain, &user.name, &user.group)
+            });
+        owned.or(unrooted)
+    })
+    .await
 }
 
 /// Check if auto-update cron is enabled for a domain.
@@ -892,5 +946,31 @@ mod auto_update_migration_tests {
         assert!(new.ends_with("# wp-auto-update-a.test"));
         assert_eq!(rewrapped_auto_update_line(&new), None);
         assert_eq!(rewrapped_auto_update_line("0 3 * * * /root/backup.sh"), None);
+    }
+}
+
+#[cfg(test)]
+mod auto_update_owner_tests {
+    use super::{as_web_user, auto_update_line_for, renamed_auto_update_line};
+
+    fn line() -> String {
+        let update = "wp core update --path=/var/www/a.test/public";
+        format!("0 3 * * * {} # wp-auto-update-a.test", as_web_user(update))
+    }
+
+    #[test]
+    fn the_line_moves_to_the_sites_user_once() {
+        let moved = auto_update_line_for(&line(), "a.test", "sftp30001", "sftpg30001").unwrap();
+        assert!(moved.starts_with("0 3 * * * setpriv --reuid=sftp30001 --regid=sftpg30001 --clear-groups -- "));
+        assert!(moved.ends_with("--path=/var/www/a.test/public' # wp-auto-update-a.test"));
+        assert_eq!(auto_update_line_for(&moved, "a.test", "sftp30001", "sftpg30001"), None);
+        assert_eq!(auto_update_line_for(&line(), "test", "sftp30001", "sftpg30001"), None);
+    }
+
+    #[test]
+    fn a_rename_carries_the_marker_and_the_path() {
+        let renamed = renamed_auto_update_line(&line(), "a.test", "b.test").unwrap();
+        assert!(renamed.ends_with("--path=/var/www/b.test/public' # wp-auto-update-b.test"));
+        assert_eq!(renamed_auto_update_line(&line(), "test", "b.test"), None);
     }
 }

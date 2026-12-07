@@ -3363,7 +3363,7 @@ pub async fn rename_domain(
         false
     };
 
-    agent.post(
+    let renamed = agent.post(
         &format!("/nginx/sites/{}/rename", old_domain),
         Some(serde_json::json!({ "new_domain": new_domain })),
     ).await.map_err(|e| agent_error("Domain rename", e))?;
@@ -3451,6 +3451,21 @@ pub async fn rename_domain(
         }
     }
 
+    // A cron command names the site directory, which has just moved.
+    if let Err(e) = sqlx::query(
+        "UPDATE crons SET command = regexp_replace(command, $1, $2, 'g'), updated_at = NOW() \
+         WHERE site_id = $3",
+    )
+    .bind(site_dir_pattern(&old_domain))
+    .bind(format!("/var/www/{new_domain}\\1"))
+    .bind(id)
+    .execute(&state.db)
+    .await
+    {
+        tracing::error!("Rename {old_domain} to {new_domain}: cron commands not updated: {e}");
+    }
+    resync_site_crons(&state.db, &agent, id, &new_domain).await;
+
     // Update monitors linked to this site.
     //
     // Keep whatever scheme the monitor already had. This used to rebuild the URL
@@ -3490,7 +3505,8 @@ pub async fn rename_domain(
 
     notifications::notify_panel(&state.db, Some(claims.sub),
         &format!("Domain renamed: {old_domain} → {new_domain}"),
-        "Site domain has been updated", "info", "site", Some(&format!("/sites/{id}")),
+        renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated"),
+        "info", "site", Some(&format!("/sites/{id}")),
     ).await;
 
     Ok(Json(serde_json::json!({
@@ -3498,6 +3514,25 @@ pub async fn rename_domain(
         "old_domain": old_domain,
         "new_domain": new_domain,
     })))
+}
+
+/// Matches `/var/www/{domain}` as a whole path component, so a rename of
+/// `a.test` leaves `/var/www/a.test.example` alone. Group 1 is what followed.
+fn site_dir_pattern(domain: &str) -> String {
+    format!("/var/www/{}($|[^A-Za-z0-9._-])", domain.replace('.', "\\."))
+}
+
+/// Rewrite one site's crontab lines after something they depend on changed. A
+/// failure only logs: the periodic resync repeats it.
+async fn resync_site_crons(
+    db: &sqlx::PgPool,
+    agent: &crate::services::agent::AgentHandle,
+    site_id: Uuid,
+    domain: &str,
+) {
+    if let Err((_, e)) = crate::routes::crons::sync_crons_to_agent(db, agent, site_id).await {
+        tracing::warn!("Crons of {domain} not resynced: {}", e.0);
+    }
 }
 
 /// PUT /api/sites/{id}/toggle — Enable or disable a site without deleting it.
@@ -3903,6 +3938,7 @@ pub async fn enable_sftp(
         &format!("/nginx/sites/{}", site.domain),
         build_nginx_body(&updated_site),
     ).await.map_err(|e| agent_error("SFTP nginx/pool rebuild", e))?;
+    resync_site_crons(&state.db, &agent, id, &site.domain).await;
 
     let ip = crate::routes::client_ip(&headers);
     tracing::info!("SFTP enabled for {} (uid={uid})", site.domain);
@@ -3987,6 +4023,7 @@ pub async fn disable_sftp(
         .execute(&state.db)
         .await
         .map_err(|e| internal_error("disable sftp", e))?;
+    resync_site_crons(&state.db, &agent, id, &site.domain).await;
 
     let ip = crate::routes::client_ip(&headers);
     tracing::info!("SFTP disabled for {}", site.domain);
@@ -4718,5 +4755,15 @@ mod php_in_use_tests {
         let seven: Vec<(String,)> = (1..=7).map(|i| (format!("s{i}.test"),)).collect();
         let msg = php_in_use_message(&seven, None).unwrap();
         assert!(msg.contains("s5.test and 2 more") && !msg.contains("s6.test"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod site_dir_pattern_tests {
+    use super::site_dir_pattern;
+
+    #[test]
+    fn the_domain_is_one_whole_path_component() {
+        assert_eq!(site_dir_pattern("a.test"), r"/var/www/a\.test($|[^A-Za-z0-9._-])");
     }
 }

@@ -18,6 +18,8 @@ pub struct SiteUser {
     pub group: String,
     pub uid: u32,
     pub gid: u32,
+    /// An SFTP site's own account rather than the shared web user.
+    pub dedicated: bool,
 }
 
 impl SiteUser {
@@ -52,7 +54,7 @@ fn domain_of(path: &Path) -> Option<&str> {
 fn web() -> Option<SiteUser> {
     let (name, group) = crate::services::host_env::php_site_owner();
     let (uid, gid) = crate::services::files::web_user()?;
-    Some(SiteUser { name: name.into(), group: group.into(), uid, gid })
+    Some(SiteUser { name: name.into(), group: group.into(), uid, gid, dedicated: false })
 }
 
 fn sftp_account(domain: &str) -> Option<SiteUser> {
@@ -75,6 +77,7 @@ fn sftp_account(domain: &str) -> Option<SiteUser> {
         group: sftp_groupname(pwd.pw_gid as i32),
         uid: pwd.pw_uid,
         gid: pwd.pw_gid,
+        dedicated: true,
     })
 }
 

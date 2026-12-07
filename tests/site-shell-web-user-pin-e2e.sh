@@ -18,7 +18,7 @@ grep -q '"www-data' <<<"$code" && bad "terminal.rs names www-data in code" || ok
 grep -q 'getpwnam' <<<"$code" && bad "the forked child still looks the user up (getpwnam)" || ok "no user lookup in the forked child"
 body=$(awk '/^fn open_pty_shell/{g=1} g{print} g&&/^}/{exit}' "$T")
 pre=$(sed '/libc::fork()/,$d' <<<"$body")
-grep -q 'web_ids()' <<<"$pre" && ok "the web user is resolved before the fork" || bad "web_ids() is not called before the fork"
+grep -q 'site_user::of(domain)' <<<"$pre" && ok "the site's user is resolved before the fork" || bad "site_user::of is not called before the fork"
 grep -q 'cannot open a site shell' <<<"$pre" && ok "a host without the web user refuses with a sentence" || bad "missing web user is not reported"
 sec=$(grep -v '^\s*//' "$S")
 grep -q '"-u", "www-data"' <<<"$sec" && bad "the panic backstop kills by the literal www-data" || ok "the panic backstop uses the resolved web user"

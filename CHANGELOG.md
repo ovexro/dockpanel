@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — SFTP sites: terminal and scheduled commands could not write the site; domain rename left SFTP and cron behind
+
+- **Site terminal and scheduled commands run as the site's account (`routes/terminal.rs`, `routes/crons.rs`, `services/wordpress.rs`).** On a site with SFTP enabled they ran as the web user, which can read the files but not change them. This covers the terminal, cron jobs that do not run as root (including "run now" and WP-Cron) and the WordPress auto-update schedule. Existing lines are corrected after the update.
+- **A domain rename moves the SFTP account (`services/sftp_accounts.rs`).** The jail, its mount unit and the ownership record kept the old name, so SFTP stopped showing the site after a reboot and later actions handed the files to the web user.
+- **A site renamed before this update is repaired when the agent starts** (SFTP only). Its custom cron commands still name the old directory: edit them in the panel.
+- **A domain rename also carries cron commands, the WordPress auto-update schedule and the PHP-FPM pool name.** Cron commands and the auto-update line kept pointing at the old directory, and the pool kept the old domain's name.
+
 ### Fixed — PHP sites with SFTP enabled: 502 after a restart, and files taken over by the web user
 
 - **No more 502 after PHP-FPM restarts or a reboot (`services/nginx.rs`).** An SFTP site's pool socket was owned by the site's own account, which nginx cannot connect to. A reload kept the old socket, so it showed only after a full restart. The socket now belongs to the web user while the workers still run as the site's account. Existing pools are repaired when the agent starts.

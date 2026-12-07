@@ -80,7 +80,7 @@ async fn get_site_domain(state: &AppState, site_id: Uuid, claims: &Claims) -> Re
 /// line on the box — every other site's jobs with them. The `enabled` flag now
 /// carries that information explicitly, so the agent can remove exactly this
 /// site's disabled lines and touch nothing else.
-async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, site_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, site_id: Uuid) -> Result<(), ApiError> {
     let crons: Vec<Cron> = sqlx::query_as(
         "SELECT * FROM crons WHERE site_id = $1",
     )
@@ -92,6 +92,12 @@ async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, site_id: Uu
     // A cron line goes into root's crontab. Only an administrator's own site
     // may have it run as root; everybody else's runs as the web user.
     let run_as_root = site_owner_is_admin(db, site_id).await;
+    // The agent picks a non-root line's user from the site it belongs to.
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id = $1")
+        .bind(site_id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| internal_error("cron sync", e))?;
 
     let agent_crons: Vec<serde_json::Value> = crons
         .iter()
@@ -103,6 +109,7 @@ async fn sync_crons_to_agent(db: &sqlx::PgPool, agent: &AgentHandle, site_id: Uu
                 "label": c.label,
                 "enabled": c.enabled,
                 "run_as_root": run_as_root,
+                "domain": domain,
             })
         })
         .collect();
@@ -377,6 +384,7 @@ pub async fn run_now(
                 "command": cron.command,
                 "schedule": cron.schedule,
                 "run_as_root": site_owner_is_admin(&state.db, id).await,
+                "domain": domain,
             })),
         )
         .await

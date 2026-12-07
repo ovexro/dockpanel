@@ -1,4 +1,4 @@
-use crate::safe_cmd::{safe_command, web_command};
+use crate::safe_cmd::{safe_command, site_command, web_command};
 use axum::{
     extract::{Path, Json as AxumJson},
     http::StatusCode,
@@ -39,6 +39,10 @@ pub struct CronRequest {
     /// Absent means no: a panel older than this field gets the web user.
     #[serde(default)]
     pub run_as_root: bool,
+    /// The site the cron belongs to, which decides the user a non-root line runs
+    /// as. Absent from an older panel: the web user.
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -150,7 +154,7 @@ async fn sync_crons(
         let command = if cron.run_as_root {
             cron.command.clone()
         } else {
-            crontab::as_web_user(&cron.command)
+            crontab::as_site_user(cron.domain.as_deref(), &cron.command)
         };
         lines.push(format!(
             "{} {} {}{} {}",
@@ -195,8 +199,11 @@ async fn run_cron(
     let mut shell = if body.run_as_root {
         safe_command("bash")
     } else {
-        web_command("bash")
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        match body.domain.as_deref() {
+            Some(domain) => site_command(&format!("/var/www/{domain}"), "bash"),
+            None => web_command("bash"),
+        }
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
     };
     let output = tokio::time::timeout(
         Duration::from_secs(30),

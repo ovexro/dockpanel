@@ -72,10 +72,23 @@ pub async fn read_crontab() -> Result<String, String> {
 /// The whole command goes inside one quoted `sh -c`, so `&&`, `||` and
 /// redirections are all evaluated after the drop, never by root's shell.
 pub fn as_web_user(command: &str) -> String {
-    let quoted = command.replace('\'', "'\\''");
     let user = crate::safe_cmd::web_user_name();
+    dropped_to(user, user, command)
+}
+
+/// [`as_web_user`] for a command that belongs to one site: it runs as the user
+/// that owns the site, which for an SFTP site is not the web user.
+pub fn as_site_user(domain: Option<&str>, command: &str) -> String {
+    match domain.and_then(crate::services::site_user::of) {
+        Some(user) if user.dedicated => dropped_to(&user.name, &user.group, command),
+        _ => as_web_user(command),
+    }
+}
+
+fn dropped_to(user: &str, group: &str, command: &str) -> String {
+    let quoted = command.replace('\'', "'\\''");
     format!(
-        "setpriv --reuid={user} --regid={user} --clear-groups -- \
+        "setpriv --reuid={user} --regid={group} --clear-groups -- \
          env HOME=/nonexistent WP_CLI_CACHE_DIR=/nonexistent /bin/sh -c 'cd /; {quoted}'"
     )
 }

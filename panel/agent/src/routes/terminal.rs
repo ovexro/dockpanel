@@ -190,8 +190,9 @@ async fn ws_handler(
 }
 
 /// Open a PTY pair and spawn a shell in the child side.
-/// If `site_domain` is Some, drop privileges to the web user for the site
-/// terminal (`www-data` on Debian, `apache`/`nginx` on the RHEL family).
+/// If `site_domain` is Some, drop privileges to the user that owns the site: its
+/// SFTP account if it has one, otherwise the web user (`www-data` on Debian,
+/// `apache`/`nginx` on the RHEL family).
 fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) -> Result<(OwnedFd, u32), String> {
     // Open PTY master
     let master_fd = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
@@ -224,13 +225,18 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
     // family that user does not exist, so every site terminal exited at once
     // with no message. Resolving in the parent also keeps the lookup out of
     // the child, and a host without the web user refuses with a sentence.
-    let drop_to: Option<(std::ffi::CString, u32, u32)> = match site_domain {
-        Some(_) => {
-            let (uid, gid) = crate::safe_cmd::web_ids()
-                .map_err(|e| format!("cannot open a site shell: {e}"))?;
-            let name = std::ffi::CString::new(crate::safe_cmd::web_user_name())
-                .map_err(|_| "web user name".to_string())?;
-            Some((name, uid, gid))
+    //
+    // An SFTP site belongs to its own account: as the web user the shell could
+    // read the tree and change nothing in it.
+    let drop_to: Option<(std::ffi::CString, u32, u32, libc::mode_t)> = match site_domain {
+        Some(domain) => {
+            let user = crate::services::site_user::of(domain)
+                .ok_or("cannot open a site shell: no user for this site")?;
+            // nginx reads an SFTP site's files as "other", as it does uploads.
+            let umask = if user.dedicated { 0o022 } else { 0o077 };
+            let name = std::ffi::CString::new(user.name)
+                .map_err(|_| "site user name".to_string())?;
+            Some((name, user.uid, user.gid, umask))
         }
         None => None,
     };
@@ -314,10 +320,10 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
             let cwd_cstr = std::ffi::CString::new(cwd).unwrap();
             libc::chdir(cwd_cstr.as_ptr());
 
-            // Drop privileges for site terminals (run as the web user instead of root)
-            if let Some((web_name, uid, gid)) = drop_to.as_ref() {
+            // Drop privileges for site terminals (run as the site's user instead of root)
+            if let Some((site_name, uid, gid, umask)) = drop_to.as_ref() {
                 let (uid, gid) = (*uid, *gid);
-                let username = web_name.as_ptr();
+                let username = site_name.as_ptr();
                 {
                     // EVERY ONE OF THESE MUST SUCCEED, and their results used to
                     // be discarded. `setuid` returns EAGAIN when the target uid
@@ -367,8 +373,8 @@ fn open_pty_shell(cwd: &str, cols: u16, rows: u16, site_domain: Option<&str>) ->
                     let v_path = std::ffi::CString::new("/usr/local/bin:/usr/bin:/bin").unwrap();
                     libc::setenv(k_path.as_ptr(), v_path.as_ptr(), 1);
 
-                    // Restrict umask so created files aren't world-readable
-                    libc::umask(0o077);
+                    // For the shared web user, created files aren't world-readable
+                    libc::umask(*umask);
                 }
             } else {
                 // Server terminal — keep root
@@ -444,7 +450,7 @@ async fn handle_terminal(mut socket: WebSocket, domain: String, user_email: Stri
         "/root".to_string()
     };
 
-    // Spawn shell with PTY (drop to www-data for site terminals)
+    // Spawn shell with PTY (drop to the site's user for site terminals)
     let site_domain = if domain.is_empty() { None } else { Some(domain.as_str()) };
     let (master_fd, child_pid) = match open_pty_shell(&cwd, cols, rows, site_domain) {
         Ok(v) => v,
