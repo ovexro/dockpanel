@@ -8,7 +8,7 @@ const REPO = 'https://github.com/ovexro/dockpanel';
 const DOCS = 'https://docs.dockpanel.dev';
 const COMMAND = 'curl -sL https://dockpanel.dev/install.sh | sudo bash';
 
-const wrap = 'mx-auto max-w-6xl px-4.5 sm:px-8';
+const wrap = 'mx-auto max-w-[92rem] px-4.5 sm:px-8';
 const link = 'underline decoration-line underline-offset-4 hover:decoration-ink';
 const h2 = 'text-[1.75rem] font-bold leading-[1.15] tracking-[-0.015em] sm:text-[2.5rem]';
 const small = 'text-sm leading-relaxed text-dim';
@@ -90,6 +90,15 @@ function Mark({ yes }: { yes: boolean }) {
   );
 }
 
+/** A full-width strip of the page. White and paper strips alternate. */
+function Band({ white, children }: { white?: boolean; children: ReactNode }) {
+  return (
+    <div className={white ? 'bg-card' : undefined}>
+      <div className={wrap}>{children}</div>
+    </div>
+  );
+}
+
 /** A screenshot as a numbered figure. Click to see it at full size. */
 function Figure({ n, caption, onZoom, children }: { n: number; caption: string; onZoom: () => void; children: ReactNode }) {
   return (
@@ -137,8 +146,8 @@ export default function Landing() {
         </button>
       )}
 
-      <div className={wrap}>
-        <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-b-3 border-ink py-4">
+      <Band white>
+        <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 py-4">
           <Link to="/" className="flex items-center gap-2.5">
             <Logo className="h-6 w-6" />
             <span className="font-display text-xl font-black text-ink">DockPanel</span>
@@ -153,7 +162,9 @@ export default function Landing() {
           </nav>
           <a href="#install" className="order-2 rounded-[3px] bg-green px-5 py-2 font-bold text-white hover:bg-green-deep sm:order-3">Install</a>
         </header>
+      </Band>
 
+      <Band>
         <div className="grid gap-8 pt-9 lg:grid-cols-[2fr_1fr] lg:items-start lg:gap-12 lg:pt-16">
           <div className="min-w-0">
             <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.025em] sm:text-[3.25rem] lg:text-[3.5rem]">
@@ -185,7 +196,7 @@ export default function Landing() {
           </dl>
         </div>
 
-        <div className="mt-12 lg:mt-14">
+        <div className="mt-12 pb-20 lg:mt-14">
           <Figure n={1} caption="The dashboard: load, memory and disk, now and over 24 hours." onZoom={() => setZoom('/screenshots/dp-dashboard.png')}>
             <picture>
               <source media="(max-width: 639px)" srcSet="/screenshots/dp-dashboard-phone.png" width={780} height={1016} />
@@ -194,35 +205,51 @@ export default function Landing() {
           </Figure>
         </div>
 
-        <section id="features" className="pt-20">
+      </Band>
+
+      <Band white>
+        <section id="features" className="py-20">
           <h2 className={h2}>What you do with it</h2>
-          <div className="mt-7 grid gap-x-10 gap-y-14 md:grid-cols-2">
-            {things.map((t, i) => (
-              <div key={t.title} className="flex min-w-0 flex-col border-t-3 border-green pt-4">
-                <h3 className="text-[1.375rem] font-bold">{t.title}</h3>
-                <p className="mb-5 mt-1.5 grow leading-relaxed">{t.text}</p>
-                <Figure n={i + 2} caption={t.caption} onZoom={() => setZoom(t.shot)}>
-                  <img src={t.shot} alt={t.caption} loading="lazy" className="block w-full" />
-                </Figure>
-              </div>
-            ))}
+          <div className="mt-10 space-y-16 lg:space-y-24">
+            {things.map((t, i) => {
+              const flip = i % 2 === 1;
+              return (
+                <div key={t.title} className={`grid items-center gap-5 lg:gap-16 ${flip ? 'lg:grid-cols-[1.7fr_1fr]' : 'lg:grid-cols-[1fr_1.7fr]'}`}>
+                  <div className={`min-w-0 ${flip ? 'lg:order-2' : ''}`}>
+                    <h3 className="text-[1.375rem] font-bold leading-tight sm:text-[2rem]">{t.title}</h3>
+                    <p className="mt-3 max-w-xl leading-relaxed sm:text-lg">{t.text}</p>
+                  </div>
+                  <div className="min-w-0">
+                    <Figure n={i + 2} caption={t.caption} onZoom={() => setZoom(t.shot)}>
+                      <img src={t.shot} alt={t.caption} loading="lazy" className="block w-full" />
+                    </Figure>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
 
-        <section className="pt-20">
+      </Band>
+
+      <Band>
+        <section className="py-20">
           <h2 className={h2}>Also in the box</h2>
           <p className="mt-2">Nothing here is an add-on, a paid tier, or a plugin you have to find.</p>
           <dl className="mt-6">
             {groups.map(([name, list]) => (
               <div key={name} className="grid gap-x-4 border-t border-line py-3 sm:grid-cols-[9rem_1fr]">
                 <dt className="font-display text-lg font-bold text-ink">{name}</dt>
-                <dd className="leading-relaxed">{list}</dd>
+                <dd className="max-w-4xl leading-relaxed">{list}</dd>
               </div>
             ))}
           </dl>
         </section>
 
-        <section id="compare" className="scroll-mt-4 pt-20">
+      </Band>
+
+      <Band white>
+        <section id="compare" className="scroll-mt-4 py-20">
           <h2 className={h2}>What it costs your server</h2>
           <div className="mt-6 space-y-2.5">
             {ram.map(([name, mb]) => {
@@ -260,7 +287,7 @@ export default function Landing() {
               </thead>
               <tbody>
                 {compare.map((c) => (
-                  <tr key={c.name} className={`border-b border-line ${c.name === 'DockPanel' ? 'bg-card font-bold text-ink' : ''}`}>
+                  <tr key={c.name} className={`border-b border-line ${c.name === 'DockPanel' ? 'bg-paper font-bold text-ink' : ''}`}>
                     <th scope="row" className="py-3 pl-2 pr-4 font-bold text-ink">{c.name}</th>
                     <td className="pr-4">{c.time}</td>
                     <td className="pr-4">{c.price}</td>
@@ -273,7 +300,10 @@ export default function Landing() {
           </div>
         </section>
 
-        <section id="pricing" className="grid gap-8 pt-20 md:grid-cols-2 md:gap-12">
+      </Band>
+
+      <Band>
+        <section id="pricing" className="grid gap-8 py-20 md:grid-cols-2 md:gap-12">
           <div>
             <h2 className={h2}>Free, and specific about it</h2>
             <p className="mt-4 text-lg leading-relaxed">
@@ -297,7 +327,10 @@ export default function Landing() {
           </div>
         </section>
 
-        <section id="faq" className="pt-20">
+      </Band>
+
+      <Band white>
+        <section id="faq" className="py-20">
           <h2 className={h2}>Questions</h2>
           <div className="mt-6 border-t border-ink">
             {faqs.map(([q, a]) => (
@@ -309,7 +342,10 @@ export default function Landing() {
           </div>
         </section>
 
-        <footer className={`mt-20 flex flex-wrap justify-between gap-3 border-t-3 border-ink pb-12 pt-6 ${small}`}>
+      </Band>
+
+      <Band>
+        <footer className={`flex flex-wrap justify-between gap-3 pb-12 pt-8 ${small}`}>
           <span>© 2026 DockPanel · Solo-developed · AGPL v3</span>
           <span className="flex gap-5">
             <Link to="/security" className={link}>Security</Link>
@@ -317,7 +353,7 @@ export default function Landing() {
             <Link to="/terms" className={link}>Terms</Link>
           </span>
         </footer>
-      </div>
+      </Band>
     </div>
   );
 }
