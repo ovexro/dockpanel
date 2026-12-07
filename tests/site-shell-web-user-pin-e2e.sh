@@ -28,5 +28,5 @@ grep -q '"path": path_str' <<<"$body" && bad "the upload answer carries the abso
 F="$REPO/panel/agent/src/services/files.rs"
 body=$(awk '/^pub async fn upload_file/{g=1} g{print} g&&/^}/{exit}' "$F")
 grep -q 'create_new(true)' <<<"$body" && ok "a new upload is created exclusively (tells new from existing, refuses a symlink)" || bad "upload_file no longer creates new files exclusively"
-grep -q 'web_user()' <<<"$body" && grep -q 'fchown' <<<"$body" && ok "a new upload is handed to the web user" || bad "a new upload stays root-owned"
+grep -q 'site_user::of_path' <<<"$body" && grep -q 'fchown' <<<"$body" && ok "a new upload is handed to the site's user" || bad "a new upload stays root-owned"
 echo "pass=$PASS fail=$FAIL"; [ "$FAIL" -eq 0 ]

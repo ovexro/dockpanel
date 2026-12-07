@@ -127,10 +127,10 @@ if bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "root:root" && bodyhas "$
 else
   bad "hand_tree_except_git no longer re-secures .git"
 fi
-if bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "php_site_owner()"; then
-  ok "the rest of the tree goes to the per-distro web owner"
+if bodyhas "$HOST_ENV" "pub fn hand_tree_except_git\(" "site_user::of_path"; then
+  ok "the rest of the tree goes to the site's own user"
 else
-  bad "hand_tree_except_git does not use php_site_owner()"
+  bad "hand_tree_except_git does not ask site_user for the owner"
 fi
 
 echo "── 1. G1: app_process.rs::create_app_service — .git-aware chown ──"

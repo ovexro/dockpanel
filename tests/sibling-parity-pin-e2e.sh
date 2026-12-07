@@ -300,7 +300,7 @@ WPCLI_FILES=""
 while read -r f; do
   [ -n "$f" ] || continue
   WPCLI_FILES="${WPCLI_FILES}${f}"$'\n'
-done < <(grep -rlE '(web|safe)_command(_sync|_unsandboxed)?\((WP_CLI|"wp")\)' panel/agent/src --include='*.rs' 2>/dev/null | sort)
+done < <(grep -rlE '(web|site|safe)_command(_sync|_unsandboxed)?\(([a-z_]+, )?(WP_CLI|"wp")\)' panel/agent/src --include='*.rs' 2>/dev/null | sort)
 
 WPCLI_N=$(grep -c . <<< "$WPCLI_FILES" || true)
 if [ "${WPCLI_N:-0}" -lt 1 ]; then
@@ -328,7 +328,7 @@ while read -r stmt; do
   [ -n "$stmt" ] || continue
   WP_TOTAL=$((WP_TOTAL+1))
   case "$stmt" in *'--allow-root'*) WP_ROOTED=$((WP_ROOTED+1));; esac
-done < <(code "$WP_SVC" | perl -0777 -ne 'while (/wp_command\(\)\s*\.await(.*?)\.(?:output|spawn)\(\)/gs) { my $s=$1; $s =~ s/\s+/ /g; print "$s\n" }')
+done < <(code "$WP_SVC" | perl -0777 -ne 'while (/wp_command\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*\.await(.*?)\.(?:output|spawn)\(\)/gs) { my $s=$1; $s =~ s/\s+/ /g; print "$s\n" }')
 
 if [ "$WP_TOTAL" -eq 0 ]; then
   bad "E2 extracted no wp-cli call statements from services/wordpress.rs — this arm measures nothing"

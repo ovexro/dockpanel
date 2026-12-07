@@ -27,8 +27,11 @@ root_php() { grep -qE 'safe_command(_sync|_unsandboxed)?\((WP_CLI|"wp"|"php"|"su
 
 echo "1. the drop itself"
 H=$(body "$A/safe_cmd.rs" 'pub fn web_command')
-if has "$H" '\.uid\(uid\)\.gid\(gid\)' && has "$H" 'web_ids\(\)\?'; then
-  ok "web_command sets uid and gid, and fails when the web user is missing"
+S=$(body "$A/safe_cmd.rs" 'pub fn site_command')
+D=$(body "$A/safe_cmd.rs" 'fn command_as')
+if has "$D" '\.uid\(uid\)\.gid\(gid\)' && has "$H" 'web_ids\(\)\?' && has "$H" 'command_as\(uid, gid' \
+   && has "$S" 'ok_or_else' && has "$S" '\?' && has "$S" 'command_as\(uid, gid'; then
+  ok "web_command and site_command set uid and gid, and fail when there is no user"
 else bad "web_command does not drop privileges or does not fail closed"; fi
 
 echo "2. wp-cli and artisan"
@@ -38,10 +41,10 @@ for f in "$A/services/wordpress.rs" "$A/services/wp_vulnerability.rs" "$A/routes
 done
 if [ -z "$HITS" ]; then ok "no wp-cli or php command is built with root's identity"
 else bad "root wp-cli/php in:$HITS"; fi
-if has "$(body "$A/routes/deploy.rs" 'async fn laravel_migrate')" 'web_command\("php"\)'; then
+if has "$(body "$A/routes/deploy.rs" 'async fn laravel_migrate')" 'site_command\(&site_dir, "php"\)'; then
   ok "laravel-migrate runs the repository's artisan as the web user"
 else bad "laravel-migrate does not run as the web user"; fi
-if has "$(body "$A/services/cms.rs" 'async fn run_cmd_in')" 'web_command\(program\)'; then
+if has "$(body "$A/services/cms.rs" 'async fn run_cmd_in')" 'site_command\(dir, program\)'; then
   ok "CMS installers run programs from the site tree as the web user"
 else bad "run_cmd_in runs a program from the site tree as root"; fi
 
