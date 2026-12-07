@@ -4,7 +4,7 @@
    A workshop manual: cool paper, black rules, one green. The product's own
    UI is dark, so on a light page every screenshot reads as the exhibit.
 
-   Besley (a Clarendon, the face of equipment plates and manuals) sets the
+   Sofia Sans Semi Condensed (narrow, like the panel's own screens) sets the
    headings, Atkinson Hyperlegible Next the prose, Red Hat Mono anything you
    would type. All three are OFL and bundled (see main.tsx).               */
 @theme {
@@ -19,7 +19,7 @@
   --color-green-deep: #094e2c;
 
   --font-sans: 'Atkinson Hyperlegible Next', system-ui, sans-serif;
-  --font-display: 'Besley', Georgia, serif;
+  --font-display: 'Sofia Sans Semi Condensed', system-ui, sans-serif;
   --font-mono: 'Red Hat Mono', ui-monospace, monospace;
 }
 

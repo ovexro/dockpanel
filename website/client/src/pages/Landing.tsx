@@ -167,7 +167,7 @@ export default function Landing() {
       <Band>
         <div className="grid gap-8 pt-9 lg:grid-cols-[2fr_1fr] lg:items-start lg:gap-12 lg:pt-16">
           <div className="min-w-0">
-            <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.025em] sm:text-[3.25rem] lg:text-[3.5rem]">
+            <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.025em] sm:text-[3.5rem] lg:text-[4rem]">
               Run your server.<br />Not a stack of panels.
             </h1>
             <p className="mt-5 max-w-xl text-lg leading-relaxed sm:text-xl">
