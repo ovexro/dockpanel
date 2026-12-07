@@ -55,6 +55,8 @@ cf-pages-api deploy dockpanel website/client/dist
 # Ask ONLY for the page until it names this build's files. Asking for a new asset
 # before the domain has switched gets the SPA page back with status 200, and the
 # edge then keeps that page under the asset's URL as an immutable file.
+# This wait narrows the window but does not close it (seen again after the page had
+# switched): check new assets on the deployment's own *.pages.dev URL instead.
 echo "== wait: dockpanel.dev serves this build =="
 want="$(grep -o 'assets/index-[^"]*' website/client/dist/index.html | sort)"
 [ -n "$want" ] || { echo "no asset names in the built index.html" >&2; exit 1; }
