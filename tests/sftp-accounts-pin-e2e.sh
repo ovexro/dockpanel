@@ -291,7 +291,7 @@ echo "── I4: deprovision() stops this domain's PHP-FPM pool itself — never
 # between the pkill and the userdel call every time. Only removing the pool
 # file and reloading stops the master from wanting workers under this
 # identity at all — pkill stays as a second layer, not the fix by itself.
-must_contain "$SVC_FLAT" 'letpool_path=format!("/etc/php/{version}/fpm/pool.d/{}.conf",domain.replace(' \
+must_contain "$SVC_FLAT" 'forlayoutinfpm_pools::layouts().await{letversion=layout.version.as_str();letpool_path=layout.config_path(domain);' \
   "deprovision() locates and removes this domain's PHP-FPM pool config directly"
 must_contain "$SVC_FLAT" 'crate::services::nginx::reload_php_fpm(version).await' \
   "deprovision() reloads php-fpm after removing the pool config, so the master stops respawning workers under this identity"
@@ -301,7 +301,7 @@ must_contain "$SVC_FLAT" '"pkill",&[]).args(["-9","-u",&uid.to_string()]' \
 # mutation reordering either one reproduces a live-verified bug.
 DEPROVISION_FN=$(awk '/^pub async fn deprovision\(/{f=1} f&&/^pub async fn /&&!/^pub async fn deprovision\(/{exit} f{print}' "$AGENT_SVC")
 DEPROVISION_FN_FLAT=$(printf '%s' "$DEPROVISION_FN" | tr -d ' \t\n')
-POOL_REMOVE_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo 'std::fs::remove_file(&pool_path)' | head -1 | cut -d: -f1)
+POOL_REMOVE_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo 'fpm_pools::remove(&pool_path)' | head -1 | cut -d: -f1)
 PKILL_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo '"pkill"' | head -1 | cut -d: -f1)
 USERDEL_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo '"userdel",&\[\]' | head -1 | cut -d: -f1)
 if [ -z "$POOL_REMOVE_POS" ] || [ -z "$PKILL_POS" ] || [ -z "$USERDEL_POS" ]; then

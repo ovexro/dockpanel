@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — SFTP on the RHEL family (AlmaLinux, Rocky)
+
+- **Enabling SFTP failed** with "Operation failed": `useradd` tried to create the account's home itself and SELinux refused it. Each failed attempt also left an unused `sftpNNNNN` account behind. Those accounts have no password and cannot log in; remove them with `userdel` if you want them gone.
+- **Uploads into `public/` were refused** because every vhost write handed that folder back to the web user.
+- **PHP could not write to an SFTP site** (uploads, updates): the site now gets its own PHP-FPM pool running as its SFTP account, with its own session folder, for both the distribution's PHP and Remi versions. Sites without SFTP stay on the shared pool.
+- If SFTP was already enabled on such a host (SELinux not enforcing), saving the site's settings once creates its pool.
+
 ## [2.251.0]
 
 ### Security — cron jobs and deploy scripts run as the site's user unless root is ticked for them

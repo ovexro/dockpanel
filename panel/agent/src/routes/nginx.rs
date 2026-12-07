@@ -169,6 +169,14 @@ async fn put_site(
         config.php_socket = Some(format!("unix:/run/php/php{version}-fpm.sock"));
     }
 
+    // The version the panel asked for. Read before the wire form is replaced by
+    // the real socket below, which on the RPM family no longer names it.
+    let php_version = config
+        .php_socket
+        .as_deref()
+        .and_then(services::nginx::wire_php_version)
+        .map(String::from);
+
     // Check PHP-FPM socket exists before creating a PHP site
     if config.runtime == "php" {
         if let Some(ref socket) = config.php_socket {
@@ -213,18 +221,17 @@ async fn put_site(
 
         // Write PHP-FPM pool config if PHP site with resource limits
         let mut per_site_socket: Option<String> = None;
-        if let Some(ref socket) = config.php_socket {
-            // Extract PHP version from socket path (e.g., "unix:/run/php/php8.4-fpm.sock" → "8.4")
-            if let Some(ver) = socket.strip_prefix("unix:/run/php/php").and_then(|s| s.strip_suffix("-fpm.sock")) {
-                let memory = config.php_memory_mb.unwrap_or(256);
-                let workers = config.php_max_workers.unwrap_or(5);
-                let pool_owner = match (config.pool_user.as_deref(), config.pool_group.as_deref()) {
-                    (Some(u), Some(g)) => Some((u, g)),
-                    _ => None,
-                };
-                if let Err(e) = services::nginx::write_php_pool_config(&domain, ver, memory, workers, pool_owner) {
-                    tracing::warn!("Failed to write PHP pool config for {domain}: {e}");
-                } else {
+        if let Some(ref ver) = php_version {
+            let memory = config.php_memory_mb.unwrap_or(256);
+            let workers = config.php_max_workers.unwrap_or(5);
+            let pool_owner = match (config.pool_user.as_deref(), config.pool_group.as_deref()) {
+                (Some(u), Some(g)) => Some((u, g)),
+                _ => None,
+            };
+            match services::nginx::write_php_pool_config(&domain, ver, memory, workers, pool_owner).await {
+                Err(e) => tracing::warn!("Failed to write PHP pool config for {domain}: {e}"),
+                Ok(None) => {}
+                Ok(Some(candidate)) => {
                     // Reload PHP-FPM so the new per-site pool is actually picked up.
                     // Non-fatal: reload_php_fpm already swallows reload failures.
                     let _ = services::nginx::reload_php_fpm(ver).await;
@@ -241,8 +248,6 @@ async fn put_site(
                     // fail or the pool can be rejected, and pointing nginx at a missing
                     // socket would 502 the entire site. If it never appears we keep the
                     // shared socket — degraded exactly as before, rather than broken.
-                    let pool_name = domain.replace('.', "_");
-                    let candidate = format!("/run/php/php{ver}-fpm-{pool_name}.sock");
                     for _ in 0..15 {
                         if std::path::Path::new(&candidate).exists() {
                             per_site_socket = Some(format!("unix:{candidate}"));
@@ -514,8 +519,6 @@ async fn delete_site(
     }
 
     // Clean up all associated resources (best-effort, don't fail the delete)
-    let pool_name = domain.replace('.', "_");
-
     // FastCGI cache directory
     let cache_dir = format!(
         "/var/cache/nginx/fastcgi/{}",
@@ -547,11 +550,14 @@ async fn delete_site(
     }
 
     // PHP-FPM pool configs (all versions)
-    for version in &["8.1", "8.2", "8.3", "8.4", "8.5"] {
-        let pool_path = format!("/etc/php/{version}/fpm/pool.d/{pool_name}.conf");
+    for layout in services::fpm_pools::layouts().await {
+        let pool_path = layout.config_path(&domain);
         if std::path::Path::new(&pool_path).exists() {
-            std::fs::remove_file(&pool_path).ok();
-            tracing::info!("Removed PHP pool: {pool_path}");
+            match services::fpm_pools::remove(&pool_path).await {
+                Ok(()) => tracing::info!("Removed PHP pool: {pool_path}"),
+                Err(e) => tracing::warn!("{e}"),
+            }
+            let _ = services::nginx::reload_php_fpm(&layout.version).await;
         }
     }
 
@@ -705,6 +711,8 @@ fn rename_pool_names(config: &str, old_domain: &str, new_domain: &str) -> String
     let (old, new) = (old_domain.replace('.', "_"), new_domain.replace('.', "_"));
     config
         .replace(&format!("-fpm-{old}.sock"), &format!("-fpm-{new}.sock"))
+        // The RPM family's pool sockets are named by the pool alone.
+        .replace(&format!("/run/php-fpm/{old}.sock"), &format!("/run/php-fpm/{new}.sock"))
         .replace(&format!("[{old}]"), &format!("[{new}]"))
 }
 
@@ -758,10 +766,11 @@ fn undo_backup_carry(carried: &[(String, String)], old_domain: &str) {
 }
 
 async fn undo_pool_rename(moved: &[(String, String, String)], new_domain: &str) {
-    let new_pool = new_domain.replace('.', "_");
+    let new_pool = services::fpm_pools::pool_name(new_domain);
     for (version, old_path, content) in moved {
-        std::fs::remove_file(format!("/etc/php/{version}/fpm/pool.d/{new_pool}.conf")).ok();
-        if let Err(e) = std::fs::write(old_path, content) {
+        let new_path = std::path::Path::new(old_path).with_file_name(format!("{new_pool}.conf"));
+        let _ = services::fpm_pools::remove(&new_path.to_string_lossy()).await;
+        if let Err(e) = services::fpm_pools::write(old_path, content).await {
             tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
         }
         if let Err(e) = services::nginx::reload_php_fpm(version).await {
@@ -951,19 +960,20 @@ async fn rename_site(
 
     // 7. Rename PHP-FPM pool configs. The pool is reloaded here, before nginx
     // is, so the socket the new vhost names exists when it starts serving.
-    let old_pool = old_domain.replace('.', "_");
-    let new_pool = new_domain.replace('.', "_");
     let mut moved_pools: Vec<(String, String, String)> = Vec::new();
-    for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
-        let old_pool_path = format!("/etc/php/{version}/fpm/pool.d/{old_pool}.conf");
-        let new_pool_path = format!("/etc/php/{version}/fpm/pool.d/{new_pool}.conf");
+    for layout in services::fpm_pools::layouts().await {
+        let version = layout.version.as_str();
+        let old_pool_path = layout.config_path(&old_domain);
+        let new_pool_path = layout.config_path(new_domain);
         let Ok(pool_content) = std::fs::read_to_string(&old_pool_path) else {
             continue;
         };
         let updated = rename_pool_names(&pool_content, &old_domain, new_domain)
             .replace(&old_domain, new_domain);
-        if std::fs::write(&new_pool_path, updated).is_ok() {
-            std::fs::remove_file(&old_pool_path).ok();
+        if services::fpm_pools::write(&new_pool_path, &updated).await.is_ok() {
+            if let Err(e) = services::fpm_pools::remove(&old_pool_path).await {
+                tracing::warn!("{e}");
+            }
             if let Err(e) = services::nginx::reload_php_fpm(version).await {
                 tracing::warn!("Failed to reload PHP {version} after renaming its pool: {e}");
             }
@@ -3048,5 +3058,14 @@ mod rename_pool_tests {
         let renamed = rename_pool_names(config, "a.test", "b.test");
         assert!(renamed.starts_with("[b_test]\nlisten = /run/php/php8.4-fpm-b_test.sock\n"));
         assert!(renamed.contains("-fpm-aa_test.sock"));
+
+        // RPM family, system and Remi: both end in /run/php-fpm/<pool>.sock.
+        let rpm = "fastcgi_pass unix:/run/php-fpm/a_test.sock;\n\
+                   fastcgi_pass unix:/var/opt/remi/php83/run/php-fpm/a_test.sock;\n\
+                   fastcgi_pass unix:/run/php-fpm/www.sock;\n";
+        let renamed = rename_pool_names(rpm, "a.test", "b.test");
+        assert!(renamed.contains("unix:/run/php-fpm/b_test.sock;"));
+        assert!(renamed.contains("php83/run/php-fpm/b_test.sock;"));
+        assert!(renamed.contains("unix:/run/php-fpm/www.sock;"));
     }
 }

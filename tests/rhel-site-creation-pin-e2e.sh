@@ -175,18 +175,18 @@ echo "§3 a resolved RHEL socket naturally skips the Debian-only per-site pool"
 POOL_BLOCK=$(awk '/let mut per_site_socket: Option<String> = None;/,/if let Some\(sock\) = per_site_socket \{/' <<< "$SRC_NGINX_ROUTE")
 readable "the per-site pool block" "$POOL_BLOCK"
 
-if hasE "$POOL_BLOCK" 'strip_prefix\("unix:/run/php/php"\)'; then
-  ok "the per-site pool block only activates on a Debian-shaped resolved socket"
+if has "$POOL_BLOCK" 'Ok(None) => {}'; then
+  ok "a site given no pool of its own stays on the shared socket"
 else
-  bad "the per-site pool block's guard changed — verify it still excludes RHEL's resolved socket"
+  bad "the per-site pool block no longer leaves a poolless site on the shared socket"
 fi
 
-WRITE_POOL=$(fnbody "$SRC_NGINX_SVC" 'pub fn write_php_pool_config')
+WRITE_POOL=$(fnbody "$SRC_NGINX_SVC" 'pub async fn write_php_pool_config')
 readable "write_php_pool_config" "$WRITE_POOL"
-if has "$WRITE_POOL" 'return Ok(());'; then
-  ok "write_php_pool_config no-ops rather than erroring when the Debian pool.d tree is absent"
+if has "$WRITE_POOL" 'if layout.family != Family::Debian && pool_owner.is_none()'; then
+  ok "on the RHEL family only a site with its own account gets a pool"
 else
-  bad "write_php_pool_config no longer degrades gracefully on a missing pool.d tree"
+  bad "write_php_pool_config no longer limits RHEL pools to sites with their own account"
 fi
 
 echo

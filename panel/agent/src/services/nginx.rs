@@ -774,7 +774,7 @@ fn is_safe_php_socket(socket: &str) -> bool {
 /// The PHP version named by the panel's wire form of a socket,
 /// `unix:/run/php/php{version}-fpm.sock`. `None` for any other shape, a
 /// per-site pool socket included.
-fn wire_php_version(socket: &str) -> Option<&str> {
+pub fn wire_php_version(socket: &str) -> Option<&str> {
     let version = socket
         .strip_prefix("unix:/run/php/php")?
         .strip_suffix("-fpm.sock")?;
@@ -810,9 +810,11 @@ pub async fn live_php_socket(domain: &str, wire: Option<&str>) -> Option<String>
     let Some(version) = wire_php_version(wire) else {
         return Some(wire.to_string());
     };
-    let pool = format!("/run/php/php{version}-fpm-{}.sock", domain.replace('.', "_"));
-    if std::path::Path::new(&pool).exists() {
-        return Some(format!("unix:{pool}"));
+    if let Some(layout) = crate::services::fpm_pools::layout(version).await {
+        let pool = layout.socket_path(domain);
+        if std::path::Path::new(&pool).exists() {
+            return Some(format!("unix:{pool}"));
+        }
     }
     match crate::services::pkg::resolve_php_fpm_socket(version).await {
         Some(real) => Some(format!("unix:{real}")),
@@ -1147,29 +1149,29 @@ pub fn render_site_config(
     }
 }
 
-/// Write a per-site PHP-FPM pool config with resource limits.
+/// Write a per-site PHP-FPM pool config with resource limits, and answer with
+/// the socket it will listen on.
 ///
-/// Debian-shaped layout only (`/etc/php/{version}/fpm/pool.d`) — the RHEL
-/// family has no per-version pool directory to write into (one `php-fpm`
-/// package serves whichever stream is active), so this never runs there in
-/// practice: `nginx.rs::put_site()` only calls it for a socket path that
-/// resolved to the Debian shape in the first place. If that ever changes,
-/// this early return keeps a RHEL call a no-op (degrading to the shared
-/// pool) rather than an error.
-pub fn write_php_pool_config(
+/// `None` means this site gets no pool of its own here: no PHP of that version,
+/// or a RHEL-family host and a site that runs as the shared web user (see
+/// [`crate::services::fpm_pools`]).
+pub async fn write_php_pool_config(
     domain: &str,
     php_version: &str,
     memory_mb: u32,
     max_workers: u32,
     pool_owner: Option<(&str, &str)>,
-) -> Result<(), String> {
-    let pool_dir = format!("/etc/php/{php_version}/fpm/pool.d");
-    if !std::path::Path::new(&pool_dir).exists() {
-        return Ok(()); // Debian pool.d tree absent (RHEL, or PHP not installed) — skip silently
+) -> Result<Option<String>, String> {
+    use crate::services::fpm_pools::{self, Family};
+    let Some(layout) = fpm_pools::layout(php_version).await else {
+        return Ok(None);
+    };
+    if layout.family != Family::Debian && pool_owner.is_none() {
+        return Ok(None);
     }
 
-    // Sanitize domain for use as pool name (replace dots with underscores)
-    let pool_name = domain.replace('.', "_");
+    let pool_name = fpm_pools::pool_name(domain);
+    let socket = layout.socket_path(domain);
 
     // SFTP-enabled sites own their content under their own uid/gid (see
     // `services::sftp_accounts`), so the pool that reads/writes it must run as
@@ -1186,7 +1188,7 @@ pub fn write_php_pool_config(
         r#"[{pool_name}]
 user = {user}
 group = {group}
-listen = /run/php/php{php_version}-fpm-{pool_name}.sock
+listen = {socket}
 listen.owner = {listen_owner}
 listen.group = {listen_group}
 listen.mode = 0660
@@ -1202,17 +1204,24 @@ php_admin_value[memory_limit] = {memory_mb}M
 php_admin_value[upload_max_filesize] = 64M
 php_admin_value[post_max_size] = 64M
 php_admin_value[max_execution_time] = 300
-"#,
+{sessions}"#,
         start = std::cmp::min(2, max_workers),
         spare = std::cmp::min(3, max_workers),
+        sessions = if layout.family == Family::Debian {
+            String::new()
+        } else {
+            fpm_pools::session_lines(user)
+        },
     );
 
-    let pool_path = format!("{pool_dir}/{pool_name}.conf");
-    std::fs::write(&pool_path, &config)
-        .map_err(|e| format!("Failed to write FPM pool config: {e}"))?;
+    if layout.family != Family::Debian {
+        fpm_pools::create_state_dirs(user, group).await?;
+    }
+    let pool_path = layout.config_path(domain);
+    fpm_pools::write(&pool_path, &config).await?;
 
     tracing::info!("PHP-FPM pool config written: {pool_path} (user={user}, workers={max_workers}, memory={memory_mb}M)");
-    Ok(())
+    Ok(Some(socket))
 }
 
 /// A pool written before the socket was split from the workers' user, rewritten

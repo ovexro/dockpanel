@@ -18,6 +18,7 @@ pub mod docker_apps;
 pub mod encryption;
 pub mod env_exec;
 pub mod files;
+pub mod fpm_pools;
 pub mod firewall;
 pub mod git_build;
 pub mod image_optimize;

@@ -376,13 +376,18 @@ fn pin_under(base: &Path, path: &Path) -> std::io::Result<PinnedDir> {
 /// Let PHP write a new site's document root where it is not `www-data` (the RHEL
 /// family). Only that folder, never the site root, and never through a link: the
 /// site's owner can put one in its place.
+///
+/// It goes to whoever the site's PHP runs as: the site's own account when it has
+/// one. This runs on every vhost write, so naming the web user here took the
+/// folder away from an SFTP account the moment it was enabled.
 pub fn hand_docroot_to_php(docroot: &str) -> std::io::Result<()> {
     if crate::safe_cmd::web_user_name() == "www-data" {
         return Ok(());
     }
     let dir = pin_under(Path::new(WEBROOT), Path::new(docroot))?;
-    let (uid, gid) = crate::services::files::web_user()
-        .ok_or_else(|| std::io::Error::other("no web user"))?;
+    let (uid, gid) = crate::services::site_user::of_path(Path::new(docroot))
+        .ok_or_else(|| std::io::Error::other("no web user"))?
+        .ids();
     std::os::unix::fs::chown(dir.proc_path(), Some(uid), Some(gid))
 }
 

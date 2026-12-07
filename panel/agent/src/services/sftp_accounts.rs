@@ -16,6 +16,7 @@
 //! `/etc/passwd`/`shadow`/`group` sit outside the agent's own `ReadWritePaths`.
 
 use crate::safe_cmd::{safe_command, safe_command_unsandboxed};
+use crate::services::fpm_pools;
 use sha_crypt::{PasswordHasher, ShaCrypt};
 
 /// The shared secondary group every per-site SFTP user is a member of.
@@ -160,8 +161,10 @@ async fn set_home(uid: i32, home: &str) -> Result<(), String> {
     let username = sftp_username(uid);
     let runs_as_account = format!("user = {username}");
     let mut paused: Vec<(&str, std::path::PathBuf, String)> = Vec::new();
-    for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
-        let Ok(pools) = std::fs::read_dir(format!("/etc/php/{version}/fpm/pool.d")) else {
+    let layouts = fpm_pools::layouts().await;
+    for layout in &layouts {
+        let version = layout.version.as_str();
+        let Ok(pools) = std::fs::read_dir(&layout.dir) else {
             continue;
         };
         for pool in pools.flatten() {
@@ -169,7 +172,9 @@ async fn set_home(uid: i32, home: &str) -> Result<(), String> {
             let Ok(config) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if config.lines().any(|l| l == runs_as_account) && std::fs::remove_file(&path).is_ok() {
+            if config.lines().any(|l| l == runs_as_account)
+                && fpm_pools::remove(&path.to_string_lossy()).await.is_ok()
+            {
                 paused.push((version, path, config));
             }
         }
@@ -198,7 +203,7 @@ async fn set_home(uid: i32, home: &str) -> Result<(), String> {
         .await;
 
     for (version, path, config) in &paused {
-        if let Err(e) = std::fs::write(path, config) {
+        if let Err(e) = fpm_pools::write(&path.to_string_lossy(), config).await {
             tracing::error!("Could not restore PHP-FPM pool {}: {e}", path.display());
         }
         if let Err(e) = crate::services::nginx::reload_php_fpm(version).await {
@@ -326,6 +331,7 @@ pub async fn heal_web_owned_files() {
         return;
     };
     let web = crate::services::host_env::php_site_owner().0;
+    let layouts = fpm_pools::layouts().await;
     for marker in markers.flatten() {
         let Ok(content) = std::fs::read_to_string(marker.path()) else {
             continue;
@@ -336,9 +342,9 @@ pub async fn heal_web_owned_files() {
         let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
             continue;
         };
-        let has_own_pool = ["8.1", "8.2", "8.3", "8.4", "8.5"].iter().any(|version| {
-            let pool = format!("/etc/php/{version}/fpm/pool.d/{}.conf", domain.replace('.', "_"));
-            std::fs::read_to_string(pool).is_ok_and(|p| pool_runs_as(&p, &user.name))
+        let has_own_pool = layouts.iter().any(|layout| {
+            std::fs::read_to_string(layout.config_path(domain))
+                .is_ok_and(|p| pool_runs_as(&p, &user.name))
         });
         let site_dir = format!("/var/www/{domain}");
         if !has_own_pool || !std::path::Path::new(&site_dir).is_dir() {
@@ -358,6 +364,28 @@ pub async fn heal_web_owned_files() {
             Err(e) => tracing::warn!("Could not run chown for {domain}: {e}"),
         }
     }
+}
+
+/// `-M` because the jail is built below, root-owned. Without it a host with
+/// `CREATE_HOME yes` (RHEL family) has `useradd` make the home itself, which
+/// SELinux denies for `useradd_t` under `/var`, failing the whole enable.
+fn useradd_args(uid: i32, groupname: &str, jail: &str, username: &str) -> Vec<String> {
+    [
+        "-M",
+        "-u",
+        &uid.to_string(),
+        "-g",
+        groupname,
+        "-G",
+        SFTP_GROUP,
+        "-d",
+        jail,
+        "-s",
+        "/usr/sbin/nologin",
+        username,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// Provision the SFTP account for `domain`: shared group (once), per-site
@@ -396,19 +424,7 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
 
     let jail = jail_root(domain);
     let out = safe_command_unsandboxed("useradd", &[])
-        .args([
-            "-u",
-            &uid.to_string(),
-            "-g",
-            &groupname,
-            "-G",
-            SFTP_GROUP,
-            "-d",
-            &jail,
-            "-s",
-            "/usr/sbin/nologin",
-            &username,
-        ])
+        .args(useradd_args(uid, &groupname, &jail, &username))
         .output()
         .await
         .map_err(|e| format!("useradd failed to run: {e}"))?;
@@ -584,10 +600,11 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     // Only a pool of THIS account. `disable` has already rewritten the pool for
     // the web user by the time this runs; removing that one left the vhost
     // pointing at a socket nobody served (502).
-    for version in ["8.1", "8.2", "8.3", "8.4", "8.5"] {
-        let pool_path = format!("/etc/php/{version}/fpm/pool.d/{}.conf", domain.replace('.', "_"));
+    for layout in fpm_pools::layouts().await {
+        let version = layout.version.as_str();
+        let pool_path = layout.config_path(domain);
         if std::fs::read_to_string(&pool_path).is_ok_and(|pool| pool_runs_as(&pool, &username)) {
-            if let Err(e) = std::fs::remove_file(&pool_path) {
+            if let Err(e) = fpm_pools::remove(&pool_path).await {
                 tracing::warn!("Failed to remove PHP-FPM pool {pool_path} before SFTP teardown: {e}");
             }
             if let Err(e) = crate::services::nginx::reload_php_fpm(version).await {
@@ -637,6 +654,7 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
         Ok(_) => {}
     }
     let _ = std::fs::remove_file(owner_marker_path(uid));
+    fpm_pools::remove_state_dirs(&username).await;
 
     if last_sftp_site {
         let _ = std::fs::remove_file(SSHD_DROPIN);
@@ -837,5 +855,13 @@ mod tests {
         assert!(pool_runs_as("[a]\nuser = sftp30001\ngroup = sftpg30001\n", "sftp30001"));
         assert!(!pool_runs_as("[a]\nuser = www-data\nlisten.owner = www-data\n", "sftp30001"));
         assert!(!pool_runs_as("[a]\nuser = sftp300010\n", "sftp30001"));
+    }
+
+    #[test]
+    fn useradd_never_creates_the_home() {
+        let args = super::useradd_args(30001, "sftpg30001", "/var/dockpanel-sftp/example.com", "sftp30001");
+        assert!(args.contains(&"-M".to_string()), "{args:?}");
+        assert!(!args.contains(&"-m".to_string()), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("sftp30001"));
     }
 }
