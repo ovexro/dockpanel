@@ -167,7 +167,7 @@ export default function Landing() {
       <Band>
         <div className="pt-9 text-center lg:pt-16">
           <div className="mx-auto max-w-3xl">
-            <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.025em] sm:text-[3.5rem] lg:text-[4rem]">
+            <h1 className="text-[2.25rem] font-black leading-[1.03] tracking-[-0.015em] sm:text-[3.5rem] lg:text-[4rem]">
               Run your server.<br />Not a stack of panels.
             </h1>
             <p className="mx-auto mt-5 max-w-xl text-lg leading-relaxed sm:text-xl">

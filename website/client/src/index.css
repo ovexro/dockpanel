@@ -4,9 +4,8 @@
    A workshop manual: cool paper, black rules, one green. The product's own
    UI is dark, so on a light page every screenshot reads as the exhibit.
 
-   Sofia Sans Semi Condensed (narrow, like the panel's own screens) sets the
-   headings, Atkinson Hyperlegible Next the prose, Red Hat Mono anything you
-   would type. All three are OFL and bundled (see main.tsx).               */
+   Atkinson Hyperlegible Next sets headings and prose, Red Hat Mono anything
+   you would type. Both are OFL and bundled (see main.tsx).               */
 @theme {
   --color-paper: #f3f5f1;
   --color-card: #ffffff;
@@ -19,7 +18,7 @@
   --color-green-deep: #094e2c;
 
   --font-sans: 'Atkinson Hyperlegible Next', system-ui, sans-serif;
-  --font-display: 'Sofia Sans Semi Condensed', system-ui, sans-serif;
+  --font-display: 'Atkinson Hyperlegible Next', system-ui, sans-serif;
   --font-mono: 'Red Hat Mono', ui-monospace, monospace;
 }
 

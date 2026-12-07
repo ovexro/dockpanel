@@ -14,7 +14,6 @@
   "dependencies": {
     "@fontsource/atkinson-hyperlegible-next": "^5.3.1",
     "@fontsource/red-hat-mono": "^5.3.1",
-    "@fontsource/sofia-sans-semi-condensed": "^5.3.1",
     "lucide-react": "^0.577.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
