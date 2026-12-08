@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.253.0]
+
 ### Fixed — the WAF could not be enabled on Ubuntu and Debian (#204)
 
 - Enabling the WAF on a site failed with `/etc/modsecurity/crs/rules/*.conf: Not able to open file`. The distribution's own rule package was mistaken for DockPanel's download, so the rules were never fetched. They now go to `/etc/modsecurity/dockpanel-crs`. **If you hit this:** update, then enable the WAF on the site again.
