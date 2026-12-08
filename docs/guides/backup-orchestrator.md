@@ -7,7 +7,7 @@ The Backup Orchestrator provides centralized backup management for all databases
 Unlike per-site backups (see [Backups](backups.md)), the Backup Orchestrator works at the infrastructure level:
 
 - **Database backups**: Any PostgreSQL, MySQL/MariaDB, or MongoDB container
-- **Volume backups**: Any Docker named volume
+- **Volume backups**: The Docker volumes of your apps and stacks
 - **Policies**: Automated schedules with retention rules
 - **Encryption**: Optional AES-256 encryption at rest, for **database dumps only**
 - **Verification**: Automated restore tests to confirm backup integrity
@@ -71,13 +71,16 @@ The restore replaces the database contents. Encrypted backups are decrypted auto
 
 ## Volume Backups
 
+A policy with **Volumes** ticked backs up every Docker volume mounted by an app
+or stack on its server. A volume shared by several containers is taken once.
+
+> **Template app data is not included.** Apps deployed from a template keep
+> their data in host folders under `/var/lib/dockpanel/apps/`, not in Docker
+> volumes, and no policy backs those folders up. Back them up yourself.
+
 ### Create a Volume Backup
 
-1. Go to **Backup Orchestrator** > **Volume Backups**
-2. Select the container and volume
-3. Click **Create Backup**
-
-**From the CLI:**
+Use a policy, or take a single one from the CLI:
 
 ```bash
 dockpanel backup vol-create my_app_data my-app-container

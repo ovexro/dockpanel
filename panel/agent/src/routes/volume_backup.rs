@@ -5,8 +5,9 @@ use axum::{
     Json, Router,
 };
 
-use super::{is_valid_name, AppState};
-use crate::services::{backups::BackupInfo, volume_backup};
+use super::AppState;
+use crate::services::volume_backup::{self, is_valid_docker_name};
+use crate::services::backups::BackupInfo;
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -28,10 +29,10 @@ async fn create(
         return Err(err(StatusCode::BAD_REQUEST, "volume_name and container_name required"));
     }
     // Validate names to prevent injection / path traversal
-    if !is_valid_name(&req.volume_name) {
+    if !is_valid_docker_name(&req.volume_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid volume name"));
     }
-    if !is_valid_name(&req.container_name) {
+    if !is_valid_docker_name(&req.container_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid container name"));
     }
 
@@ -45,7 +46,7 @@ async fn create(
 async fn list(
     Path(container_name): Path<String>,
 ) -> Result<Json<Vec<BackupInfo>>, ApiErr> {
-    if !is_valid_name(&container_name) {
+    if !is_valid_docker_name(&container_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid container name"));
     }
     let list = volume_backup::list_volume_backups(&container_name)
@@ -63,10 +64,10 @@ async fn restore(
     Path((container_name, filename)): Path<(String, String)>,
     Json(req): Json<VolumeRestoreRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    if !is_valid_name(&container_name) {
+    if !is_valid_docker_name(&container_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid container name"));
     }
-    if !is_valid_name(&req.volume_name) {
+    if !is_valid_docker_name(&req.volume_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid volume name"));
     }
     volume_backup::restore_volume(&req.volume_name, &container_name, &filename)
@@ -93,7 +94,7 @@ async fn restore(
 async fn remove(
     Path((container_name, filename)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    if !is_valid_name(&container_name) {
+    if !is_valid_docker_name(&container_name) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid container name"));
     }
     volume_backup::delete_volume_backup(&container_name, &filename)

@@ -298,6 +298,9 @@ async fn main() {
     // absent, unmanaged by DockPanel, or already has 465/submissions enabled.
     tokio::spawn(routes::mail::heal_postfix_submissions());
 
+    // Earlier versions pointed PHP `mail()` at a relay it could not use (#193).
+    tokio::spawn(services::smtp::remove_php_sendmail_override());
+
     // Give nginx back its way into SFTP sites' PHP-FPM pools. No-op without one.
     // One after the other: both rewrite SFTP sites' pools.
     tokio::spawn(async {

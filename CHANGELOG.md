@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — saving the SMTP notification settings removed the mail server (#193)
+
+Update before you save SMTP settings on a server that runs DockPanel's mail server.
+
+- On Debian and Ubuntu, saving them installed `msmtp-mta`, which made apt **uninstall Postfix**. Only `msmtp` is installed now.
+- **If this happened to you:** after updating, open **Mail** and click **Install** again. This puts Postfix back; your mail domains and mailboxes are kept.
+- PHP `mail()` was also broken on any server where SMTP settings had been saved: the setting written for it never worked. It is removed on update, so PHP uses the server's own mail again. The SMTP settings are for the panel's own emails.
+
+### Fixed — scheduled backup policies never backed up volumes (#192)
+
+- A policy with **Volumes** ticked made no volume backups and still reported success. It now backs up the Docker volumes of your apps and stacks, and a failure to list them raises the usual alert. Remote servers need their agent updated.
+- Volumes with a dot in the name or a long name are accepted, and a volume backup may run for up to 10 minutes instead of failing after 60 seconds.
+- Retention now counts per container name, so updating an app no longer leaves the old container's archives behind.
+- Not covered: apps deployed from a template keep their data in host folders, which no policy backs up. The policy form and the guide now say so.
+
 ### Fixed — SFTP on the RHEL family (AlmaLinux, Rocky)
 
 - **Enabling SFTP failed** with "Operation failed": `useradd` tried to create the account's home itself and SELinux refused it. Each failed attempt also left an unused `sftpNNNNN` account behind. Those accounts have no password and cannot log in; remove them with `userdel` if you want them gone.

@@ -271,12 +271,12 @@ echo
 echo "── §4 Bug #20: Cross-distro msmtp SMTP relay (services/smtp.rs) ──"
 
 if ! detect_apt_only_msmtp "$SMTP_CODE" \
-   && has "$SMTP_CODE" 'pkg::install' \
-   && has "$SMTP_CODE" 'PkgMgr::Dpkg' \
-   && has "$SMTP_CODE" 'PkgMgr::Rpm'; then
-  ok "ensure_msmtp routes Dpkg and Rpm msmtp installs through serialized pkg::install"
+   && has "$SMTP_CODE" 'pkg::install(RELAY_PACKAGES)' \
+   && has "$SMTP_CODE" 'const RELAY_PACKAGES: &[&str] = &["msmtp"];' \
+   && ! has "$SMTP_CODE" '"msmtp-mta"'; then
+  ok "ensure_msmtp installs msmtp alone (never msmtp-mta) through serialized pkg::install"
 else
-  bad "ensure_msmtp regressed or bypassed serialized pkg::install"
+  bad "ensure_msmtp bypasses pkg::install or pulls msmtp-mta, which removes Postfix (GH #193)"
 fi
 
 if ! detect_hardcoded_ca_bundle "$SMTP_CODE" && has "$SMTP_CODE" 'host_env::detect_ca_bundle()'; then
@@ -285,11 +285,12 @@ else
   bad "smtp::configure hardcodes Debian CA bundle or does not call host_env::detect_ca_bundle()"
 fi
 
-if has "$SMTP_CODE" 'host_env::write_php_ini_dropin("99-msmtp.ini"' \
+if has "$SMTP_CODE" 'host_env::remove_php_ini_dropin(' \
+   && ! has "$SMTP_CODE" 'write_php_ini_dropin' \
    && ! has "$SMTP_CODE" '/etc/php/mods-available'; then
-  ok "smtp::configure writes 99-msmtp.ini via host_env::write_php_ini_dropin"
+  ok "smtp removes the old PHP sendmail override from every PHP and never writes one"
 else
-  bad "smtp::configure regressed to Debian-only /etc/php/mods-available writes"
+  bad "smtp points PHP mail() at the relay again, which PHP cannot read (GH #193)"
 fi
 
 if has "$SMTP_CODE" 'host_env::web_log_group()' && ! has "$SMTP_CODE" '"root:www-data"'; then

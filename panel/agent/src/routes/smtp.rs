@@ -32,7 +32,7 @@ pub struct TestRequest {
     pub from_name: Option<String>,
 }
 
-/// POST /smtp/configure — Write msmtp config and PHP sendmail path.
+/// POST /smtp/configure — Write the msmtp relay config.
 async fn configure(
     Json(body): Json<ConfigureRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {

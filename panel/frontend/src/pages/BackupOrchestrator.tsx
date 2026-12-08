@@ -1530,6 +1530,12 @@ function PoliciesTab({
               End-to-end restore probe of latest db + volume backup. Site backups not yet covered.
             </span>
           </div>
+          {form.backup_volumes && (
+            <p className="text-[11px] text-dark-300 font-mono">
+              Volumes means Docker volumes, such as those of your stacks. Apps deployed from a template keep their
+              data in host folders, which this policy does not back up.
+            </p>
+          )}
           {form.encrypt && (form.backup_sites || form.backup_volumes) && (
             <p className="text-[11px] text-warn-400 font-mono">
               Encryption covers database dumps only. This policy also backs up{" "}

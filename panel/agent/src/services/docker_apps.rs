@@ -830,8 +830,20 @@ pub struct DeployedApp {
     pub health: Option<String>,
     pub image: Option<String>,
     pub volumes: Vec<String>,
+    /// Docker volumes this container mounts, by name. The backup policy executor
+    /// reads this; host folders bound into the container are not in it.
+    pub named_volumes: Vec<String>,
     pub stack_id: Option<String>,
     pub user_id: Option<String>,
+}
+
+/// The names of the Docker volumes among a container's mounts.
+fn named_volumes_of(mounts: &[bollard::models::MountPoint]) -> Vec<String> {
+    mounts
+        .iter()
+        .filter(|m| m.typ == Some(bollard::models::MountPointTypeEnum::VOLUME))
+        .filter_map(|m| m.name.clone())
+        .collect()
 }
 
 // 79 of these entries pinned `:latest` — a deploy from the catalogue is not
@@ -4380,6 +4392,8 @@ pub async fn list_deployed_apps() -> Result<Vec<DeployedApp>, String> {
                 })
                 .unwrap_or_default();
 
+            let named_volumes = named_volumes_of(c.mounts.as_deref().unwrap_or_default());
+
             // Extract health from human-readable status string (e.g., "Up 2 hours (healthy)")
             let health = c.status.as_deref().and_then(|s| {
                 if s.contains("(healthy)") {
@@ -4412,6 +4426,7 @@ pub async fn list_deployed_apps() -> Result<Vec<DeployedApp>, String> {
                 health,
                 image,
                 volumes,
+                named_volumes,
                 stack_id,
                 user_id,
             })

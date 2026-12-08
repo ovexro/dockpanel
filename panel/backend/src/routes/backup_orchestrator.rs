@@ -1281,7 +1281,7 @@ pub async fn create_volume_backup(
         "container_name": req.container_name,
     });
 
-    let result = agent.post("/volume-backups/create", Some(body)).await
+    let result = agent.post_long("/volume-backups/create", Some(body), crate::services::backup_policy_executor::VOLUME_BACKUP_TIMEOUT_SECS).await
         .map_err(|e| agent_error("Volume backup", e))?;
 
     let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();

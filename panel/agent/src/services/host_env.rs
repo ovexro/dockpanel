@@ -633,6 +633,43 @@ fn php_ini_dropin_argv(filename: &str, content: &str) -> Option<(Vec<String>, us
     Some((argv, count))
 }
 
+/// The drop-ins named `filename` that hold exactly `content`.
+fn php_ini_dropins_matching(root: &Path, filename: &str, content: &str) -> Vec<PathBuf> {
+    discover_php_ini_dirs_from(root)
+        .into_iter()
+        .map(|dir| dir.join(filename))
+        .filter(|path| std::fs::read_to_string(path).is_ok_and(|c| c == content))
+        .collect()
+}
+
+/// Remove the drop-in `filename` from every PHP ini directory where it still
+/// holds exactly `content`. Returns how many were removed.
+pub async fn remove_php_ini_dropin(filename: &str, content: &str) -> usize {
+    if !is_valid_ini_filename(filename) {
+        return 0;
+    }
+    let paths = php_ini_dropins_matching(Path::new("/"), filename, content);
+    if paths.is_empty() {
+        return 0;
+    }
+    let mut cmd = safe_command_unsandboxed("rm", &[]);
+    cmd.args(["-f", "--"]).args(&paths);
+    match cmd.output().await {
+        Ok(o) if o.status.success() => paths.len(),
+        Ok(o) => {
+            tracing::warn!(
+                "Failed to remove PHP ini drop-in {filename}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            0
+        }
+        Err(e) => {
+            tracing::warn!("Failed to run rm for PHP ini drop-in {filename}: {e}");
+            0
+        }
+    }
+}
+
 fn log_php_ini_write_result(
     filename: &str,
     count: usize,
@@ -891,5 +928,25 @@ mod tree_handover_tests {
     fn a_missing_directory_is_an_empty_plan() {
         let (kids, has_git) = tree_handover_plan(std::path::Path::new("/nonexistent/dockpanel-x"));
         assert!(kids.is_empty() && !has_git);
+    }
+}
+
+#[cfg(test)]
+mod dropin_removal_tests {
+    use super::php_ini_dropins_matching;
+
+    #[test]
+    fn only_an_untouched_dropin_is_selected_for_removal() {
+        let root = std::env::temp_dir().join(format!("dockpanel-dropin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (version, content) in [("8.2", "ours\n"), ("8.3", "ours\n; edited by hand\n")] {
+            let sapi = root.join(format!("etc/php/{version}/fpm"));
+            std::fs::create_dir_all(sapi.join("conf.d")).unwrap();
+            std::fs::write(sapi.join("php.ini"), "").unwrap();
+            std::fs::write(sapi.join("conf.d/99-x.ini"), content).unwrap();
+        }
+        let found = php_ini_dropins_matching(&root, "99-x.ini", "ours\n");
+        assert_eq!(found, vec![root.join("etc/php/8.2/fpm/conf.d/99-x.ini")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

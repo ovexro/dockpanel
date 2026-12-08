@@ -651,6 +651,7 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
                  local server id is not yet known (setup incomplete).",
                 policy.name
             );
+            failures += 1;
             break 'vol;
         };
         let agent = match agents.for_server(vol_server_id).await {
@@ -666,88 +667,75 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
             }
         };
         let agent = &agent;
-        // Get Docker containers with volumes
-        match agent.get("/apps").await {
-            Ok(apps) => {
-                if let Some(apps) = apps.as_array() {
-                    for app in apps {
-                        let container_name = app.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let container_id = app.get("container_id").and_then(|v| v.as_str()).unwrap_or("");
+        // Every Docker volume a managed container mounts, each one once.
+        match agent.get("/apps").await.map_err(|e| e.to_string()).and_then(|apps| volume_targets(&apps)) {
+            Ok(targets) => {
+                for target in &targets {
+                    let container_id = target.container_id.as_str();
+                    let container_name = target.container_name.as_str();
+                    let vol_name = target.volume_name.as_str();
 
-                        if container_name.is_empty() { continue; }
+                    let body = serde_json::json!({
+                        "volume_name": vol_name,
+                        "container_name": container_name,
+                    });
 
-                        // Get volumes for this container
-                        if let Ok(vol_resp) = agent.get(&format!("/apps/{container_id}/volumes")).await {
-                            if let Some(volumes) = vol_resp.as_array() {
-                                for vol in volumes {
-                                    let vol_name = vol.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                    if vol_name.is_empty() { continue; }
+                    let mut result = agent.post_long("/volume-backups/create", Some(body.clone()), VOLUME_BACKUP_TIMEOUT_SECS).await;
+                    // Retry once on failure
+                    if result.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        result = agent.post_long("/volume-backups/create", Some(body), VOLUME_BACKUP_TIMEOUT_SECS).await;
+                    }
+                    match result {
+                        Ok(resp) => {
+                            let filename = resp.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let size_bytes = resp.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
 
-                                    let body = serde_json::json!({
-                                        "volume_name": vol_name,
-                                        "container_name": container_name,
-                                    });
+                            let sha256_hash = resp.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let previous_hash: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+                                "SELECT sha256_hash FROM volume_backups WHERE container_id = $1 AND volume_name = $2 ORDER BY created_at DESC LIMIT 1"
+                            ).bind(container_id).bind(vol_name).fetch_optional(db).await.unwrap_or(None).flatten();
 
-                                    let mut result = agent.post("/volume-backups/create", Some(body.clone())).await;
-                                    // Retry once on failure
-                                    if result.is_err() {
-                                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                        result = agent.post("/volume-backups/create", Some(body)).await;
-                                    }
-                                    match result {
-                                        Ok(resp) => {
-                                            let filename = resp.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            let size_bytes = resp.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
+                            let mut uploaded = false;
+                            if let (Some(dest), false) = (&destination, destination_down) {
+                                // `volume_backup::backup_dir` nests per container:
+                                // /var/backups/dockpanel/volumes/<container>/<filename>.
+                                let filepath = format!("/var/backups/dockpanel/volumes/{container_name}/{filename}");
+                                uploaded = upload_to_destination(agent, dest, &filepath, &format!("volume {vol_name}")).await;
+                                if !uploaded {
+                                    upload_failures += 1;
+                                    destination_down = true;
+                                }
+                            } else if destination.is_some() {
+                                upload_failures += 1;
+                            }
 
-                                            let sha256_hash = resp.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            let previous_hash: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-                                                "SELECT sha256_hash FROM volume_backups WHERE container_id = $1 AND volume_name = $2 ORDER BY created_at DESC LIMIT 1"
-                                            ).bind(container_id).bind(vol_name).fetch_optional(db).await.unwrap_or(None).flatten();
-
-                                            let mut uploaded = false;
-                                            if let (Some(dest), false) = (&destination, destination_down) {
-                                                // `volume_backup::backup_dir` nests per container:
-                                                // /var/backups/dockpanel/volumes/<container>/<filename>.
-                                                let filepath = format!("/var/backups/dockpanel/volumes/{container_name}/{filename}");
-                                                uploaded = upload_to_destination(agent, dest, &filepath, &format!("volume {vol_name}")).await;
-                                                if !uploaded {
-                                                    upload_failures += 1;
-                                                    destination_down = true;
-                                                }
-                                            } else if destination.is_some() {
-                                                upload_failures += 1;
-                                            }
-
-                                            match sqlx::query(
-                                                "INSERT INTO volume_backups (container_id, container_name, server_id, volume_name, filename, size_bytes, policy_id, destination_id, uploaded, sha256_hash, previous_hash, chain_valid) \
-                                                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE)"
-                                            )
-                                            .bind(container_id).bind(container_name).bind(vol_server_id)
-                                            .bind(vol_name).bind(&filename).bind(size_bytes).bind(policy.id)
-                                            .bind(destination.as_ref().map(|d| d.id)).bind(uploaded)
-                                            .bind(if sha256_hash.is_empty() { None } else { Some(&sha256_hash) })
-                                            .bind(previous_hash.as_deref())
-                                            .execute(db).await {
-                                                Ok(_) => successes += 1,
-                                                Err(e) => {
-                                                    tracing::error!("Policy '{}': volume backup for {container_name}/{vol_name} was created but could not be recorded: {e}", policy.name);
-                                                    failures += 1;
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::error!("Policy '{}': volume backup failed for {container_name}/{vol_name} (after retry): {e}", policy.name);
-                                            failures += 1;
-                                        }
-                                    }
+                            match sqlx::query(
+                                "INSERT INTO volume_backups (container_id, container_name, server_id, volume_name, filename, size_bytes, policy_id, destination_id, uploaded, sha256_hash, previous_hash, chain_valid) \
+                                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE)"
+                            )
+                            .bind(container_id).bind(container_name).bind(vol_server_id)
+                            .bind(vol_name).bind(&filename).bind(size_bytes).bind(policy.id)
+                            .bind(destination.as_ref().map(|d| d.id)).bind(uploaded)
+                            .bind(if sha256_hash.is_empty() { None } else { Some(&sha256_hash) })
+                            .bind(previous_hash.as_deref())
+                            .execute(db).await {
+                                Ok(_) => successes += 1,
+                                Err(e) => {
+                                    tracing::error!("Policy '{}': volume backup for {container_name}/{vol_name} was created but could not be recorded: {e}", policy.name);
+                                    failures += 1;
                                 }
                             }
+                        }
+                        Err(e) => {
+                            tracing::error!("Policy '{}': volume backup failed for {container_name}/{vol_name} (after retry): {e}", policy.name);
+                            failures += 1;
                         }
                     }
                 }
             }
             Err(e) => {
-                tracing::error!("Policy '{}': failed to list Docker apps for volume backup: {e}", policy.name);
+                tracing::error!("Policy '{}': failed to list Docker volumes for backup: {e}", policy.name);
                 failures += 1;
             }
         }
@@ -887,6 +875,58 @@ fn field_matches(field: &&str, value: i32) -> bool {
     false
 }
 
+/// Longer than the agent's own 10-minute limit on one volume archive, so the
+/// agent's answer is what ends the wait.
+pub(crate) const VOLUME_BACKUP_TIMEOUT_SECS: u64 = 660;
+
+#[derive(Debug, PartialEq)]
+struct VolumeTarget {
+    container_id: String,
+    container_name: String,
+    volume_name: String,
+}
+
+/// The volumes to back up, read from the agent's `GET /apps`.
+///
+/// A volume shared by several containers is taken once, under the first
+/// container name, so its history stays in one place whatever order Docker
+/// lists them in. Anything unreadable is an error, never an empty list: the
+/// previous reader expected a shape the agent did not send, found nothing, and
+/// reported every run as a success (GH #192).
+fn volume_targets(apps: &serde_json::Value) -> Result<Vec<VolumeTarget>, String> {
+    let apps = apps.as_array().ok_or("the agent's app list is not a list")?;
+    let mut by_volume = std::collections::BTreeMap::<String, (String, String)>::new();
+    for app in apps {
+        let field = |key: &str| {
+            app.get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("an app in the agent's list has no {key}"))
+        };
+        let (name, id) = (field("name")?, field("container_id")?);
+        let volumes = app
+            .get("named_volumes")
+            .and_then(|v| v.as_array())
+            .ok_or("the agent does not report volume names; update the agent on that server")?;
+        for volume in volumes {
+            let volume = volume.as_str().ok_or("a volume name is not text")?;
+            let owner = (name.to_string(), id.to_string());
+            let entry = by_volume.entry(volume.to_string()).or_insert_with(|| owner.clone());
+            if owner.0 < entry.0 {
+                *entry = owner;
+            }
+        }
+    }
+    Ok(by_volume
+        .into_iter()
+        .map(|(volume_name, (container_name, container_id))| VolumeTarget {
+            container_id,
+            container_name,
+            volume_name,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,5 +1009,31 @@ mod tests {
         let jwt = "some-jwt-secret";
         let result = std::panic::catch_unwind(|| derive_backup_encryption_key_for_version(99, jwt));
         assert!(result.is_ok(), "an unrecognised version must not panic");
+    }
+
+    #[test]
+    fn volume_targets_reads_the_agent_app_list_and_takes_a_shared_volume_once() {
+        let apps = serde_json::json!([
+            {"name": "stack-worker", "container_id": "bbb", "named_volumes": ["s_data"]},
+            {"name": "stack-web", "container_id": "aaa", "named_volumes": ["s_data", "s_media"]},
+            {"name": "template-app", "container_id": "ccc", "named_volumes": []},
+        ]);
+        let got: Vec<(String, String)> = volume_targets(&apps)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.container_name, t.volume_name))
+            .collect();
+        assert_eq!(
+            got,
+            [("stack-web".into(), "s_data".into()), ("stack-web".into(), "s_media".into())]
+        );
+    }
+
+    #[test]
+    fn volume_targets_never_reads_an_unknown_shape_as_nothing_to_do() {
+        // GH #192: a shape mismatch used to end as zero backups and "success".
+        assert!(volume_targets(&serde_json::json!({"volumes": []})).is_err());
+        let old_agent = serde_json::json!([{"name": "web", "container_id": "aaa"}]);
+        assert!(volume_targets(&old_agent).unwrap_err().contains("update the agent"));
     }
 }

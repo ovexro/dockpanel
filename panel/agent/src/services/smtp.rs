@@ -52,6 +52,15 @@ async fn has_bin(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What the relay needs: the `msmtp` client, and nothing else.
+///
+/// NOT `msmtp-mta`. It declares `Conflicts: mail-transport-agent`, so on a Debian
+/// or Ubuntu host running Postfix, `apt-get install -y` resolved the conflict by
+/// REMOVING the mail server: saving the notification settings took ports 25, 465
+/// and 587 down (GH #193). All it adds is a `sendmail` link to msmtp, which reads
+/// `/etc/msmtprc`, a file this agent cannot write, so nothing here ever used it.
+const RELAY_PACKAGES: &[&str] = &["msmtp"];
+
 /// Install msmtp if not already present, routed through `services::pkg::install`
 /// so it acquires the agent's package-manager serialization lock and supports
 /// both Debian/Ubuntu (`apt-get`) and RHEL-family (`dnf`/`yum`) hosts.
@@ -60,17 +69,45 @@ async fn ensure_msmtp() -> Result<(), String> {
         return Ok(());
     }
     tracing::info!("Installing msmtp...");
-    let pkgs: &[&str] = match crate::services::pkg::manager().await {
-        crate::services::pkg::PkgMgr::Dpkg => &["msmtp", "msmtp-mta"],
-        crate::services::pkg::PkgMgr::Rpm => &["msmtp"],
-        crate::services::pkg::PkgMgr::Unknown => {
-            return Err("No supported package manager (apt-get, dnf, yum) found to install msmtp".to_string());
-        }
-    };
-    crate::services::pkg::install(pkgs)
+    crate::services::pkg::install(RELAY_PACKAGES)
         .await
         .map_err(|e| format!("msmtp installation failed: {e}"))?;
     Ok(())
+}
+
+/// The PHP drop-in earlier agents wrote to send `mail()` through the relay.
+///
+/// It never could: the unquoted second `=` is a PHP ini syntax error, which cut
+/// the command off at `--file`, and the config it names is `root`-only inside a
+/// directory PHP's user cannot enter. What it did do was replace the system
+/// `sendmail`, so on a host with its own mail server every site's `mail()` failed.
+const LEGACY_PHP_DROPIN: &str = "99-msmtp.ini";
+
+fn legacy_php_dropin_content() -> String {
+    format!("sendmail_path = /usr/bin/msmtp -t --file={MSMTP_CONFIG}\n")
+}
+
+/// Give PHP back the system `sendmail`. Removes only the exact file written by
+/// DockPanel, so a hand-edited one stays. Runs at agent start and on each save.
+pub async fn remove_php_sendmail_override() {
+    let removed = crate::services::host_env::remove_php_ini_dropin(
+        LEGACY_PHP_DROPIN,
+        &legacy_php_dropin_content(),
+    )
+    .await;
+    if removed == 0 {
+        return;
+    }
+    tracing::info!("Removed the broken PHP sendmail override from {removed} director(ies)");
+    // `reload` of a pattern touches only the PHP-FPM units that are running.
+    match safe_command("systemctl").args(["reload", "php*fpm*"]).output().await {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => tracing::warn!(
+            "PHP-FPM reload failed, the change applies on its next restart: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("Could not reload PHP-FPM: {e}"),
+    }
 }
 
 /// Check that a config value does not contain newlines or control characters
@@ -79,7 +116,7 @@ fn is_safe_config_value(s: &str) -> bool {
     !s.contains('\n') && !s.contains('\r') && !s.contains('\0')
 }
 
-/// Configure msmtp system-wide so PHP mail() and sendmail work.
+/// Configure msmtp for the panel's own outgoing mail.
 pub async fn configure(
     host: &str,
     port: u16,
@@ -182,18 +219,12 @@ password       {password}
         )?;
     }
 
-    // Also configure PHP to use msmtp as sendmail. The config no longer lives at
-    // msmtp's default path, so every reader has to be told where it is — PHP
-    // included, or `mail()` silently falls back to a file that is not there.
-    // Writes across Debian (/etc/php/*), system RPM (/etc/php.d), and Remi SCL
-    // (/etc/opt/remi/php*/php.d) via the shared unsandboxed drop-in writer.
-    let php_ini_content = format!("sendmail_path = /usr/bin/msmtp -t --file={MSMTP_CONFIG}\n");
-    crate::services::host_env::write_php_ini_dropin("99-msmtp.ini", &php_ini_content).await;
+    // PHP is deliberately NOT pointed at this relay: see LEGACY_PHP_DROPIN.
+    remove_php_sendmail_override().await;
 
     // Create the relay log named by `logfile` above. msmtp writes it as whoever
-    // sent the mail: root for the panel's own Test Email, `www-data` for anything
-    // PHP relays through `sendmail_path` (every FPM pool this agent writes runs as
-    // www-data). 0666 was the shortest way to let both — and it also made the log
+    // sent the mail: root for the panel's own Test Email, or the web group for
+    // anything an operator points at this relay themselves. 0666 was the shortest way to let both — and it also made the log
     // world-READABLE, which is envelope metadata (who mailed whom, when), and
     // world-WRITABLE, so any local account could forge entries or fill the disk.
     //
@@ -292,5 +323,24 @@ pub async fn send_test(to: &str, from: &str, from_name: &str) -> Result<String, 
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!("msmtp failed: {stderr}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_relay_never_installs_a_mail_transport_agent() {
+        // msmtp-mta conflicts with Postfix, and `apt-get install -y` removes it (#193).
+        assert_eq!(RELAY_PACKAGES, ["msmtp"]);
+    }
+
+    #[test]
+    fn the_removed_override_is_byte_for_byte_what_earlier_agents_wrote() {
+        assert_eq!(
+            legacy_php_dropin_content(),
+            "sendmail_path = /usr/bin/msmtp -t --file=/etc/dockpanel/msmtprc\n"
+        );
     }
 }

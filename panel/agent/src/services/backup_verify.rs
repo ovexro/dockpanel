@@ -515,10 +515,10 @@ pub async fn verify_volume_backup(
     let start = std::time::Instant::now();
     let mut checks = Vec::new();
 
-    if !is_valid_name(container_name) {
+    if !super::volume_backup::is_valid_docker_name(container_name) {
         return Err("Invalid container name".to_string());
     }
-    if !is_valid_name(filename) {
+    if filename.len() > 255 || !super::volume_backup::is_safe_filename(filename) {
         return Err("Invalid filename".to_string());
     }
 

@@ -5,8 +5,18 @@ use super::backups::{BackupInfo, compute_file_sha256};
 
 const BACKUP_DIR: &str = "/var/backups/dockpanel/volumes";
 
+/// A container or volume name as Docker allows it, dots included: compose
+/// volumes such as `<scope>_site.data` are ordinary. The length cap keeps
+/// `<container>-<volume>-<timestamp>.tar.gz` within one filename.
+pub fn is_valid_docker_name(name: &str) -> bool {
+    name.len() <= 100
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !name.contains("..")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
 /// Validate backup filename.
-fn is_safe_filename(name: &str) -> bool {
+pub(crate) fn is_safe_filename(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('/')
         && !name.contains("..")
@@ -210,3 +220,18 @@ pub fn delete_volume_backup(container_name: &str, filename: &str) -> Result<(), 
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_volume_names_are_accepted_and_paths_are_not() {
+        assert!(is_valid_docker_name("5dc32b3fe5d4_site.data"));
+        assert!(is_valid_docker_name("5dc32b3fe5d4_this-is-a-deliberately-long-named-volume-of-a-stack"));
+        assert!(is_valid_docker_name(&"a".repeat(64)));
+        for bad in ["", ".hidden", "-v", "a/b", "a..b", "a:b", "a b"] {
+            assert!(!is_valid_docker_name(bad), "{bad:?}");
+        }
+        assert!(!is_valid_docker_name(&"a".repeat(101)));
+    }
+}
