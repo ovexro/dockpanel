@@ -182,5 +182,36 @@ else
   bad "negative control failed: SiteDetail detector missed null-disable regression"
 fi
 
+NGX=panel/agent/src/routes/nginx.rs
+RULES=panel/agent/src/services/waf_rules.rs
+C_RULES=""; [ -f "$RULES" ] && C_RULES=$(code_of "$RULES")
+IS_INSTALLED=$(fnbody "$(code_of "$PKG")" "pub async fn is_installed(package: &str)")
+INSTALL_WAF=$(fnbody "$(code_of "$SI")" "async fn install_waf()")
+WAF_CONFIGURE=$(fnbody "$(code_of "$NGX")" "async fn waf_configure(")
+
+if hasF "$IS_INSTALLED" '${db:Status-Status}' && ! hasF "$IS_INSTALLED" 'contains("ii")'; then
+  ok "a held package is still installed: is_installed reads the package state, not the dpkg -l flags (#206)"
+else
+  bad "is_installed does not read the dpkg package state, so a held package reads as missing (#206)"
+fi
+
+if hasF "$C_RULES" '"/etc/modsecurity/dockpanel-crs"' && hasF "$C_RULES" 'dir.join("rules")'; then
+  ok "the rule set lives in DockPanel's own directory and needs its rules, not just crs-setup.conf (#204)"
+else
+  bad "the rule set shares the distro package's directory or accepts a setup file alone (#204)"
+fi
+
+if hasF "$INSTALL_WAF" 'waf_rules::ensure()' && hasF "$WAF_CONFIGURE" 'waf_rules::ensure()'; then
+  ok "install and per-site configure both get the rules from waf_rules::ensure (#204)"
+else
+  bad "install or per-site configure does not go through waf_rules::ensure (#204)"
+fi
+
+if hasF "$WAF_CONFIGURE" 'waf_rules::BODY_PARSERS' && hasF "$C_RULES" 'ctl:requestBodyProcessor=JSON' && hasF "$C_RULES" 'ctl:requestBodyProcessor=XML'; then
+  ok "per-site configs make ModSecurity parse JSON and XML request bodies"
+else
+  bad "per-site configs leave JSON and XML request bodies uninspected"
+fi
+
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

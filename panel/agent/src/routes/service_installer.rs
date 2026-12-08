@@ -1569,33 +1569,11 @@ async fn install_waf() -> Result<Json<serde_json::Value>, ApiErr> {
         std::fs::create_dir_all(dir).ok();
     }
 
-    // 3. Download OWASP CRS v4
-    let crs_dir = "/etc/modsecurity/crs";
-    if !std::path::Path::new(&format!("{crs_dir}/crs-setup.conf")).exists() {
-        let dl = tokio::time::timeout(
-            Duration::from_secs(120),
-            safe_command_unsandboxed("sh", &[])
-                .args(["-c", &format!(
-                    "cd /tmp && \
-                     curl -sL https://github.com/coreruleset/coreruleset/archive/refs/tags/v4.25.0.tar.gz -o crs.tar.gz && \
-                     tar xzf crs.tar.gz && \
-                     rm -rf {crs_dir} && \
-                     mv coreruleset-4.25.0 {crs_dir} && \
-                     cp {crs_dir}/crs-setup.conf.example {crs_dir}/crs-setup.conf && \
-                     rm -f crs.tar.gz"
-                )])
-                .output()
-        ).await;
-
-        match dl {
-            Ok(Ok(o)) if o.status.success() => {
-                tracing::info!("OWASP CRS v4.25.0 downloaded");
-            }
-            _ => {
-                tracing::warn!("OWASP CRS download failed — WAF will work without rules");
-            }
-        }
-    }
+    // 3. Install the OWASP CRS. A failure here fails the install: "WAF
+    // installed" with no rules protects nothing.
+    crate::services::waf_rules::ensure()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     // 4. Write base ModSecurity config
     let modsec_conf = r#"# ModSecurity base config (managed by DockPanel)
@@ -1695,7 +1673,7 @@ SecStatusEngine Off
     }
 
     tracing::info!("WAF installed (ModSecurity3 + OWASP CRS)");
-    Ok(ok("WAF installed: ModSecurity3 with OWASP Core Rule Set v4.25.0"))
+    Ok(ok("WAF installed: ModSecurity3 with the OWASP Core Rule Set"))
 }
 
 async fn uninstall_waf() -> Result<Json<serde_json::Value>, ApiErr> {

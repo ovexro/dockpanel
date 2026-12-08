@@ -2580,9 +2580,12 @@ async fn waf_configure(
     std::fs::create_dir_all(log_dir).ok();
     std::fs::create_dir_all("/etc/modsecurity/sites").ok();
 
-    // Generate per-site config
-    let crs_dir = "/etc/modsecurity/crs";
-    let has_crs = std::path::Path::new(&format!("{crs_dir}/crs-setup.conf")).exists();
+    // Generate per-site config. `ensure` also repairs an install that ended up
+    // without rules, so enabling the WAF again is enough.
+    let crs_dir = crate::services::waf_rules::ensure()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))))?;
+    let crs_dir = crs_dir.display();
 
     let config = format!(
         "# WAF config for {domain} (managed by DockPanel)\n\
@@ -2590,17 +2593,12 @@ async fn waf_configure(
          SecRuleEngine {engine}\n\
          SecAuditLog {log_dir}/{safe_domain}_audit.log\n\
          SecAuditLogType Serial\n\
-         {crs_include}\n\
+         {body_parsers}\
+         Include {crs_dir}/crs-setup.conf\n\
+         Include {crs_dir}/rules/*.conf\n\
          # Allow larger request bodies for file uploads\n\
          SecRequestBodyLimit 52428800\n",
-        crs_include = if has_crs {
-            format!(
-                "Include {crs_dir}/crs-setup.conf\n\
-                 Include {crs_dir}/rules/*.conf"
-            )
-        } else {
-            "# OWASP CRS not found — basic protection only".to_string()
-        }
+        body_parsers = crate::services::waf_rules::BODY_PARSERS,
     );
 
     let config_path = format!("/etc/modsecurity/sites/{safe_domain}.conf");

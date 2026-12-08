@@ -633,10 +633,15 @@ pub async fn available_rpm_php_version() -> Option<String> {
 pub async fn is_installed(package: &str) -> bool {
     match manager().await {
         PkgMgr::Dpkg => {
-            // `dpkg -s` exits non-zero for a package that was removed but not
-            // purged; `-l` prints a line for it with a `rc` state. Requiring
-            // `ii` is what distinguishes installed from residual-config.
-            run_ok("dpkg", &["-l", package], |out| out.contains("ii")).await
+            // Ask for the package's STATE, not the `dpkg -l` flags: those pair
+            // it with the selection, so a held package reads `hi`, not `ii`
+            // (GH #206). A removed-but-not-purged one is `config-files`.
+            run_ok(
+                "dpkg-query",
+                &["-W", "-f=${db:Status-Status}\\n", package],
+                dpkg_says_installed,
+            )
+            .await
         }
         PkgMgr::Rpm => {
             if package == "redis-server" {
@@ -648,6 +653,11 @@ pub async fn is_installed(package: &str) -> bool {
         }
         PkgMgr::Unknown => false,
     }
+}
+
+/// One line per matching package (several on multiarch).
+fn dpkg_says_installed(states: &str) -> bool {
+    states.lines().any(|state| state == "installed")
 }
 
 /// The systemd unit name for a service the Debian-side code names.
@@ -1486,6 +1496,15 @@ async fn which(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_is_the_package_state_alone() {
+        assert!(dpkg_says_installed("installed\n"));
+        assert!(dpkg_says_installed("not-installed\ninstalled\n"));
+        assert!(!dpkg_says_installed("config-files\n"));
+        assert!(!dpkg_says_installed("half-installed\n"));
+        assert!(!dpkg_says_installed(""));
+    }
 
     #[test]
     fn maps_the_names_that_actually_differ() {

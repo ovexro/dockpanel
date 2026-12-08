@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the WAF could not be enabled on Ubuntu and Debian (#204)
+
+- Enabling the WAF on a site failed with `/etc/modsecurity/crs/rules/*.conf: Not able to open file`. The distribution's own rule package was mistaken for DockPanel's download, so the rules were never fetched. They now go to `/etc/modsecurity/dockpanel-crs`. **If you hit this:** update, then enable the WAF on the site again.
+- If you worked around it with a symlink at `/etc/modsecurity/crs/rules`, it keeps working with the distribution's rules. To get DockPanel's set, remove the symlink and enable the WAF again.
+- New downloads are OWASP CRS 4.25.2 (was 4.25.0), checked against a known SHA-256. Its rule 901181 is left out because ModSecurity older than 3.0.16 cannot load it; as a result XML attribute values are inspected.
+- The WAF install now fails with the reason when the rules cannot be downloaded, instead of reporting success.
+
+### Fixed — the WAF did not look inside JSON or XML request bodies
+
+- Attacks sent as JSON or XML passed even in prevention mode, on every server where the WAF was working. **Switch the WAF mode (or disable and enable it) on each protected site** to apply the fix. A request that says it is JSON or XML but cannot be parsed is now refused with 400 in prevention mode.
+
+### Fixed — held APT packages were shown as not installed (#206)
+
+- A package held with `apt-mark hold` reads as installed again.
+
 ### Fixed — encrypted database backups failed verification and restore drills (#203)
 
 - Verification and restore drills never decrypted the backup, so every encrypted database backup was reported as failed. Restoring them worked. **Press Verify again** on backups already marked failed; they are not re-checked by themselves. Remote servers need their agent updated.
