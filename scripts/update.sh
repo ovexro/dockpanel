@@ -323,6 +323,17 @@ if ! command -v crontab >/dev/null 2>&1; then
     fi
 fi
 
+# ── Make sure sqlite3 exists (for consistent online SQLite site backups) ──
+if ! command -v sqlite3 >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y sqlite3 >/dev/null 2>&1             && log "Installed sqlite3 (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite3: site backups containing live SQLite databases need it"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y sqlite >/dev/null 2>&1             && log "Installed sqlite (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite: site backups containing live SQLite databases need it"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y sqlite >/dev/null 2>&1             && log "Installed sqlite (needed for consistent live SQLite site backups)"             || warn "Could not install sqlite: site backups containing live SQLite databases need it"
+    fi
+fi
+
 # ── Harden a legacy inline backup cron ────────────────────────────────────
 # Installs predating v2.88.0 carry the daily dump as an INLINE crontab command
 # whose bare `>` creates the file 0666 & ~umask — so the whole panel database,

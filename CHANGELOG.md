@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — site backups with a live SQLite database (#183)
+
+- A SQLite database inside a site was copied while it was being written, so the backup could fail ("file changed as we read it") or hold a database that does not open. The agent now takes a consistent snapshot with `sqlite3` and puts that in the archive. Installing and updating add the `sqlite3` package. Thanks to @bakiyuku.
+- A log or session file that changes during the backup no longer fails it.
+- **A backup now fails instead of being incomplete** when `sqlite3` is missing, the database stays locked, or the database belongs to another user than the site (for example one written by a root cron job).
+- A database in WAL mode comes back from a restore in the default journal mode; most applications switch WAL on again by themselves.
+- The agent service gets `MemoryHigh=384M`, so snapshotting a large database slows down instead of running into the memory limit.
+
 ### Fixed — the agent could crash when two tasks looked up a system user at once
 
 - The released binaries use a C library (musl) where the usual user and group lookup is not safe to call from several threads, and the agent did call it that way. Two file, backup or cron operations starting at the same moment could kill the agent with a segmentation fault; systemd restarted it, and the operation in progress was lost.
