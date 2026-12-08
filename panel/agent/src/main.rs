@@ -88,6 +88,7 @@ async fn main() {
     // uid every hosted site's PHP runs as. Both panel services run as root, so
     // nothing legitimate loses access. See the function's own docs.
     services::backups::secure_backup_tree();
+    services::backups::cleanup_stale_sqlite_staging();
     std::fs::create_dir_all("/var/www/acme/.well-known/acme-challenge").ok();
 
     // One-shot migration, idempotent: give static vhosts already on disk the denies

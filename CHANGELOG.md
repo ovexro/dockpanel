@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — live SQLite site backups no longer fail or produce torn archives
+
+- **FD-anchored on-disk unprivileged SQLite snapshots (`panel/agent/src/services/backups.rs`, `main.rs`, `dockpanel-agent.service`).** Detects live SQLite databases by their 16-byte magic header while walking strictly through directory handles (`openat(O_NOFOLLOW | O_DIRECTORY)` + `fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `O_NONBLOCK` on file opens so a FIFO swap can never hang a worker thread). Anchors `sqlite3` to each target's held directory FD via `pre_exec` `fchdir` (never re-resolving ancestor paths across folder-swap races), runs `PRAGMA busy_timeout=30000; VACUUM INTO` via `setpriv` into an on-disk per-run `0700` scratch directory under `/var/lib/dockpanel/sqlite-snapshots` (`0711` parent, keeping large snapshots off `/tmp` tmpfs), adds `MemoryHigh=384M` to `dockpanel-agent.service` so dirty page cache from gigabyte-scale snapshots throttles cleanly before hitting `MemoryMax=512M`, sweeps orphaned staging dirs on agent startup, copies snapshots back via `O_NOFOLLOW | O_NONBLOCK` preserving file mode, checks two-pass tar free space via `statvfs`, and passes `--no-wildcards --no-unquote` in both tar passes (so filenames containing `'`, `*`, `?`, `[`, or `\` back up cleanly). Note: `VACUUM INTO` writes WAL-mode databases back with `journal_mode=delete` (`user_version` and `application_id` are preserved; most apps re-enable WAL on reopen).
+- **Fail-closed ownership & strict `tar` exit-1 handling (`backups.rs`, `setup.sh`, `update.sh`, `install-agent.sh`).** Fails closed if `sqlite3` is missing, locked, or swapped, or if a SQLite database in the site tree is owned by `root` or another unexpected UID (note for sites where a root cron job or container writes a SQLite file into the webroot); rejects any database file under `tar` exit code `1` while tolerating transient non-DB live-file warnings (logs, sessions); declares `sqlite3`/`sqlite` in installers. Pin: `tests/backup-live-sqlite-and-tar-exit1-pin-e2e.sh`.
+
 ## [2.252.0]
 
 ### Fixed — saving the SMTP notification settings removed the mail server (#193)

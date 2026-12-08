@@ -9,7 +9,14 @@ const WEBROOT: &str = "/var/www";
 /// Must live under a path the agent unit lists in `ReadWritePaths`.
 const STAGING_ROOT: &str = "/var/backups/dockpanel/.staging";
 
-// The three roots below are indirected through functions ONLY so the unit tests
+/// On-disk parent directory for unprivileged SQLite `VACUUM INTO` scratch runs.
+/// Lives under `/var/lib/dockpanel` (already in `ReadWritePaths`) rather than
+/// `/tmp` (tmpfs on Debian 13, which counts against `MemoryMax=512M`). Parent
+/// mode is `0711` so the site user can traverse to its own per-run `0700` UUID
+/// directory without listing sibling runs.
+const SQLITE_SCRATCH_ROOT: &str = "/var/lib/dockpanel/sqlite-snapshots";
+
+// The four roots below are indirected through functions ONLY so the unit tests
 // can run hermetically under a temp directory: the real paths need root and a
 // provisioned box, which CI is neither. The override exists exclusively in
 // `cfg(test)` builds — a release binary has no way to relocate these.
@@ -19,6 +26,8 @@ fn webroot_root() -> PathBuf { PathBuf::from(WEBROOT) }
 fn backups_root() -> PathBuf { PathBuf::from(BACKUP_DIR) }
 #[cfg(not(test))]
 fn staging_root() -> PathBuf { PathBuf::from(STAGING_ROOT) }
+#[cfg(not(test))]
+fn sqlite_scratch_root() -> PathBuf { PathBuf::from(SQLITE_SCRATCH_ROOT) }
 
 #[cfg(test)]
 fn test_root() -> PathBuf { std::env::temp_dir().join("dockpanel-agent-tests") }
@@ -28,6 +37,8 @@ fn webroot_root() -> PathBuf { test_root().join("www") }
 fn backups_root() -> PathBuf { test_root().join("backups") }
 #[cfg(test)]
 fn staging_root() -> PathBuf { test_root().join("backups/.staging") }
+#[cfg(test)]
+fn sqlite_scratch_root() -> PathBuf { test_root().join("sqlite-snapshots") }
 
 /// Directory inside the archive that holds everything DockPanel adds to a site
 /// backup beyond the webroot itself. Deliberately NOT under `./` so it is a
@@ -63,6 +74,54 @@ const PAYLOAD_DIR: &str = ".dockpanel-backup";
 /// Idempotent, cheap, and it walks a directory that holds tens of files.
 pub fn secure_backup_tree() {
     secure_tree_at(&backups_root());
+}
+
+/// Reclaim leftover per-run SQLite snapshot directories after an abrupt kill
+/// (e.g. SIGKILL / OOM) where RAII `TempDirGuard` could not run.
+///
+/// Invoked once at agent startup before HTTP backup routes begin serving, so
+/// any `dp-sqlite-u-*` entry under `sqlite_scratch_root()` and `*-sqlite`
+/// entry under `staging_root()` is guaranteed orphaned.
+pub fn cleanup_stale_sqlite_staging() {
+    cleanup_stale_sqlite_staging_at(&sqlite_scratch_root(), &staging_root());
+}
+
+fn cleanup_stale_sqlite_staging_at(scratch_root: &Path, stage_root: &Path) {
+    let mut removed = 0u32;
+    let sweep = |dir: &Path, matches: fn(&str) -> bool, count: &mut u32| {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if !matches(&name_s) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(emeta) = std::fs::symlink_metadata(&path) else { continue };
+            if emeta.file_type().is_symlink() {
+                continue;
+            }
+            let res = if emeta.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if res.is_ok() {
+                *count += 1;
+            }
+        }
+    };
+
+    sweep(scratch_root, |n| n.starts_with("dp-sqlite-u-"), &mut removed);
+    sweep(stage_root, |n| n.ends_with("-sqlite"), &mut removed);
+
+    if removed > 0 {
+        tracing::info!("Reclaimed {removed} stale SQLite backup staging director(y/ies) on startup");
+    }
 }
 
 /// The body of [`secure_backup_tree`], parameterized on the root.
@@ -346,6 +405,827 @@ fn backup_dir(domain: &str) -> PathBuf {
     backups_root().join(domain)
 }
 
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const MAX_SQLITE_SCAN_DEPTH: usize = 32;
+
+#[derive(Debug)]
+struct SqliteTarget {
+    rel: PathBuf,
+    file_name: std::ffi::OsString,
+    #[cfg(unix)]
+    parent_fd: std::os::unix::io::OwnedFd,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    uid: u32,
+    mode: u32,
+}
+
+fn open_nofollow_readonly(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK keeps open() from blocking indefinitely if a site user
+        // swaps a regular file for a FIFO between stat and open; regular files
+        // ignore O_NONBLOCK on Linux.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+fn is_sqlite_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = open_nofollow_readonly(path) else {
+        return false;
+    };
+    // Verify the opened descriptor is a regular file before reading so a FIFO
+    // swapped in before open() is rejected immediately.
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    f.read_exact(&mut buf).is_ok() && &buf == SQLITE_MAGIC
+}
+
+fn is_sqlite_sidecar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("-wal") || lower.ends_with("-shm") || lower.ends_with("-journal")
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn openat_dir_nofollow(
+    parent_fd: &std::os::unix::io::OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn dup_fd_cloexec(fd: &std::os::unix::io::OwnedFd) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup) })
+}
+
+#[cfg(unix)]
+fn fstat_fd(fd: &std::os::unix::io::OwnedFd) -> std::io::Result<libc::stat> {
+    use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(
+    dir_fd: &std::os::unix::io::OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<libc::stat> {
+    use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir_fd.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(unix)]
+fn lookup_user_uid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
+    if pw.is_null() {
+        None
+    } else {
+        Some(unsafe { (*pw).pw_uid })
+    }
+}
+
+#[cfg(unix)]
+fn lookup_group_gid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
+    if grp.is_null() {
+        None
+    } else {
+        Some(unsafe { (*grp).gr_gid })
+    }
+}
+
+/// Pure owner-enforcement guard: `sqlite3` may NEVER run as root (`uid == 0`),
+/// and every discovered SQLite database MUST be owned by the expected site
+/// owner rather than adopting an arbitrary UID found in the tree.
+fn validate_snapshot_owner(
+    target_uid: u32,
+    allowed_uid: u32,
+    allowed_gid: u32,
+    rel_display: &str,
+) -> Result<(u32, u32), String> {
+    if allowed_uid == 0 {
+        return Err(format!(
+            "Refusing to run sqlite3 as root for {rel_display}: no unprivileged site owner resolved"
+        ));
+    }
+    if target_uid == 0 {
+        return Err(format!(
+            "Refusing to snapshot root-owned SQLite database {rel_display}: sqlite3 must never run as root on site files"
+        ));
+    }
+    if target_uid != allowed_uid {
+        return Err(format!(
+            "Refusing to snapshot SQLite database {rel_display} owned by unexpected uid {target_uid} (expected site owner uid {allowed_uid})"
+        ));
+    }
+    Ok((allowed_uid, allowed_gid))
+}
+
+/// Resolve the sole allowed unprivileged `(uid, gid)` expected to own files
+/// under `site_root_fd`.
+///
+/// - When running as `root` (`geteuid() == 0`): uses `site_root`'s own non-root
+///   owner if set, otherwise resolves the host's configured web/PHP-FPM user
+///   (`host_env::php_site_owner()`). Never falls back to `(0, 0)`.
+/// - When running unprivileged (e.g. unit tests): uses the current `(euid, egid)`.
+#[cfg(unix)]
+fn resolve_allowed_site_ugid(site_root_fd: &std::os::unix::io::OwnedFd) -> Result<(u32, u32), String> {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    if euid != 0 {
+        return Ok((euid, egid));
+    }
+
+    let root_st = fstat_fd(site_root_fd)
+        .map_err(|e| format!("Failed to stat site root handle: {e}"))?;
+    if root_st.st_uid != 0 {
+        return Ok((root_st.st_uid, root_st.st_gid));
+    }
+
+    let (user_name, group_name) = crate::services::host_env::php_site_owner();
+    let uid = lookup_user_uid(user_name).ok_or_else(|| {
+        format!(
+            "Refusing to snapshot SQLite databases as root: expected web user '{user_name}' does not exist"
+        )
+    })?;
+    if uid == 0 {
+        return Err("Refusing to snapshot SQLite databases as root (uid 0)".to_string());
+    }
+    let gid = lookup_group_gid(group_name)
+        .or_else(|| lookup_group_gid(user_name))
+        .unwrap_or(uid);
+    Ok((uid, gid))
+}
+
+/// Detect live SQLite databases anywhere inside `site_root` by walking strictly
+/// through directory file descriptors opened with `O_NOFOLLOW | O_DIRECTORY`
+/// (`openat` + `fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)`).
+///
+/// Each returned [`SqliteTarget`] retains an open `parent_fd` handle to its
+/// enclosing directory plus its verified `(dev, ino)` so the snapshot child
+/// anchors directly via `fchdir(parent_fd)` and never re-resolves ancestor
+/// path strings. Fails closed if a directory is swapped for a symlink mid-walk,
+/// depth exceeds `MAX_SQLITE_SCAN_DEPTH`, or a path carries unsafe characters.
+#[cfg(unix)]
+fn find_sqlite_files(site_root: &Path) -> Result<Vec<SqliteTarget>, String> {
+    use std::ffi::{CStr, OsStr};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+    }
+
+    fn walk_fd(
+        dir_fd: &std::os::unix::io::OwnedFd,
+        rel_prefix: &Path,
+        depth: usize,
+        out: &mut Vec<SqliteTarget>,
+    ) -> Result<(), String> {
+        if depth > MAX_SQLITE_SCAN_DEPTH {
+            return Err(format!(
+                "Site webroot exceeds maximum SQLite scan depth ({MAX_SQLITE_SCAN_DEPTH}) at {}",
+                rel_prefix.display()
+            ));
+        }
+
+        let dup_for_dir = dup_fd_cloexec(dir_fd)
+            .map_err(|e| format!("Failed to duplicate directory handle: {e}"))?;
+        let dirp = unsafe { libc::fdopendir(dup_for_dir.into_raw_fd()) };
+        if dirp.is_null() {
+            return Err(format!(
+                "Failed to read directory handle at {}: {}",
+                rel_prefix.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let _guard = DirGuard(dirp);
+
+        loop {
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                break;
+            }
+            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let name_os = OsStr::from_bytes(name_bytes);
+            let name_str = name_os.to_string_lossy();
+
+            let Ok(st) = fstatat_nofollow(dir_fd, c_name) else {
+                continue;
+            };
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                continue;
+            }
+
+            if ftype == libc::S_IFDIR {
+                if matches!(name_str.as_ref(), ".git" | "node_modules" | "vendor") {
+                    continue;
+                }
+                match openat_dir_nofollow(dir_fd, c_name) {
+                    Ok(child_fd) => {
+                        let child_rel = rel_prefix.join(name_os);
+                        walk_fd(&child_fd, &child_rel, depth + 1, out)?;
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(format!(
+                            "Refusing backup: directory {} was swapped for a symlink during SQLite scan",
+                            rel_prefix.join(name_os).display()
+                        ));
+                    }
+                    Err(_) => continue,
+                }
+            } else if ftype == libc::S_IFREG
+                && st.st_size >= 100
+                && !is_sqlite_sidecar_name(&name_str)
+            {
+                // O_NONBLOCK ensures a FIFO swapped in between fstatat and openat
+                // never blocks a tokio worker thread; the fstat S_IFREG check
+                // immediately below skips non-regular files.
+                let file_raw = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if file_raw < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
+                        return Err(format!(
+                            "Refusing backup: file {} was swapped for a symlink during SQLite scan",
+                            rel_prefix.join(name_os).display()
+                        ));
+                    }
+                    continue;
+                }
+                let mut file = unsafe { std::fs::File::from_raw_fd(file_raw) };
+                let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(file.as_raw_fd(), &mut fst) } != 0
+                    || (fst.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || fst.st_size < 100
+                {
+                    continue;
+                }
+                let mut buf = [0u8; 16];
+                if file.read_exact(&mut buf).is_ok() && &buf == SQLITE_MAGIC {
+                    let rel = rel_prefix.join(name_os);
+                    let rel_str = rel.to_string_lossy();
+                    // Pass 1 & 2 tar pass --no-wildcards --no-unquote and sqlite3
+                    // receives `./{file_name}` via argv (never SQL-interpolated), so
+                    // `'`, `*`, `?`, and `[` (e.g. `it's.db`) are safe; only control
+                    // bytes that break line-oriented diagnostics are rejected.
+                    if rel_str.contains(['\0', '\r', '\n']) {
+                        return Err(format!(
+                            "Refusing to back up live SQLite database with unsafe path characters: {rel_str}"
+                        ));
+                    }
+                    let held_parent = dup_fd_cloexec(dir_fd).map_err(|e| {
+                        format!("Failed to retain parent directory handle for {rel_str}: {e}")
+                    })?;
+                    out.push(SqliteTarget {
+                        rel,
+                        file_name: name_os.to_os_string(),
+                        parent_fd: held_parent,
+                        dev: fst.st_dev as u64,
+                        ino: fst.st_ino as u64,
+                        uid: fst.st_uid,
+                        mode: (fst.st_mode as u32) & 0o7777,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let root_fd = open_dir_nofollow(site_root)
+        .map_err(|e| format!("Failed to open site root {} without following symlinks: {e}", site_root.display()))?;
+    let mut out = Vec::new();
+    walk_fd(&root_fd, Path::new(""), 0, &mut out)?;
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+fn find_sqlite_files(_site_root: &Path) -> Result<Vec<SqliteTarget>, String> {
+    Ok(Vec::new())
+}
+
+/// Copy a snapshot produced by an unprivileged child out of its temp directory
+/// into our root-only `0700` staging tree without ever following symlinks,
+/// verifying the SQLite magic header and preserving the original file mode.
+fn copy_untrusted_sqlite_nofollow(src: &Path, dst: &Path, orig_mode: u32) -> Result<(), String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("Snapshot file missing after sqlite3 exit: {e}"))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("Refusing non-regular or symlinked SQLite snapshot output".to_string());
+    }
+    let mut reader = open_nofollow_readonly(src)
+        .map_err(|e| format!("Failed to open SQLite snapshot without following symlinks: {e}"))?;
+    if !reader.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("Refusing non-regular SQLite snapshot output".to_string());
+    }
+    let mut header = [0u8; 16];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("SQLite snapshot truncated or unreadable: {e}"))?;
+    if &header != SQLITE_MAGIC {
+        return Err("SQLite snapshot output does not carry a valid SQLite header".to_string());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create trusted SQLite stage dir: {e}"))?;
+    }
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("Failed to create trusted SQLite stage file: {e}"))?;
+    use std::io::Write;
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("Failed writing SQLite snapshot header: {e}"))?;
+    std::io::copy(&mut reader, &mut writer)
+        .map_err(|e| format!("Failed copying SQLite snapshot into trusted staging: {e}"))?;
+    writer
+        .sync_all()
+        .map_err(|e| format!("Failed syncing SQLite snapshot: {e}"))?;
+    drop(writer);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(orig_mode & 0o777));
+    }
+    Ok(())
+}
+
+/// Stage consistent online snapshots of every detected SQLite DB under
+/// `site_root` using `VACUUM INTO` executed under `setpriv` strictly as the
+/// expected unprivileged site owner, anchored to each target's held directory
+/// handle via `fchdir(parent_fd)` so ancestor folder swaps cannot redirect
+/// `sqlite3` outside the site tree.
+///
+/// Fails closed on any error (missing `sqlite3`, locked DB, foreign/root owner,
+/// symlink swap, or verification failure) — never silently falls back to
+/// archiving a live SQLite file and never runs `sqlite3` as root.
+struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("TempDirGuard path accessed after disarm")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("TempDirGuard disarmed twice")
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Prepare an on-disk per-run scratch directory under `scratch_root`
+/// (`/var/lib/dockpanel/sqlite-snapshots` in production, never `/tmp` tmpfs)
+/// with mode `0711` on the parent so the site user can traverse into its own
+/// `0700` UUID subdirectory without listing sibling runs. When running as root,
+/// only the per-run directory is chowned to `(snap_uid, snap_gid)`.
+fn prepare_unpriv_sqlite_scratch_dir(
+    scratch_root: &Path,
+    snap_uid: u32,
+    snap_gid: u32,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(scratch_root)
+        .map_err(|e| format!("Failed to create SQLite scratch root: {e}"))?;
+    let root_meta = std::fs::symlink_metadata(scratch_root)
+        .map_err(|e| format!("Failed to stat SQLite scratch root: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("Refusing non-directory or symlinked SQLite scratch root".to_string());
+    }
+
+    let unpriv_stage = scratch_root.join(format!("dp-sqlite-u-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::set_permissions(scratch_root, std::fs::Permissions::from_mode(0o711))
+            .map_err(|e| format!("Failed to set mode 0711 on SQLite scratch root: {e}"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&unpriv_stage)
+            .map_err(|e| format!("Failed to create unprivileged SQLite scratch dir: {e}"))?;
+        std::fs::set_permissions(&unpriv_stage, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to set mode 0700 on SQLite scratch dir: {e}"))?;
+        let running_as_root = unsafe { libc::geteuid() == 0 };
+        if running_as_root {
+            let c_path = std::ffi::CString::new(unpriv_stage.as_os_str().as_bytes()).map_err(|_| {
+                let _ = std::fs::remove_dir_all(&unpriv_stage);
+                "Invalid unprivileged scratch dir path".to_string()
+            })?;
+            let rc = unsafe { libc::chown(c_path.as_ptr(), snap_uid, snap_gid) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = std::fs::remove_dir_all(&unpriv_stage);
+                return Err(format!(
+                    "Failed to chown SQLite scratch dir to {snap_uid}:{snap_gid}: {err}"
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (snap_uid, snap_gid);
+        std::fs::create_dir(&unpriv_stage)
+            .map_err(|e| format!("Failed to create unprivileged SQLite scratch dir: {e}"))?;
+    }
+    Ok(unpriv_stage)
+}
+
+async fn stage_sqlite_snapshots_with_bin(
+    site_root: &Path,
+    targets: &[SqliteTarget],
+    tag: &str,
+    sqlite3_bin: &str,
+) -> Result<PathBuf, String> {
+    let mut trusted_guard = TempDirGuard::new(make_staging(&format!("{tag}-sqlite"))?);
+
+    #[cfg(unix)]
+    let (allowed_uid, allowed_gid) = {
+        let root_fd = open_dir_nofollow(site_root)
+            .map_err(|e| format!("Failed to open site root handle: {e}"))?;
+        resolve_allowed_site_ugid(&root_fd)?
+    };
+    #[cfg(not(unix))]
+    let (allowed_uid, allowed_gid) = (1u32, 1u32);
+
+    let scratch_root = sqlite_scratch_root();
+
+    for target in targets {
+        let rel_display = target.rel.display().to_string();
+        let trusted_dst = trusted_guard.path().join(&target.rel);
+
+        let (snap_uid, snap_gid) =
+            validate_snapshot_owner(target.uid, allowed_uid, allowed_gid, &rel_display)?;
+
+        #[cfg(unix)]
+        let c_file_name = {
+            use std::os::unix::ffi::OsStrExt;
+            let c_name = std::ffi::CString::new(target.file_name.as_bytes())
+                .map_err(|_| format!("Invalid NUL byte in SQLite filename for {rel_display}"))?;
+            // Pre-snapshot check on the held directory handle: refuse if swapped
+            // for a symlink, foreign owner, or different inode.
+            let pre_st = fstatat_nofollow(&target.parent_fd, &c_name)
+                .map_err(|e| format!("SQLite database {rel_display} vanished before snapshot: {e}"))?;
+            if (pre_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || pre_st.st_dev as u64 != target.dev
+                || pre_st.st_ino as u64 != target.ino
+                || pre_st.st_uid != allowed_uid
+            {
+                return Err(format!(
+                    "Refusing to snapshot SQLite database {rel_display}: file identity or owner changed before snapshot"
+                ));
+            }
+            c_name
+        };
+
+        // On-disk per-run scratch dir under `/var/lib/dockpanel/sqlite-snapshots`
+        // (never `/tmp` tmpfs) so large DBs cannot trip `MemoryMax=512M`.
+        let unpriv_guard = TempDirGuard::new(prepare_unpriv_sqlite_scratch_dir(
+            &scratch_root,
+            snap_uid,
+            snap_gid,
+        )?);
+        let unpriv_stage = unpriv_guard.path();
+
+        let unpriv_snap = unpriv_stage.join("snap.sqlite");
+        let (Some(file_name_str), Some(dst_str)) =
+            (target.file_name.to_str(), unpriv_snap.to_str())
+        else {
+            return Err("Invalid UTF-8 path for SQLite snapshot".to_string());
+        };
+        if dst_str.contains(['\'', '\0', '\r', '\n']) {
+            return Err("Unsafe characters in SQLite snapshot destination path".to_string());
+        }
+
+        // Prefix with `./` so leading `-` filenames are never parsed as flags,
+        // while resolving strictly inside the child's `fchdir(parent_fd)` CWD.
+        let local_db_arg = format!("./{file_name_str}");
+        let sql = format!("PRAGMA busy_timeout=30000; VACUUM INTO '{dst_str}';");
+        #[cfg(unix)]
+        let drop_privs = unsafe { libc::geteuid() == 0 };
+        #[cfg(not(unix))]
+        let drop_privs = false;
+
+        let mut cmd = if drop_privs {
+            let mut c = safe_command("setpriv");
+            c.args([
+                "--reuid",
+                &snap_uid.to_string(),
+                "--regid",
+                &snap_gid.to_string(),
+                "--clear-groups",
+                "--no-new-privs",
+                sqlite3_bin,
+                &local_db_arg,
+                &sql,
+            ]);
+            c
+        } else {
+            let mut c = safe_command(sqlite3_bin);
+            c.args([&local_db_arg, &sql]);
+            c
+        };
+        cmd.env("SQLITE_TMPDIR", unpriv_stage)
+            .env("TMPDIR", unpriv_stage)
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let dir_raw_fd = target.parent_fd.as_raw_fd();
+            // Anchor the child's working directory directly to the held
+            // directory handle BEFORE exec so no ancestor path is re-resolved.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fchdir(dir_raw_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output()).await;
+        match res {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                return Err(format!(
+                    "SQLite online snapshot failed for {rel_display} (exit {:?}): {detail}",
+                    out.status.code()
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "Cannot snapshot live SQLite database {rel_display} ({e}) — ensure sqlite3 (and setpriv) are installed"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "SQLite online snapshot timed out after 120s for {rel_display}"
+                ));
+            }
+        }
+
+        // Post-snapshot verification on the held directory handle: confirm the
+        // file was not swapped for a symlink or foreign inode during VACUUM INTO.
+        #[cfg(unix)]
+        {
+            let post_st = fstatat_nofollow(&target.parent_fd, &c_file_name)
+                .map_err(|e| format!("SQLite database {rel_display} vanished during snapshot: {e}"))?;
+            if (post_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || post_st.st_dev as u64 != target.dev
+                || post_st.st_ino as u64 != target.ino
+                || post_st.st_uid != allowed_uid
+            {
+                return Err(format!(
+                    "Refusing SQLite snapshot for {rel_display}: file identity or owner changed during snapshot"
+                ));
+            }
+        }
+
+        copy_untrusted_sqlite_nofollow(&unpriv_snap, &trusted_dst, target.mode)
+            .map_err(|e| format!("SQLite snapshot verification failed for {rel_display}: {e}"))?;
+        drop(unpriv_guard);
+    }
+
+    Ok(trusted_guard.disarm())
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize, total: &mut u64) {
+        if depth > MAX_SQLITE_SCAN_DEPTH {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, depth + 1, total);
+            } else if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(root, 0, &mut total);
+    total
+}
+
+#[cfg(unix)]
+fn check_free_space_for_two_pass_tar(
+    site_root: &Path,
+    dest_dir: &Path,
+    sqlite_stage: &Path,
+) -> Result<(), String> {
+    let c_path = std::ffi::CString::new(dest_dir.to_string_lossy().as_bytes())
+        .map_err(|_| "Invalid backup destination path".to_string())?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+    if rc != 0 {
+        return Ok(());
+    }
+    let avail = (vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64);
+    let site_bytes = dir_size_bytes(site_root);
+    let stage_bytes = dir_size_bytes(sqlite_stage);
+    // Two-pass writes an uncompressed tar before gzipping; require estimated
+    // uncompressed bytes + 20% overhead + 64 MiB safety margin.
+    let raw = site_bytes.saturating_add(stage_bytes);
+    let needed = raw
+        .saturating_add(raw / 5)
+        .saturating_add(64 * 1024 * 1024);
+    if avail < needed {
+        return Err(format!(
+            "Insufficient free disk space in {} for temporary uncompressed SQLite backup tar (need ~{} MB, {} MB available)",
+            dest_dir.display(),
+            needed / (1024 * 1024),
+            avail / (1024 * 1024),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_free_space_for_two_pass_tar(
+    _site_root: &Path,
+    _dest_dir: &Path,
+    _sqlite_stage: &Path,
+) -> Result<(), String> {
+    Ok(())
+}
+
+fn looks_like_sqlite_member_path(member: &str, site_root: &Path) -> bool {
+    let lower = member.to_ascii_lowercase();
+    for suffix in [
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".sdb",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".sqlite-journal",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".sqlite3-journal",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    let rel = member.trim_start_matches("./");
+    if !rel.is_empty() && !rel.contains("..") {
+        let candidate = site_root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.is_file()
+            && is_sqlite_file(&candidate)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// GNU `tar` exits 1 ("Some files differ") when a live site writes a log,
+/// session, or directory entry during archival, while exit >= 2 is fatal.
+/// Accept exit 1 ONLY when every stderr line is a known transient live-file
+/// warning AND none of the warned paths is a SQLite database file.
+fn is_benign_tar_exit_one(
+    status: std::process::ExitStatus,
+    stderr: &str,
+    site_root: &Path,
+) -> bool {
+    if status.code() != Some(1) {
+        return false;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    const WARNINGS: &[&str] = &[
+        ": file changed as we read it",
+        ": file removed before we read it",
+        ": File shrank by ",
+        ": socket ignored",
+    ];
+    lines.iter().all(|line| {
+        let Some(rest) = line.strip_prefix("tar: ") else {
+            return false;
+        };
+        let Some(matched_suffix) = WARNINGS.iter().find(|w| rest.contains(**w)) else {
+            return false;
+        };
+        let member = rest
+            .split(matched_suffix)
+            .next()
+            .unwrap_or("")
+            .trim();
+        !member.is_empty() && !looks_like_sqlite_member_path(member, site_root)
+    })
+}
+
 /// Create a backup of the site's webroot, plus a dump of each database the panel
 /// passes in.
 ///
@@ -427,47 +1307,258 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
         }
     }
 
-    let mut tar_args: Vec<String> = vec![
-        "czf".into(),
-        filepath_str.into(),
-        "-C".into(),
-        site_root_str.into(),
-        ".".into(),
-    ];
-    if let Some(stage) = &staging {
-        let stage_str = stage
+    // Detect any live SQLite databases by magic header and stage consistent
+    // unprivileged snapshots via `setpriv` + `VACUUM INTO`. Fails closed if any
+    // detected SQLite DB cannot be snapshotted (never silently archives a live
+    // SQLite file with raw `tar`).
+    let sqlite_targets = match find_sqlite_files(&site_root) {
+        Ok(targets) => targets,
+        Err(e) => {
+            if let Some(stage) = &staging {
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            return Err(e);
+        }
+    };
+
+    if !sqlite_targets.is_empty() {
+        let sqlite_stage = match stage_sqlite_snapshots_with_bin(
+            &site_root,
+            &sqlite_targets,
+            &format!("{domain}-{timestamp}"),
+            "sqlite3",
+        )
+        .await
+        {
+            Ok(dir) => dir,
+            Err(e) => {
+                if let Some(stage) = &staging {
+                    let _ = std::fs::remove_dir_all(stage);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = check_free_space_for_two_pass_tar(&site_root, &dest_dir, &sqlite_stage) {
+            let _ = std::fs::remove_dir_all(&sqlite_stage);
+            if let Some(stage) = &staging {
+                let _ = std::fs::remove_dir_all(stage);
+            }
+            return Err(e);
+        }
+
+        let tmp_tar = dest_dir.join(format!(".{filename}.tmp.tar"));
+        let tmp_tar_gz = dest_dir.join(format!(".{filename}.tmp.tar.gz"));
+        let tmp_tar_str = tmp_tar
             .to_str()
-            .ok_or_else(|| "Invalid staging path encoding".to_string())?;
-        tar_args.push("-C".into());
-        tar_args.push(stage_str.into());
-        tar_args.push(PAYLOAD_DIR.into());
-    }
+            .ok_or_else(|| "Invalid temp tar path encoding".to_string())?;
+        let sqlite_stage_str = sqlite_stage
+            .to_str()
+            .ok_or_else(|| "Invalid sqlite staging path encoding".to_string())?;
 
-    let tar_result = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        // safe_command sets no kill_on_drop, so a timed-out (dropped) future
-        // would otherwise leave `tar` running in the background against the
-        // staged plaintext copy below — see git_build.rs/deploy.rs's fetch
-        // fixes and database.rs:317, migration.rs:91, database_backup.rs:424,
-        // security_scanner.rs:633 for the same fix elsewhere in this crate.
-        safe_command("tar").args(&tar_args).kill_on_drop(true).output(),
-    )
-    .await;
+        let mut pass1_args: Vec<String> = vec!["cf".into(), tmp_tar_str.into(), "--no-wildcards".into(), "--no-unquote".into()];
+        for target in &sqlite_targets {
+            let rel_s = target.rel.to_string_lossy();
+            pass1_args.push(format!("--exclude=./{rel_s}"));
+            pass1_args.push(format!("--exclude=./{rel_s}-wal"));
+            pass1_args.push(format!("--exclude=./{rel_s}-shm"));
+            pass1_args.push(format!("--exclude=./{rel_s}-journal"));
+        }
+        pass1_args.push("-C".into());
+        pass1_args.push(site_root_str.into());
+        pass1_args.push(".".into());
+        if let Some(stage) = &staging {
+            let stage_str = stage
+                .to_str()
+                .ok_or_else(|| "Invalid staging path encoding".to_string())?;
+            pass1_args.push("-C".into());
+            pass1_args.push(stage_str.into());
+            pass1_args.push(PAYLOAD_DIR.into());
+        }
 
-    // The staged dumps are a full plaintext copy of the site's data — remove
-    // them whatever happened to tar.
-    if let Some(stage) = &staging {
-        let _ = std::fs::remove_dir_all(stage);
-    }
+        let pass1_res = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            safe_command("tar")
+                .args(&pass1_args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
 
-    let output = tar_result
-        .map_err(|_| "Backup timed out (5 minutes)".to_string())?
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
+        if let Some(stage) = &staging {
+            let _ = std::fs::remove_dir_all(stage);
+        }
 
-    if !output.status.success() {
+        let pass1_out = match pass1_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&sqlite_stage);
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err(format!("Failed to run tar: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&sqlite_stage);
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err("Backup timed out (5 minutes)".to_string());
+            }
+        };
+
+        let pass1_stderr = String::from_utf8_lossy(&pass1_out.stderr);
+        let pass1_ok = pass1_out.status.success()
+            || (is_benign_tar_exit_one(pass1_out.status, &pass1_stderr, &site_root)
+                && std::fs::metadata(&tmp_tar)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false));
+        if !pass1_ok {
+            let _ = std::fs::remove_dir_all(&sqlite_stage);
+            let _ = std::fs::remove_file(&tmp_tar);
+            return Err(format!("Backup failed: {pass1_stderr}"));
+        }
+        if !pass1_out.status.success() {
+            tracing::warn!(
+                "Backup for {domain}: tar completed with exit 1 (non-DB live files changed during archival): {}",
+                pass1_stderr.trim()
+            );
+        }
+
+        let mut pass2_args: Vec<String> = vec![
+            "rf".into(),
+            tmp_tar_str.into(),
+            "--no-wildcards".into(),
+            "--no-unquote".into(),
+            "-C".into(),
+            sqlite_stage_str.into(),
+        ];
+        for target in &sqlite_targets {
+            pass2_args.push(format!("./{}", target.rel.to_string_lossy()));
+        }
+
+        let pass2_res = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            safe_command("tar")
+                .args(&pass2_args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+
+        let _ = std::fs::remove_dir_all(&sqlite_stage);
+
+        let pass2_out = match pass2_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err(format!("Failed to append SQLite snapshots to tar: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                return Err("Appending SQLite snapshots timed out".to_string());
+            }
+        };
+        if !pass2_out.status.success() {
+            let stderr = String::from_utf8_lossy(&pass2_out.stderr);
+            let _ = std::fs::remove_file(&tmp_tar);
+            return Err(format!(
+                "Backup failed while appending SQLite snapshots: {stderr}"
+            ));
+        }
+
+        let gzip_res = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            safe_command("gzip")
+                .args(["-f", tmp_tar_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let gzip_out = match gzip_res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                let _ = std::fs::remove_file(&tmp_tar_gz);
+                return Err(format!("Failed to run gzip: {e}"));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_tar);
+                let _ = std::fs::remove_file(&tmp_tar_gz);
+                return Err("Backup compression timed out".to_string());
+            }
+        };
+        if !gzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_out.stderr);
+            let _ = std::fs::remove_file(&tmp_tar);
+            let _ = std::fs::remove_file(&tmp_tar_gz);
+            return Err(format!("Backup compression failed: {stderr}"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_tar_gz, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_tar_gz, &filepath).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_tar_gz);
+            format!("Failed to finalize backup archive: {e}")
+        })?;
+    } else {
+        let mut tar_args: Vec<String> = vec![
+            "czf".into(),
+            filepath_str.into(),
+            "-C".into(),
+            site_root_str.into(),
+            ".".into(),
+        ];
+        if let Some(stage) = &staging {
+            let stage_str = stage
+                .to_str()
+                .ok_or_else(|| "Invalid staging path encoding".to_string())?;
+            tar_args.push("-C".into());
+            tar_args.push(stage_str.into());
+            tar_args.push(PAYLOAD_DIR.into());
+        }
+
+        let tar_result = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            // safe_command sets no kill_on_drop, so a timed-out (dropped) future
+            // would otherwise leave `tar` running in the background against the
+            // staged plaintext copy below — see git_build.rs/deploy.rs's fetch
+            // fixes and database.rs:317, migration.rs:91, database_backup.rs:424,
+            // security_scanner.rs:633 for the same fix elsewhere in this crate.
+            safe_command("tar").args(&tar_args).kill_on_drop(true).output(),
+        )
+        .await;
+
+        // The staged dumps are a full plaintext copy of the site's data — remove
+        // them whatever happened to tar.
+        if let Some(stage) = &staging {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+
+        let output = tar_result
+            .map_err(|_| "Backup timed out (5 minutes)".to_string())?
+            .map_err(|e| format!("Failed to run tar: {e}"))?;
+
         let stderr = String::from_utf8_lossy(&output.stderr);
-        std::fs::remove_file(&filepath).ok();
-        return Err(format!("Backup failed: {stderr}"));
+        let tar_ok = output.status.success()
+            || (is_benign_tar_exit_one(output.status, &stderr, &site_root)
+                && std::fs::metadata(&filepath)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false));
+        if !tar_ok {
+            std::fs::remove_file(&filepath).ok();
+            return Err(format!("Backup failed: {stderr}"));
+        }
+        if !output.status.success() {
+            tracing::warn!(
+                "Backup for {domain}: tar completed with exit 1 (non-DB live files changed during archival): {}",
+                stderr.trim()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&filepath, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     let meta = std::fs::metadata(&filepath)
@@ -1271,6 +2362,472 @@ mod db_payload_tests {
         set(0o600);
         restore_single_file(domain, &backup.filename, "public/shared.txt").await.expect("single");
         assert_eq!(mode(), 0o660);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn benign_tar_exit_one_accepts_logs_and_dirs_but_rejects_databases_and_fatal_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        let root = std::env::temp_dir().join(format!("dp-tar-benign-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let mut magic = SQLITE_MAGIC.to_vec();
+        magic.extend_from_slice(&[0u8; 100]);
+        std::fs::write(root.join("data/store"), &magic).unwrap();
+
+        let exit1 = std::process::ExitStatus::from_raw(1 << 8);
+        let exit2 = std::process::ExitStatus::from_raw(2 << 8);
+
+        // Ordinary live logs, sessions, and directory mtime changes are benign
+        assert!(is_benign_tar_exit_one(
+            exit1,
+            "tar: ./database: file changed as we read it\ntar: ./storage/logs/app.log: file changed as we read it\n",
+            &root,
+        ));
+        assert!(is_benign_tar_exit_one(
+            exit1,
+            "tar: ./storage/sessions/abc: file removed before we read it\n",
+            &root,
+        ));
+        // Any database file (.sqlite, .db, or extensionless magic-header DB) is NOT benign
+        assert!(!is_benign_tar_exit_one(
+            exit1,
+            "tar: ./database/database.sqlite: file changed as we read it\n",
+            &root,
+        ));
+        assert!(!is_benign_tar_exit_one(
+            exit1,
+            "tar: ./database/app.db: file changed as we read it\n",
+            &root,
+        ));
+        assert!(!is_benign_tar_exit_one(
+            exit1,
+            "tar: ./data/store: file changed as we read it\n",
+            &root,
+        ));
+        // Fatal errors, exit 2, and empty stderr are rejected
+        assert!(!is_benign_tar_exit_one(exit1, "", &root));
+        assert!(!is_benign_tar_exit_one(
+            exit2,
+            "tar: ./storage/logs/app.log: file changed as we read it\n",
+            &root,
+        ));
+        assert!(!is_benign_tar_exit_one(
+            exit1,
+            "tar: ./storage/logs/app.log: file changed as we read it\ntar: ./secret: Cannot open: Permission denied\n",
+            &root,
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_sqlite_files_detects_by_magic_header_including_db_and_skips_symlinks_and_vendor() {
+        let root = std::env::temp_dir().join(format!("dp-sqlite-scan-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("dp-sqlite-out-{}.db", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("database")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/pkg")).unwrap();
+
+        let mut real_header = SQLITE_MAGIC.to_vec();
+        real_header.extend_from_slice(&[0u8; 100]);
+        std::fs::write(&outside, &real_header).unwrap();
+        std::fs::write(root.join("database/database.sqlite"), &real_header).unwrap();
+        std::fs::write(root.join("database/app.db"), &real_header).unwrap();
+        std::fs::write(root.join("database/extensionless"), &real_header).unwrap();
+        std::fs::write(root.join("database/app.db-wal"), &real_header).unwrap();
+        std::fs::write(root.join("database/not-a-db.sqlite"), b"plain text longer than 100 bytes............................................................................................").unwrap();
+        std::fs::write(root.join("vendor/pkg/test.db"), &real_header).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("database/link.db")).unwrap();
+
+        let found: Vec<PathBuf> = find_sqlite_files(&root)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.rel)
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("database/app.db"),
+                PathBuf::from("database/database.sqlite"),
+                PathBuf::from("database/extensionless"),
+            ]
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_untrusted_sqlite_nofollow_preserves_mode_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dp-nofollow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut magic = SQLITE_MAGIC.to_vec();
+        magic.extend_from_slice(&[0u8; 100]);
+        let real = root.join("real.db");
+        std::fs::write(&real, &magic).unwrap();
+
+        // Regular file copies cleanly and preserves 0660 mode
+        let dst = root.join("trusted/app.db");
+        copy_untrusted_sqlite_nofollow(&real, &dst, 0o660).unwrap();
+        let mode = std::fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "original database mode 0660 must be preserved");
+
+        // Symlink in untrusted stage is refused
+        let link = root.join("evil.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = copy_untrusted_sqlite_nofollow(&link, &root.join("trusted/evil.db"), 0o600);
+        assert!(err.is_err(), "symlinked snapshot output must be refused");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_snapshot_owner_refuses_root_and_foreign_uid() {
+        // Must never run sqlite3 as root (no (0, 0) fallback).
+        assert!(validate_snapshot_owner(0, 0, 0, "app.db").is_err());
+        assert!(validate_snapshot_owner(33, 0, 0, "app.db").is_err());
+        // Root-owned DB inside a site tree must be refused rather than run as root.
+        assert!(validate_snapshot_owner(0, 33, 33, "app.db").is_err());
+        // Foreign tenant UID (e.g. 999) must be refused instead of adopted.
+        assert!(validate_snapshot_owner(999, 33, 33, "app.db").is_err());
+        // Expected site owner is accepted.
+        assert_eq!(validate_snapshot_owner(33, 33, 33, "app.db").unwrap(), (33, 33));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_snapshot_ignores_folder_swap_between_scan_and_snapshot() {
+        use std::os::unix::fs::symlink;
+        if std::process::Command::new("sqlite3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "dockpanel-backup-swap-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let site = base.join("site");
+        let real_dir = site.join("public/data");
+        let outside_dir = base.join("outside-uid999");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let real_db = real_dir.join("app.db");
+        let outside_db = outside_dir.join("app.db");
+        assert!(std::process::Command::new("sqlite3")
+            .args([real_db.to_str().unwrap(), "CREATE TABLE t(v TEXT); INSERT INTO t VALUES('REAL_SITE_DATA');"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("sqlite3")
+            .args([outside_db.to_str().unwrap(), "CREATE TABLE t(v TEXT); INSERT INTO t VALUES('FOREIGN_TENANT_SECRET');"])
+            .status()
+            .unwrap()
+            .success());
+
+        // 1. Scan captures open directory handles (O_NOFOLLOW | O_DIRECTORY).
+        let targets = find_sqlite_files(&site).expect("scan should find real app.db");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].rel, PathBuf::from("public/data/app.db"));
+
+        // 2. Swap `public/data` for a symlink pointing outside the site tree
+        //    between scan and snapshot (exact TOCTOU folder-swap attack).
+        let moved_away = base.join("moved-real-data");
+        std::fs::rename(&real_dir, &moved_away).unwrap();
+        symlink(&outside_dir, &real_dir).unwrap();
+
+        // 3. Snapshot must anchor via the held parent_fd and capture REAL_SITE_DATA,
+        //    never following the swapped symlink to FOREIGN_TENANT_SECRET.
+        let stage = stage_sqlite_snapshots_with_bin(
+            &site,
+            &targets,
+            &format!("swap-{}", uuid::Uuid::new_v4().simple()),
+            "sqlite3",
+        )
+        .await
+        .expect("handle-anchored snapshot should succeed against original inode");
+
+        let staged_db = stage.join("public/data/app.db");
+        let out = std::process::Command::new("sqlite3")
+            .args([staged_db.to_str().unwrap(), "SELECT v FROM t;"])
+            .output()
+            .unwrap();
+        let val = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(val.trim(), "REAL_SITE_DATA");
+        assert!(!val.contains("FOREIGN_TENANT_SECRET"));
+
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stage_sqlite_snapshots_fails_loudly_when_sqlite3_is_missing() {
+        let root = std::env::temp_dir().join(format!("dp-nosql-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("database")).unwrap();
+        let mut magic = SQLITE_MAGIC.to_vec();
+        magic.extend_from_slice(&[0u8; 100]);
+        std::fs::write(root.join("database/app.db"), &magic).unwrap();
+
+        let targets = find_sqlite_files(&root).unwrap();
+        assert_eq!(targets.len(), 1);
+        let res = stage_sqlite_snapshots_with_bin(
+            &root,
+            &targets,
+            &format!("test-{}", uuid::Uuid::new_v4()),
+            "definitely-nonexistent-sqlite3-binary",
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "missing sqlite3 must fail the backup loudly rather than falling back to raw tar"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_scratch_dir_uses_on_disk_var_lib_dockpanel_with_0711_parent_and_0700_run_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            SQLITE_SCRATCH_ROOT.starts_with("/var/lib/dockpanel/"),
+            "production SQLite scratch root must live on disk under /var/lib/dockpanel"
+        );
+        assert!(
+            !SQLITE_SCRATCH_ROOT.starts_with("/tmp"),
+            "production SQLite scratch root must never live on /tmp tmpfs"
+        );
+
+        let base = std::env::temp_dir().join(format!("dp-scratch-mode-{}", uuid::Uuid::new_v4()));
+        let parent = base.join("sqlite-snapshots");
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+
+        let run_dir = prepare_unpriv_sqlite_scratch_dir(&parent, uid, gid)
+            .expect("scratch dir creation should succeed");
+        let parent_mode = std::fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o777;
+        let run_mode = std::fs::symlink_metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o711, "scratch parent must be 0711 (traversable, non-listable)");
+        assert_eq!(run_mode, 0o700, "per-run scratch dir must be 0700");
+
+        // A symlinked scratch root must be refused.
+        let link_root = base.join("symlink-root");
+        std::os::unix::fs::symlink(&parent, &link_root).unwrap();
+        assert!(
+            prepare_unpriv_sqlite_scratch_dir(&link_root, uid, gid).is_err(),
+            "symlinked scratch root must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_snapshot_handles_apostrophe_glob_chars_and_wal_journal_mode() {
+        if std::process::Command::new("sqlite3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "dockpanel-backup-names-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let apos_db = data_dir.join("it's.db");
+        let glob_db = data_dir.join("a*[1]?.db");
+        assert!(std::process::Command::new("sqlite3")
+            .args([
+                apos_db.to_str().unwrap(),
+                "PRAGMA journal_mode=WAL; PRAGMA user_version=42; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('apos_ok');",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("sqlite3")
+            .args([
+                glob_db.to_str().unwrap(),
+                "CREATE TABLE t(v TEXT); INSERT INTO t VALUES('glob_ok');",
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let targets = find_sqlite_files(&base).expect("apostrophe and glob DB names should be accepted");
+        assert_eq!(targets.len(), 2);
+
+        let stage = stage_sqlite_snapshots_with_bin(
+            &base,
+            &targets,
+            &format!("names-{}", uuid::Uuid::new_v4().simple()),
+            "sqlite3",
+        )
+        .await
+        .expect("snapshots for it's.db and a*[1]?.db should succeed");
+
+        let out_apos = std::process::Command::new("sqlite3")
+            .args([
+                stage.join("data/it's.db").to_str().unwrap(),
+                "SELECT v FROM t; PRAGMA user_version; PRAGMA journal_mode;",
+            ])
+            .output()
+            .unwrap();
+        let apos_txt = String::from_utf8_lossy(&out_apos.stdout);
+        assert!(apos_txt.contains("apos_ok"), "unexpected apos output: {apos_txt}");
+        assert!(apos_txt.contains("42"), "user_version must survive VACUUM INTO: {apos_txt}");
+        assert!(apos_txt.contains("delete"), "VACUUM INTO writes journal_mode=delete: {apos_txt}");
+
+        let out_glob = std::process::Command::new("sqlite3")
+            .args([
+                stage.join("data/a*[1]?.db").to_str().unwrap(),
+                "SELECT v FROM t;",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out_glob.stdout).trim(), "glob_ok");
+
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_sqlite_files_and_open_nofollow_do_not_hang_on_fifo_swap() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let base = std::env::temp_dir().join(format!("dp-fifo-swap-{}", uuid::Uuid::new_v4()));
+        let site = base.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+
+        let fifo_path = site.join("trap.db");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // 1. Direct FIFO checks must return immediately (never block for a writer).
+        let start = Instant::now();
+        assert!(!is_sqlite_file(&fifo_path), "FIFO must never be classified as SQLite");
+        assert!(
+            copy_untrusted_sqlite_nofollow(&fifo_path, &base.join("out.db"), 0o600).is_err(),
+            "FIFO snapshot output must be refused immediately"
+        );
+        assert!(
+            find_sqlite_files(&site).unwrap().is_empty(),
+            "FIFO in site tree must be skipped without blocking"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "direct FIFO checks took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Concurrent swap loop exchanging a real SQLite header file and a FIFO
+        //    under the same filename while find_sqlite_files() scans repeatedly.
+        let regular_path = base.join("real.db");
+        let mut magic = SQLITE_MAGIC.to_vec();
+        magic.extend_from_slice(&[0u8; 100]);
+        std::fs::write(&regular_path, &magic).unwrap();
+
+        let target_in_site = site.join("racing.db");
+        let backup_fifo = base.join("swap.fifo");
+        let c_swap_fifo = std::ffi::CString::new(backup_fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_swap_fifo.as_ptr(), 0o600) }, 0);
+        std::fs::copy(&regular_path, &target_in_site).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let site_target_bg = target_in_site.clone();
+        let fifo_bg = backup_fifo.clone();
+        let swapper = std::thread::spawn(move || {
+            let mut a = site_target_bg;
+            let mut b = fifo_bg;
+            let c_a = std::ffi::CString::new(a.as_os_str().as_bytes()).unwrap();
+            let c_b = std::ffi::CString::new(b.as_os_str().as_bytes()).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                // Use atomic RENAME_EXCHANGE on Linux when available, falling back
+                // to two-step rename otherwise.
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let rc = libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        c_a.as_ptr(),
+                        libc::AT_FDCWD,
+                        c_b.as_ptr(),
+                        libc::RENAME_EXCHANGE,
+                    );
+                    if rc != 0 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let tmp = a.with_extension("tmp");
+                    let _ = std::fs::rename(&a, &tmp);
+                    let _ = std::fs::rename(&b, &a);
+                    let _ = std::fs::rename(&tmp, &b);
+                }
+            }
+        });
+
+        let loop_start = Instant::now();
+        for _ in 0..200 {
+            let _ = find_sqlite_files(&site);
+            assert!(
+                loop_start.elapsed() < Duration::from_secs(5),
+                "find_sqlite_files hung during concurrent FIFO swap loop"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_stale_sqlite_staging_reclaims_orphans_and_preserves_other_entries() {
+        let base = std::env::temp_dir().join(format!("dp-sweep-{}", uuid::Uuid::new_v4()));
+        let scratch = base.join("sqlite-snapshots");
+        let stage = base.join(".staging");
+        std::fs::create_dir_all(scratch.join("dp-sqlite-u-orphaned-1")).unwrap();
+        std::fs::write(scratch.join("dp-sqlite-u-orphaned-1/snap.sqlite"), b"stale").unwrap();
+        std::fs::create_dir_all(scratch.join("keep-unrelated")).unwrap();
+
+        std::fs::create_dir_all(stage.join("example.com-2026-sqlite")).unwrap();
+        std::fs::write(stage.join("example.com-2026-sqlite/app.db"), b"stale").unwrap();
+        std::fs::create_dir_all(stage.join("example.com-2026-mysql")).unwrap();
+
+        // Symlink matching the pattern must never be followed or deleted target-side.
+        let outside = base.join("outside-keep");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, scratch.join("dp-sqlite-u-symlink")).unwrap();
+
+        cleanup_stale_sqlite_staging_at(&scratch, &stage);
+
+        assert!(!scratch.join("dp-sqlite-u-orphaned-1").exists());
+        assert!(scratch.join("keep-unrelated").exists());
+        assert!(!stage.join("example.com-2026-sqlite").exists());
+        assert!(stage.join("example.com-2026-mysql").exists());
+        assert!(outside.join("precious.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

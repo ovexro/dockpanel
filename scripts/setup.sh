@@ -684,16 +684,16 @@ install_dependencies() {
     # the database backup job was never installed and the panel's Cron page answered
     # 502 "`crontab -l` failed to run: No such file or directory" (measured on a
     # throwaway Debian 13 VPS, 2026-11-28).
-    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron"
+    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3"
     if [ "$PKG_MGR" = "apt" ]; then
         # gnupg + lsb-release only exist/matter on Debian-based
         run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release)" \
-            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron
+            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3
         systemctl enable --now cron >/dev/null 2>&1 || true
     else
         # RHEL-family names the ssh client package openssh-clients (plural), and cron cronie.
         run "Installing base packages (${BASE_PKGS})" \
-            pkg_install curl openssl ca-certificates openssh-clients cronie
+            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite
         systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 
