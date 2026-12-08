@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.252.0]
+
 ### Fixed — saving the SMTP notification settings removed the mail server (#193)
 
 Update before you save SMTP settings on a server that runs DockPanel's mail server.
