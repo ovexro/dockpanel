@@ -1,4 +1,5 @@
 use crate::safe_cmd::{safe_command, DockerEnvFile};
+use crate::services::encryption;
 
 #[derive(serde::Serialize)]
 pub struct VerificationResult {
@@ -122,6 +123,7 @@ pub async fn verify_db_backup(
     db_type: &str,
     db_name: &str,
     filename: &str,
+    encryption_key: Option<&str>,
 ) -> Result<VerificationResult, String> {
     let start = std::time::Instant::now();
     let mut checks = Vec::new();
@@ -150,17 +152,39 @@ pub async fn verify_db_backup(
     let container_name = format!("dockpanel-verify-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let test_password = "verify_test_pass_12345";
 
-    // Check 2: Spin up temporary database container and restore
-    let restore_ok = match db_type {
-        "mysql" | "mariadb" => verify_mysql_restore(&backup_path, &container_name, db_name, test_password, &mut checks).await,
-        "postgres" | "postgresql" => verify_postgres_restore(&backup_path, &container_name, db_name, test_password, &mut checks).await,
-        _ => {
-            checks.push(VerificationCheck {
-                name: "restore".into(),
-                passed: false,
-                message: format!("Unsupported DB type for verification: {db_type}"),
-            });
-            false
+    // Check 2: an encrypted dump is verified through a temporary plaintext copy.
+    let plaintext = encryption::plaintext_of(&backup_path, encryption_key).await;
+    match &plaintext {
+        Ok(Some(_)) => checks.push(VerificationCheck {
+            name: "decrypt".into(),
+            passed: true,
+            message: "Integrity tag valid, backup decrypted".into(),
+        }),
+        Ok(None) => {}
+        Err(e) => checks.push(VerificationCheck {
+            name: "decrypt".into(),
+            passed: false,
+            message: e.clone(),
+        }),
+    }
+
+    // Check 3: Spin up temporary database container and restore
+    let restore_ok = match &plaintext {
+        Err(_) => false,
+        Ok(copy) => {
+            let dump = copy.as_ref().map_or(backup_path.as_str(), |c| c.path());
+            match db_type {
+                "mysql" | "mariadb" => verify_mysql_restore(dump, &container_name, db_name, test_password, &mut checks).await,
+                "postgres" | "postgresql" => verify_postgres_restore(dump, &container_name, db_name, test_password, &mut checks).await,
+                _ => {
+                    checks.push(VerificationCheck {
+                        name: "restore".into(),
+                        passed: false,
+                        message: format!("Unsupported DB type for verification: {db_type}"),
+                    });
+                    false
+                }
+            }
         }
     };
 

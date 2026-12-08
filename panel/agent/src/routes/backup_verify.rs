@@ -40,13 +40,20 @@ pub struct VerifyDbRequest {
     pub db_type: String,
     pub db_name: String,
     pub filename: String,
+    /// Passphrase, when the backup is encrypted.
+    pub encryption_key: Option<String>,
 }
 
 /// POST /backups/verify/database — Verify a database backup by restoring to temp container.
 async fn verify_database(
     Json(req): Json<VerifyDbRequest>,
 ) -> Result<Json<backup_verify::VerificationResult>, ApiErr> {
-    let result = backup_verify::verify_db_backup(&req.db_type, &req.db_name, &req.filename)
+    let result = backup_verify::verify_db_backup(
+        &req.db_type,
+        &req.db_name,
+        &req.filename,
+        req.encryption_key.as_deref(),
+    )
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(result))

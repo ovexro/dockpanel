@@ -5,6 +5,7 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::services::backup_policy_executor::database_check_body;
 use crate::auth::{AdminUser, AuthUser, ServerScope};
 use crate::error::{internal_error, err, agent_error, paginate, require_admin, ApiError};
 use crate::services::activity;
@@ -1546,6 +1547,7 @@ pub async fn trigger_verify(
     let db = state.db.clone();
     let backup_type = req.backup_type.clone();
     let backup_id = req.backup_id;
+    let jwt_secret = state.config.jwt_secret.clone();
 
     // Run verification async
     tokio::spawn(async move {
@@ -1567,23 +1569,13 @@ pub async fn trigger_verify(
                     }
                 }
             }
-            "database" => {
-                let row = sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT db_type, db_name, filename FROM database_backups WHERE id = $1"
-                ).bind(backup_id).fetch_optional(&db).await;
-
-                match row {
-                    Ok(Some((db_type, db_name, filename))) => {
-                        let body = serde_json::json!({ "db_type": db_type, "db_name": db_name, "filename": filename });
-                        agent.post("/backups/verify/database", Some(body)).await.map_err(|e| e.to_string())
-                    }
-                    Ok(None) => Err("Database backup not found".to_string()),
-                    Err(e) => {
-                        tracing::warn!("DB error fetching database backup for verification: {e}");
-                        Err(format!("Database error: {e}"))
-                    }
-                }
-            }
+            "database" => match database_check_body(&db, &jwt_secret, backup_id).await {
+                Ok(body) => agent
+                    .post_long("/backups/verify/database", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
             "volume" => {
                 let row = sqlx::query_as::<_, (String, String)>(
                     "SELECT container_name, filename FROM volume_backups WHERE id = $1"
@@ -1742,6 +1734,7 @@ pub async fn trigger_drill(
     let db = state.db.clone();
     let backup_type = req.backup_type.clone();
     let backup_id = req.backup_id;
+    let jwt_secret = state.config.jwt_secret.clone();
 
     // Run drill async. Uses post_long: a plain `post` caps the whole round trip at 60s,
     // but the agent-side restore this triggers is budgeted 220s (database) to 360s
@@ -1768,27 +1761,13 @@ pub async fn trigger_drill(
                     }
                 }
             }
-            "database" => {
-                let row = sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT db_type, db_name, filename FROM database_backups WHERE id = $1"
-                ).bind(backup_id).fetch_optional(&db).await;
-
-                match row {
-                    Ok(Some((db_type, db_name, filename))) => {
-                        let body = serde_json::json!({
-                            "db_type": db_type,
-                            "db_name": db_name,
-                            "filename": filename,
-                        });
-                        agent.post_long("/backups/drill/db", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS).await.map_err(|e| e.to_string())
-                    }
-                    Ok(None) => Err("Database backup not found".to_string()),
-                    Err(e) => {
-                        tracing::warn!("DB error fetching database backup for drill: {e}");
-                        Err(format!("Database error: {e}"))
-                    }
-                }
-            }
+            "database" => match database_check_body(&db, &jwt_secret, backup_id).await {
+                Ok(body) => agent
+                    .post_long("/backups/drill/db", Some(body), crate::services::agent::DRILL_TIMEOUT_SECS)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
             "volume" => {
                 let row = sqlx::query_as::<_, (String, String)>(
                     "SELECT container_name, filename FROM volume_backups WHERE id = $1"

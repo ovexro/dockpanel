@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — encrypted database backups failed verification and restore drills (#203)
+
+- Verification and restore drills never decrypted the backup, so every encrypted database backup was reported as failed. Restoring them worked. **Press Verify again** on backups already marked failed; they are not re-checked by themselves. Remote servers need their agent updated.
+- The SHA-256 shown for an encrypted backup was that of the unencrypted dump. It is now that of the file kept and uploaded. Backups made earlier keep the old value.
+- Encrypting or restoring a large encrypted dump could exceed the agent's memory limit and kill it, leaving the unencrypted dump on disk. The file is now processed in small pieces.
+- Verifying a database backup may take up to 7 minutes instead of failing after 60 seconds.
+
 ## [2.252.0]
 
 ### Fixed — saving the SMTP notification settings removed the mail server (#193)

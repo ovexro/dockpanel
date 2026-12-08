@@ -1,7 +1,8 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::services::agent::AgentRegistry;
+use crate::services::agent::{AgentError, AgentRegistry, DRILL_TIMEOUT_SECS};
+use crate::services::backup_policy_executor::database_check_body;
 use crate::services::notifications;
 
 /// Run the backup verifier — every 6 hours, picks unverified backups and verifies them.
@@ -10,7 +11,7 @@ use crate::services::notifications;
 /// read on the host that wrote it. Verifying a member's backup against the panel's disk
 /// finds nothing, marks a good archive `failed`, and — because the driving queries skip
 /// any backup that already has a verification row — never looks at it again.
-pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync::broadcast::Receiver<()>) {
+pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shutdown_rx: tokio::sync::broadcast::Receiver<()>) {
     tracing::info!("Backup verifier started");
 
     // Initial delay: 5 minutes after startup
@@ -27,7 +28,7 @@ pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = tick(&db, &agents).await {
+                if let Err(e) = tick(&db, &agents, &jwt_secret).await {
                     tracing::error!("Backup verifier error: {e}");
                 }
             }
@@ -39,7 +40,7 @@ pub async fn run(db: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync
     }
 }
 
-async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
+async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(), String> {
     // Find policies that have verify_after_backup enabled
     let policies_exist: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM backup_policies WHERE verify_after_backup = TRUE AND enabled = TRUE"
@@ -65,15 +66,15 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
     .fetch_all(db).await.map_err(|e| e.to_string())?;
 
     for (backup_id, domain, filename, server_id) in &site_backups {
-        verify_one(db, agents, *server_id, "site", *backup_id, domain, filename, None, None).await;
+        verify_one(db, agents, jwt_secret, *server_id, "site", *backup_id, domain, filename).await;
     }
 
     // Database backups resolve their server through the site that owns the database,
     // not through `database_backups.server_id`: that column is nullable and a policy
     // with no server writes NULL into it. `sites.server_id` is NOT NULL, so this join
     // cannot produce an ambiguous host. Same join `create_db_backup` already makes.
-    let db_backups: Vec<(Uuid, String, String, String, Uuid)> = sqlx::query_as(
-        "SELECT db.id, db.db_type, db.db_name, db.filename, s.server_id FROM database_backups db \
+    let db_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+        "SELECT db.id, db.db_name, db.filename, s.server_id FROM database_backups db \
          JOIN databases d ON d.id = db.database_id \
          JOIN sites s ON s.id = d.site_id \
          LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
@@ -82,8 +83,8 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
     )
     .fetch_all(db).await.map_err(|e| e.to_string())?;
 
-    for (backup_id, db_type, db_name, filename, server_id) in &db_backups {
-        verify_one(db, agents, *server_id, "database", *backup_id, db_name, filename, Some(db_type), None).await;
+    for (backup_id, db_name, filename, server_id) in &db_backups {
+        verify_one(db, agents, jwt_secret, *server_id, "database", *backup_id, db_name, filename).await;
     }
 
     // A volume backup has no site to join through, so `vb.server_id` is the only
@@ -109,7 +110,7 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
             );
             continue;
         };
-        verify_one(db, agents, *sid, "volume", *backup_id, container_name, filename, None, Some(container_name.as_str())).await;
+        verify_one(db, agents, jwt_secret, *sid, "volume", *backup_id, container_name, filename).await;
     }
 
     // "considered", not "verified": a row whose server is unreachable is skipped
@@ -126,13 +127,12 @@ async fn tick(db: &PgPool, agents: &AgentRegistry) -> Result<(), String> {
 async fn verify_one(
     db: &PgPool,
     agents: &AgentRegistry,
+    jwt_secret: &str,
     server_id: Uuid,
     backup_type: &str,
     backup_id: Uuid,
     name: &str,
     filename: &str,
-    db_type: Option<&str>,
-    container_name: Option<&str>,
 ) {
     // Resolve BEFORE inserting the record. A verification row is written 'running'
     // and the driving queries skip any backup that already has one, so a row created
@@ -169,19 +169,14 @@ async fn verify_one(
             let body = serde_json::json!({ "domain": name, "filename": filename });
             agent.post("/backups/verify/site", Some(body)).await
         }
-        "database" => {
-            let body = serde_json::json!({
-                "db_type": db_type.unwrap_or("postgres"),
-                "db_name": name,
-                "filename": filename,
-            });
-            agent.post("/backups/verify/database", Some(body)).await
-        }
+        "database" => match database_check_body(db, jwt_secret, backup_id).await {
+            Ok(body) => {
+                agent.post_long("/backups/verify/database", Some(body), DRILL_TIMEOUT_SECS).await
+            }
+            Err(e) => Err(AgentError::Request(e)),
+        },
         "volume" => {
-            let body = serde_json::json!({
-                "container_name": container_name.unwrap_or(name),
-                "filename": filename,
-            });
+            let body = serde_json::json!({ "container_name": name, "filename": filename });
             agent.post("/backups/verify/volume", Some(body)).await
         }
         _ => return,

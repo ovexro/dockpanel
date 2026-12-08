@@ -1,4 +1,5 @@
 use crate::safe_cmd::{safe_command, DockerEnvFile};
+use crate::services::encryption;
 
 /// Result of an end-to-end backup drill (extract → scratch container → HTTP probe → teardown).
 /// Distinct from `backup_verify::VerificationResult`: a drill *runs* the restored backup,
@@ -198,6 +199,7 @@ pub async fn drill_db_backup(
     db_type: &str,
     db_name: &str,
     filename: &str,
+    encryption_key: Option<&str>,
 ) -> Result<DrillResult, String> {
     let start = std::time::Instant::now();
 
@@ -213,16 +215,23 @@ pub async fn drill_db_backup(
         return Err("Backup file not found".to_string());
     }
 
+    // An encrypted dump is drilled from a temporary plaintext copy.
+    let plaintext = match encryption::plaintext_of(&backup_path, encryption_key).await {
+        Ok(copy) => copy,
+        Err(e) => return Ok(drill_failure(start, format!("Could not decrypt backup: {e}"))),
+    };
+    let dump = plaintext.as_ref().map_or(backup_path.as_str(), |c| c.path());
+
     let drill_id = uuid::Uuid::new_v4().to_string();
     let container_name = format!("dockpanel-drill-db-{}", &drill_id[..8]);
     let test_password = "drill_test_pass_12345";
 
     let result = match db_type {
         "mysql" | "mariadb" => {
-            run_mysql_drill(&backup_path, &container_name, db_name, test_password, start).await
+            run_mysql_drill(dump, &container_name, db_name, test_password, start).await
         }
         "postgres" | "postgresql" => {
-            run_postgres_drill(&backup_path, &container_name, db_name, test_password, start).await
+            run_postgres_drill(dump, &container_name, db_name, test_password, start).await
         }
         _ => drill_failure(start, format!("Unsupported DB type for drill: {db_type}")),
     };

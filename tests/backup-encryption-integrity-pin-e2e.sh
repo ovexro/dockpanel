@@ -98,7 +98,8 @@ ENC=panel/agent/src/services/encryption.rs
 ENC_C=$(code "$ENC")
 
 ENCRYPT_BODY=$(fnbody "$ENC_C" "encrypt_file")
-DECRYPT_BODY=$(fnbody "$ENC_C" "decrypt_file")
+APPEND_BODY=$(fnbody "$ENC_C" "append_tag")
+DECRYPT_BODY=$(fnbody "$ENC_C" "decrypt_copy")
 
 # ── §A crypto helpers + format constants exist ───────────────────────────
 echo "── §A HMAC helpers and format constants exist ──"
@@ -109,16 +110,16 @@ else
   bad "A1 derive_mac_key is missing — nothing below can be measuring the real fix"
 fi
 
-if has "$ENC_C" 'fn compute_tag'; then
-  ok "A2 compute_tag exists"
+if has "$ENC_C" 'fn mac_stream'; then
+  ok "A2 mac_stream exists"
 else
-  bad "A2 compute_tag is missing"
+  bad "A2 mac_stream is missing"
 fi
 
-if has "$ENC_C" 'fn verify_tag'; then
-  ok "A3 verify_tag exists"
+if has "$ENC_C" 'fn append_tag'; then
+  ok "A3 append_tag exists"
 else
-  bad "A3 verify_tag is missing"
+  bad "A3 append_tag is missing"
 fi
 
 if has "$ENC_C" 'MAC_MAGIC'; then
@@ -136,37 +137,37 @@ fi
 # ── §B encrypt_file: tag AFTER confirmed success, not before ────────────
 echo "── §B encrypt_file tags only a confirmed-good ciphertext ──"
 
-if has "$ENCRYPT_BODY" 'compute_tag'; then
-  ok "B1 encrypt_file calls compute_tag"
+if has "$ENCRYPT_BODY" 'append_tag' && has "$APPEND_BODY" 'mac_stream'; then
+  ok "B1 encrypt_file tags its output through append_tag"
 else
-  bad "B1 encrypt_file does not call compute_tag — no tag is ever written"
+  bad "B1 encrypt_file does not tag its output — no tag is ever written"
 fi
 
-if before "$ENCRYPT_BODY" "output.status.success" "compute_tag("; then
-  ok "B2 the openssl success check precedes compute_tag — a failed/partial encrypt is never tagged"
+if before "$ENCRYPT_BODY" "output.status.success" "append_tag("; then
+  ok "B2 the openssl success check precedes append_tag — a failed/partial encrypt is never tagged"
 else
-  bad "B2 compute_tag runs before (or without) confirming openssl succeeded — could tag garbage"
+  bad "B2 append_tag runs before (or without) confirming openssl succeeded — could tag garbage"
 fi
 
-if has "$ENCRYPT_BODY" '\.append\(true\)'; then
+if has "$APPEND_BODY" '\.append\(true\)'; then
   ok "B3 the tag is appended to the ciphertext file, not written to a side channel"
 else
   bad "B3 no append-mode write found — where does the tag actually go?"
 fi
 
 # ── §C decrypt_file: verify BEFORE decrypting ────────────────────────────
-echo "── §C decrypt_file verifies the tag before openssl ever runs ──"
+echo "── §C decrypt_copy verifies the tag before openssl ever runs ──"
 
-if has "$DECRYPT_BODY" 'verify_tag'; then
-  ok "C1 decrypt_file calls verify_tag"
+if has "$DECRYPT_BODY" 'verify_slice'; then
+  ok "C1 decrypt_copy verifies the tag"
 else
-  bad "C1 decrypt_file does not call verify_tag — a tampered backup would decrypt unchecked"
+  bad "C1 decrypt_copy does not verify the tag — a tampered backup would decrypt unchecked"
 fi
 
-if before "$DECRYPT_BODY" "verify_tag(" "safe_command(\"openssl\")"; then
-  ok "C2 verify_tag precedes the openssl child spawn — verify-then-decrypt, not the reverse"
+if before "$DECRYPT_BODY" "verify_slice(" "safe_command(\"openssl\")"; then
+  ok "C2 the tag check precedes the openssl child spawn — verify-then-decrypt, not the reverse"
 else
-  bad "C2 verify_tag runs at or after the openssl spawn — present-but-too-late is the same as absent"
+  bad "C2 the tag check runs at or after the openssl spawn — present-but-too-late is the same as absent"
 fi
 
 if has "$DECRYPT_BODY" "integrity check failed"; then
@@ -179,7 +180,7 @@ fi
 echo "── §D a backup with no trailer falls back to the old path ──"
 
 if has "$DECRYPT_BODY" 'has_tag'; then
-  ok "D1 decrypt_file branches on whether a trailer is present"
+  ok "D1 decrypt_copy branches on whether a trailer is present"
 else
   bad "D1 no has_tag-style branch — every old backup would now fail to decrypt"
 fi
@@ -204,6 +205,40 @@ if [ -f "$DOC" ] && grep -qi "HMAC-SHA256" "$DOC"; then
   ok "E2 $DOC describes the encrypt-then-MAC scheme actually shipped"
 else
   bad "E2 $DOC does not mention the HMAC integrity tag"
+fi
+
+# ── §G every reader of an encrypted dump decrypts it first (GH #203) ──────
+echo "── §G verify, drill and restore all read an encrypted dump through decryption ──"
+
+A=panel/agent/src
+READERS_OK=1
+for f in "$A/services/backup_verify.rs" "$A/services/backup_drill.rs" "$A/routes/database_backup.rs"; do
+  has "$(code "$f")" 'encryption::plaintext_of\(' || { READERS_OK=0; bad "G1 $f reads a dump without plaintext_of"; }
+done
+[ "$READERS_OK" = 1 ] && ok "G1 verification, drill and restore all go through plaintext_of"
+
+CALLERS=$(grep -rlE '"/backups/(verify/database|drill/db)"' panel/backend/src || true)
+UNKEYED=""
+for f in $CALLERS; do
+  has "$(code "$f")" 'database_check_body\(' || UNKEYED="$UNKEYED $f"
+done
+if [ -n "$CALLERS" ] && [ -z "$UNKEYED" ]; then
+  ok "G2 every backend caller builds the request with the key (database_check_body)"
+else
+  bad "G2 callers that send no encryption key:${UNKEYED:- none found at all}"
+fi
+
+if before "$(code "$A/routes/database_backup.rs")" "encrypt_file(" "compute_file_sha256(&enc_path)"; then
+  ok "G3 the recorded hash is taken from the encrypted file"
+else
+  bad "G3 the dump route records the hash of a plaintext that no longer exists"
+fi
+
+SHIPPED="${ENC_C%%#\[cfg(test)\]*}"
+if ! has "$SHIPPED" 'fs::read\(|read_to_end'; then
+  ok "G4 no backup is read into memory whole (the agent has MemoryMax)"
+else
+  bad "G4 encryption.rs reads a whole file into memory again — a large dump OOM-kills the agent"
 fi
 
 # ── §F live round trip: real openssl + a faithful HMAC replica ──────────

@@ -83,6 +83,39 @@ pub fn derive_backup_encryption_key(jwt_secret: &str) -> String {
     derive_backup_encryption_key_for_version(CURRENT_BACKUP_KEY_VERSION, jwt_secret)
 }
 
+/// Request body for the agent's database verification and restore-drill
+/// endpoints, which both restore the dump into a scratch engine.
+///
+/// All four callers (scheduled and on-demand, verify and drill) build it here:
+/// an encrypted dump is only readable with the key of the row's OWN
+/// `encryption_key_version`, and none of them used to send it (GH #203).
+pub async fn database_check_body(
+    db: &PgPool,
+    jwt_secret: &str,
+    backup_id: Uuid,
+) -> Result<serde_json::Value, String> {
+    let row: Option<(String, String, String, bool, i16)> = sqlx::query_as(
+        "SELECT db_type, db_name, filename, encrypted, encryption_key_version \
+         FROM database_backups WHERE id = $1",
+    )
+    .bind(backup_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("Database error: {e}"))?;
+
+    let (db_type, db_name, filename, encrypted, key_version) =
+        row.ok_or_else(|| "Database backup not found".to_string())?;
+    let encryption_key =
+        encrypted.then(|| derive_backup_encryption_key_for_version(key_version, jwt_secret));
+
+    Ok(serde_json::json!({
+        "db_type": db_type,
+        "db_name": db_name,
+        "filename": filename,
+        "encryption_key": encryption_key,
+    }))
+}
+
 /// A policy's off-site destination, resolved once per run.
 ///
 /// # Why this exists

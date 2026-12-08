@@ -165,13 +165,13 @@ else
 fi
 
 TICK_BODY=$(fnbody "$DRILL_SCHED_C" "tick")
-if has "$TICK_BODY" 'if dispatch_policy_drills\(db, agents, policy\)\.await \{'; then
+if has "$TICK_BODY" 'if dispatch_policy_drills\(db, agents, jwt_secret, policy\)\.await \{'; then
   ok "B3 tick() gates the last_drill_at UPDATE on dispatch_policy_drills actually returning true"
 else
   bad "B3 tick() no longer gates on dispatch_policy_drills' return value"
 fi
 
-if lacks "$TICK_BODY" 'dispatch_policy_drills\(db, agents, policy\)\.await;'; then
+if lacks "$TICK_BODY" 'dispatch_policy_drills\(db, agents, jwt_secret, policy\)\.await;'; then
   ok "B4 the old unconditional (unguarded) dispatch call is gone"
 else
   bad "B4 an unconditional dispatch_policy_drills call still exists — the stamp could run unconditionally again"

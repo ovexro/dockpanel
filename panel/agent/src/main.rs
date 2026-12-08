@@ -78,6 +78,7 @@ async fn main() {
     std::fs::create_dir_all("/etc/dockpanel/ssl").ok();
     std::fs::create_dir_all("/var/backups/dockpanel").ok();
     std::fs::create_dir_all("/var/backups/dockpanel/databases").ok();
+    services::encryption::clear_scratch(std::path::Path::new("/var/backups/dockpanel/databases"));
     std::fs::create_dir_all("/var/backups/dockpanel/volumes").ok();
     std::fs::create_dir_all("/var/backups/dockpanel/nginx-vhosts").ok();
 
