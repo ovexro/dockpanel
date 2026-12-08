@@ -60,23 +60,13 @@ fn web() -> Option<SiteUser> {
 fn sftp_account(domain: &str) -> Option<SiteUser> {
     let marked = marked_uid(Path::new(OWNER_MARKER_DIR), domain)?;
     let name = sftp_username(marked);
-    let c_name = std::ffi::CString::new(name.as_str()).ok()?;
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer refers to a live local of the size passed.
-    let rc = unsafe {
-        libc::getpwnam_r(c_name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found)
-    };
-    if rc != 0 || found.is_null() {
-        return None;
-    }
+    let (uid, gid) = crate::services::accounts::user_ids(&name)?;
     Some(SiteUser {
         name,
         // The panel allocates the uid and the gid as one number.
-        group: sftp_groupname(pwd.pw_gid as i32),
-        uid: pwd.pw_uid,
-        gid: pwd.pw_gid,
+        group: sftp_groupname(gid as i32),
+        uid,
+        gid,
         dedicated: true,
     })
 }

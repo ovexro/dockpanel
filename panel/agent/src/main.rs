@@ -261,12 +261,8 @@ async fn main() {
     {
         use std::os::unix::fs::PermissionsExt;
         let group_gid = ["www-data", "nginx"]
-            .iter()
-            .find_map(|name| {
-                let cname = std::ffi::CString::new(*name).ok()?;
-                let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
-                if grp.is_null() { None } else { Some(unsafe { (*grp).gr_gid }) }
-            });
+            .into_iter()
+            .find_map(services::accounts::group_id);
         if let Some(gid) = group_gid {
             let path = std::ffi::CString::new(SOCKET_PATH).expect("socket path null");
             // chown(socket, -1 (keep owner), gid) — sets group only.

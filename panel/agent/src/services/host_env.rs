@@ -227,32 +227,12 @@ fn detect_ca_bundle_from(
     DEFAULT_CA_BUNDLE
 }
 
-#[cfg(unix)]
 fn user_exists(name: &str) -> bool {
-    let Ok(cname) = std::ffi::CString::new(name) else {
-        return false;
-    };
-    let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
-    !pw.is_null()
+    crate::services::accounts::user_ids(name).is_some()
 }
 
-#[cfg(not(unix))]
-fn user_exists(_name: &str) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn group_exists(name: &str) -> bool {
-    let Ok(cname) = std::ffi::CString::new(name) else {
-        return false;
-    };
-    let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
-    !grp.is_null()
-}
-
-#[cfg(not(unix))]
-fn group_exists(_name: &str) -> bool {
-    false
+    crate::services::accounts::group_id(name).is_some()
 }
 
 /// Resolve the `(user, group)` pair for PHP site trees (`storage/`, `wp-content/`,

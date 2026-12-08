@@ -172,9 +172,9 @@ else
 fi
 
 if has "$HOST_ENV_CODE" 'pub fn web_log_group()' \
-   && has "$HOST_ENV_CODE" 'libc::getgrnam' \
+   && has "$HOST_ENV_CODE" 'services::accounts::group_id' \
    && ! has "$(cat "$HOST_ENV")" '#[allow(dead_code)]'; then
-  ok "web_log_group resolves host group via libc::getgrnam with zero #[allow(dead_code)] helpers"
+  ok "web_log_group resolves host group via the thread-safe account lookup with zero #[allow(dead_code)] helpers"
 else
   bad "web_log_group missing or host_env.rs still carries #[allow(dead_code)] helpers"
 fi

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the agent could crash when two tasks looked up a system user at once
+
+- The released binaries use a C library (musl) where the usual user and group lookup is not safe to call from several threads, and the agent did call it that way. Two file, backup or cron operations starting at the same moment could kill the agent with a segmentation fault; systemd restarted it, and the operation in progress was lost.
+
 ## [2.253.0]
 
 ### Fixed — the WAF could not be enabled on Ubuntu and Debian (#204)

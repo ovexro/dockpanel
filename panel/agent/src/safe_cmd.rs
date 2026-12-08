@@ -40,18 +40,8 @@ pub fn web_user_name() -> &'static str {
 }
 
 pub(crate) fn web_ids() -> std::io::Result<(u32, u32)> {
-    let name = std::ffi::CString::new(web_user_name()).expect("constant without NUL");
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer refers to a live local of the size passed.
-    let rc = unsafe {
-        libc::getpwnam_r(name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found)
-    };
-    if rc != 0 || found.is_null() {
-        return Err(std::io::Error::other(format!("user {} not found", web_user_name())));
-    }
-    Ok((pwd.pw_uid, pwd.pw_gid))
+    crate::services::accounts::user_ids(web_user_name())
+        .ok_or_else(|| std::io::Error::other(format!("user {} not found", web_user_name())))
 }
 
 /// [`safe_command`] run as the web user, for anything that EXECUTES content a
