@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.256.0]
+
+### Fixed — backups made faster than the verifier could check were never verified (#192)
+
+- The automatic backup verification took a fixed handful of backups (3 site, 3 database, 2 volume, newest first) every 6 hours. A policy that writes more backups than that per 6 hours built up an unchecked backlog, and the older backups aged out of the 7-day window without ever being verified. The verifier now works through every unchecked backup of the last 7 days, in batches, with a bound per run so one unreachable server cannot stall it.
+
 ### Fixed — pulling a large Ollama model failed with a timeout while the download went on
 
 - Pressing Pull on a model of a few GB waited for the whole download inside one request, and the panel (60 seconds) or the browser gave up first. The agent now starts the download in the background and answers at once; the dialog shows the live progress line, and reopening it during a download picks the download up again. One model at a time per container; a download that stalls for an hour is stopped. A failed pull now shows the error `ollama` printed (for example, an unknown model name).
