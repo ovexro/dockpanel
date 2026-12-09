@@ -167,8 +167,9 @@ pub async fn tf_list_databases(
         sqlx::query_as(
             "SELECT d.id, d.name, d.engine, d.port, d.created_at \
              FROM databases d \
-             JOIN sites s ON d.site_id = s.id \
-             WHERE s.user_id = $1 ORDER BY d.name"
+             LEFT JOIN sites s ON d.site_id = s.id \
+             LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+             WHERE COALESCE(s.user_id, st.user_id) = $1 ORDER BY d.name"
         )
         .bind(claims.sub)
         .fetch_all(&state.db)

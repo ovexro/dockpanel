@@ -20,6 +20,7 @@ FILES=(
   "$SRC/routes/backup_schedules.rs"
   "$SRC/services/backup_verifier.rs"
   "$SRC/services/backup_policy_executor.rs"
+  "$SRC/routes/iac.rs"
 )
 
 PASS=0
@@ -41,7 +42,7 @@ done
 
 echo "── 2. each of those paths also joins the stack owner ──"
 # manual create, list, delete, restore, verifier, setup-status, policy executor
-want_orch=4; want_sched=1; want_ver=1; want_exec=1
+want_orch=4; want_sched=1; want_ver=1; want_exec=1; want_iac=1
 check_count() {
   local f="$1" want="$2" n
   n=$(grep -cE 'LEFT JOIN docker_stacks st ON (d\.stack_id = st\.id|st\.id = d\.stack_id)' "$f")
@@ -52,6 +53,7 @@ check_count "$SRC/routes/backup_orchestrator.rs" $want_orch
 check_count "$SRC/routes/backup_schedules.rs" $want_sched
 check_count "$SRC/services/backup_verifier.rs" $want_ver
 check_count "$SRC/services/backup_policy_executor.rs" $want_exec
+check_count "$SRC/routes/iac.rs" $want_iac
 
 echo "── 3. ownership is checked on the COALESCEd owner, not on sites alone ──"
 n=$(grep -c 'COALESCE(s.user_id, st.user_id)' "$SRC/routes/backup_orchestrator.rs")
