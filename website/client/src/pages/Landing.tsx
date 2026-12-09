@@ -316,13 +316,15 @@ export default function Landing() {
           </div>
           <div className="border-t border-ink pt-4 leading-relaxed">
             <p>
-              No company, no investors and no telemetry stand behind this. Support buys test hardware, so each release is
-              checked on more distributions before it reaches yours.
+              I wasn't happy with the server panels out there, so I built my own: practical, simple, and pleasant to
+              look at. I kept going with a lot of enthusiasm, hoping it gives you a small moment of &ldquo;oh, that
+              was easy&rdquo;. No company, no investors, no telemetry.
             </p>
             <p className="mt-3">
+              It is free and will stay free. If it earns a place on your servers, support is welcome and genuinely
+              appreciated:{' '}
               <a href="https://github.com/sponsors/ovexro" target="_blank" rel="noopener noreferrer" className={link}>GitHub Sponsors</a> ·{' '}
               <a href="https://www.paypal.com/paypalme/ovexro" target="_blank" rel="noopener noreferrer" className={link}>PayPal</a>
-              <span className="text-dim"> (entirely optional)</span>
             </p>
           </div>
         </section>

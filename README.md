@@ -319,18 +319,19 @@ yourself or your own company, obliges you nothing. See [LICENSE](LICENSE) for th
 
 Copyright © 2026 DockPanel.
 
-## Supporting DockPanel
+## Why DockPanel exists
 
-DockPanel is built and maintained by one developer. It has no company behind it, no
-investors to answer to, no telemetry, and nothing gated — which is why the roadmap is
-decided by what actually helps people running servers rather than by what converts.
+I wasn't happy with the server panels out there. Some were heavy, some were confusing,
+and most felt built to be sold rather than to be used. So I started building my own, with
+one rule: it has to be practical, simple, and pleasant to look at.
 
-If it saved you the cost of a control-panel licence, you can put some of that back:
+I didn't know how big it would get. I just kept going, one small piece at a time, with a
+lot of enthusiasm and not much of a map. Every feature is there because I wanted a job
+that used to take a page of commands to feel as easy as a click.
 
-- **[GitHub Sponsors](https://github.com/sponsors/ovexro)** — recurring, and it shows up
-  on the repo
-- **[PayPal](https://www.paypal.com/paypalme/ovexro)** — one-off, no account needed
+What I'm trying to make is a panel that gives you a small moment of "oh, that was easy",
+and maybe a smile. That is the whole goal.
 
-What that funds, concretely: a wider fleet of test VPSes so releases are verified on more
-distributions before they ship, faster turnaround on security fixes, and time for the
-bigger features on the roadmap. Every version stays free either way.
+DockPanel is free and will stay free. If it earns a place on your servers and you'd like
+to help it keep growing, support is welcome, and genuinely appreciated:
+[GitHub Sponsors](https://github.com/sponsors/ovexro) · [PayPal](https://www.paypal.com/paypalme/ovexro)
