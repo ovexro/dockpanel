@@ -16,6 +16,8 @@ Choose a version from the **PHP Version** picker when creating a site or on an e
 | **AlmaLinux / Rocky / CentOS Stream** | **Remi** (`remi-release`) plus **EPEL** (`epel-release`) and **CRB** | Remi SCL `php{XY}-php-fpm` → `/var/opt/remi/php{XY}/run/php-fpm/www.sock` |
 | **Fedora** | **Remi** (`remi-release`) | Remi SCL `php{XY}-php-fpm` → `/var/opt/remi/php{XY}/run/php-fpm/www.sock` |
 
+> **Ubuntu 26.04 (resolute):** `ppa:ondrej/php` publishes no packages for 26.04 yet (checked 2026-12-09), and Ubuntu 26.04 itself ships only PHP 8.5. On that release only PHP 8.5 can be installed; asking for 8.1–8.4 fails with "php8.x-fpm is still unavailable after adding ppa:ondrej/php" and DockPanel removes the PPA again. Run those projects on Ubuntu 24.04, Debian or AlmaLinux/Rocky until the PPA catches up.
+
 DockPanel never configures Remi (or EPEL/CRB) automatically as a side effect of setup, status checks, or installing the distribution's native PHP version. Before you click **Install PHP X.Y**, the PHP version picker tells you when installing that version will add the third-party Remi repository (and EPEL/CRB).
 
 If configuring the Remi repository or installing the initial Remi PHP-FPM packages fails on a freshly configured host, DockPanel rolls back by removing the `remi-release` package and cleaning any leftover Remi `.repo` files (`/etc/yum.repos.d/remi-safe.repo`, `/etc/yum.repos.d/remi.repo`, `/etc/yum.repos.d/remi-modular.repo`).
