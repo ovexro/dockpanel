@@ -609,7 +609,7 @@ pub async fn deploy(
         // Step 2: Pull image + deploy container (+ proxy + SSL handled by agent)
         emit("pull", "Pulling Docker image", "in_progress", None);
 
-        match agent.post("/apps/deploy", Some(agent_body)).await {
+        match agent.post_long("/apps/deploy", Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
             Ok(result) => {
                 emit("pull", "Pulling Docker image", "done", None);
                 emit("start", "Starting container", "done", None);

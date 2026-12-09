@@ -194,7 +194,7 @@ if S=$(subj code "$ORCH"); then
   else
     # C1 — the call must carry a body. `None` is a guaranteed 415 at the agent's
     # required Json extractor, which is why this route never worked.
-    if has "$BODY" 'agent\.post\(\s*&agent_path,\s*None'; then
+    if has "$BODY" 'agent\.post(_long)?\(\s*&agent_path,\s*None'; then
       bad "the volume restore still posts None — the agent answers 415 before any handler runs"
     else
       ok "the volume restore no longer posts an empty body"
@@ -208,7 +208,7 @@ if S=$(subj code "$ORCH"); then
     # function already spells `backup.volume_name` in the label it passes to
     # `agent_for_site_server`, an unrelated use. That false green sat inside a
     # batch of twelve reds, which is precisely where one hides (lesson #330).
-    POSTCALL=$(awk '/let result = agent\.post\(/{inside=1} inside{print} inside && /\.await/{exit}' <<< "$BODY")
+    POSTCALL=$(awk '/let result = agent\.post(_long)?\(/{inside=1} inside{print} inside && /\.await/{exit}' <<< "$BODY")
     if [ -z "$POSTCALL" ]; then
       bad "the volume restore POST call was not found — C2 is measuring nothing"
     elif has "$POSTCALL" 'volume_name'; then

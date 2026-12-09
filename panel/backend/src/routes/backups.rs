@@ -168,7 +168,7 @@ pub async fn create(
         emit("backup", "Creating backup", "in_progress", None);
 
         let agent_path = format!("/backups/{}/create", domain_clone);
-        match agent.post(&agent_path, Some(agent_body)).await {
+        match agent.post_long(&agent_path, Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
             Ok(result) => {
                 let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let size_bytes = result.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
@@ -402,7 +402,7 @@ pub async fn restore(
 
         // The agent answers 500 with a structured report when it restored the
         // files but could not load a database — the body is the useful part.
-        let outcome = match agent.post(&agent_path, Some(agent_body)).await {
+        let outcome = match agent.post_long(&agent_path, Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
             Ok(v) => Ok(v),
             Err(crate::services::agent::AgentError::Status(_, body)) => {
                 match serde_json::from_str::<serde_json::Value>(&body) {

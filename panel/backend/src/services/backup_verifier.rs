@@ -167,7 +167,7 @@ async fn verify_one(
     let result = match backup_type {
         "site" => {
             let body = serde_json::json!({ "domain": name, "filename": filename });
-            agent.post("/backups/verify/site", Some(body)).await
+            agent.post_long("/backups/verify/site", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await
         }
         "database" => match database_check_body(db, jwt_secret, backup_id).await {
             Ok(body) => {
@@ -177,7 +177,7 @@ async fn verify_one(
         },
         "volume" => {
             let body = serde_json::json!({ "container_name": name, "filename": filename });
-            agent.post("/backups/verify/volume", Some(body)).await
+            agent.post_long("/backups/verify/volume", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await
         }
         _ => return,
     };

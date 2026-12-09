@@ -509,9 +509,10 @@ async fn execute_deploy(
     triggered_by: &str,
 ) -> Result<DeployLog, ApiError> {
     // Pre-deploy backup: snapshot before deploying (best-effort, don't block deploy on failure)
-    let _ = agent.post(
+    let _ = agent.post_long(
         &format!("/backups/{}/create", domain),
         Some(serde_json::json!({"reason": "pre-deploy"})),
+        crate::services::agent::BACKUP_OP_TIMEOUT_SECS,
     ).await;
     tracing::info!("Pre-deploy backup requested for {domain}");
 
@@ -588,7 +589,7 @@ async fn execute_deploy(
                 tracing::warn!("Auto-rollback: suspicious backup filename '{filename}' for {domain}, skipping");
             } else {
                 let restore_path = format!("/backups/{}/restore/{}", domain, filename);
-                match agent.post(&restore_path, None::<serde_json::Value>).await {
+                match agent.post_long(&restore_path, None::<serde_json::Value>, crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await {
                     Ok(_) => tracing::info!("Auto-rollback: restored {filename} for {domain} after failed deploy"),
                     Err(e) => tracing::warn!("Auto-rollback failed for {domain}: {e}"),
                 }

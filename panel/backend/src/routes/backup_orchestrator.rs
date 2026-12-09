@@ -1015,7 +1015,7 @@ pub async fn create_db_backup(
         "encryption_key": encryption_key,
     });
 
-    let result = agent.post("/db-backups/dump", Some(body)).await
+    let result = agent.post_long("/db-backups/dump", Some(body), crate::services::agent::DB_RESTORE_TIMEOUT_SECS).await
         .map_err(|e| agent_error("Database backup", e))?;
 
     let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1425,9 +1425,10 @@ pub async fn restore_volume_backup(
     // the restore rather than calling this path, so a green drill says nothing
     // about whether the real restore runs.
     let agent_path = format!("/volume-backups/{}/restore/{}", backup.container_name, backup.filename);
-    let result = agent.post(
+    let result = agent.post_long(
         &agent_path,
         Some(serde_json::json!({ "volume_name": backup.volume_name })),
+        crate::services::agent::DB_RESTORE_TIMEOUT_SECS,
     ).await
         .map_err(|e| agent_error("Volume restore", e))?;
 
@@ -1560,7 +1561,7 @@ pub async fn trigger_verify(
                 match row {
                     Ok(Some((domain, filename))) => {
                         let body = serde_json::json!({ "domain": domain, "filename": filename });
-                        agent.post("/backups/verify/site", Some(body)).await.map_err(|e| e.to_string())
+                        agent.post_long("/backups/verify/site", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await.map_err(|e| e.to_string())
                     }
                     Ok(None) => Err("Backup not found".to_string()),
                     Err(e) => {
@@ -1584,7 +1585,7 @@ pub async fn trigger_verify(
                 match row {
                     Ok(Some((container_name, filename))) => {
                         let body = serde_json::json!({ "container_name": container_name, "filename": filename });
-                        agent.post("/backups/verify/volume", Some(body)).await.map_err(|e| e.to_string())
+                        agent.post_long("/backups/verify/volume", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await.map_err(|e| e.to_string())
                     }
                     Ok(None) => Err("Volume backup not found".to_string()),
                     Err(e) => {

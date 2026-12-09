@@ -107,6 +107,17 @@ pub const DB_RESTORE_TIMEOUT_SECS: u64 = 270;
 /// the 360s worst case for container pull/start overhead on a cold box.
 pub const DRILL_TIMEOUT_SECS: u64 = 420;
 
+/// How long a detached task (never awaited by an axum handler) waits for a site, database
+/// or volume backup to be created, restored or verified. The plain `post` gives up after
+/// 60s, but a site archive is cut by the agent in two `tar` passes of up to 300s each
+/// (`agent/src/services/backups.rs`) and a 1.2 GB site already needs ~75s: the panel
+/// stopped listening while the agent went on and finished, so a backup that existed on
+/// disk was recorded as failed (and the scheduler then took a second one). Like
+/// `VOLUME_BACKUP_TIMEOUT_SECS` this is longer than the agent's own limit, so the agent's
+/// answer is what ends the wait. Not for a handler that awaits the call itself: those are
+/// cut at 300s by the `TimeoutLayer`, use `DB_RESTORE_TIMEOUT_SECS` there.
+pub const BACKUP_OP_TIMEOUT_SECS: u64 = 660;
+
 /// Effectively-disabled total timeout for streamed remote requests.
 ///
 /// reqwest only offers a *total* per-request timeout, and the client default

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Regression pins: the panel must not stop listening to the agent after 60 seconds
+# while the agent is still doing a backup, a restore, a verification or an image pull.
+#
+# BUG (found 2026-12-09 while testing #183 on a VPS): `AgentHandle::post` gives up
+# after 60s ("agent request timed out after 60s"). A 1.2 GB site needs ~75s for its
+# archive, and the agent cuts it in two `tar` passes of up to 300s each. The agent
+# does not notice the panel has gone: it finishes, the archive sits on disk, and the
+# panel has already recorded the backup as failed (the policy executor then retried
+# and took a SECOND archive). The same plain `post` carried database dumps, backup
+# verification, auto-rollback restores, the pre-deploy/pre-delete snapshots and the
+# Docker app deploy, whose image pull has no relation to a 60s budget (seen with n8n).
+#
+# The fix gives each of them a named budget (services/agent.rs):
+#   BACKUP_OP_TIMEOUT_SECS (660)  - detached tasks, longer than the agent's own limit
+#   DB_RESTORE_TIMEOUT_SECS (270) - handlers that await the call themselves; the
+#                                   router cuts every request at 300s
+#
+# SOURCE pins, no running panel needed.   run: bash tests/backend-long-ops-timeout-pin-e2e.sh
+set -u
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC="$REPO/panel/backend/src"
+AGENT_SVC="$SRC/services/agent.rs"
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS+1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
+
+# long_call <file> <anchor> <constant> <label> [before] [after]
+# EVERY occurrence of <anchor> (a fixed string) must sit in a window that calls
+# `post_long` with <constant> and no plain `.post(`. A call that moved or was removed
+# makes the anchor vanish, which fails too: re-scope the pin rather than lose it.
+long_call() {
+  local file="$SRC/$1" anchor="$2" const="$3" label="$4" before="${5:-3}" after="${6:-4}"
+  local lines n win
+  lines=$(grep -n -F -- "$anchor" "$file" 2>/dev/null | cut -d: -f1)
+  if [ -z "$lines" ]; then
+    bad "$label (anchor not found in $1)"
+    return
+  fi
+  for n in $lines; do
+    local from=$((n - before))
+    [ "$from" -lt 1 ] && from=1
+    win=$(sed -n "${from},$((n + after))p" "$file")
+    if grep -q 'post_long' <<< "$win" \
+      && grep -q "$const" <<< "$win" \
+      && ! grep -Eq '\.post\(' <<< "$win"; then
+      ok "$label (line $n)"
+    else
+      bad "$label (line $n: not post_long with $const)"
+    fi
+  done
+}
+
+echo "── 1. the budgets exist and are ordered ──"
+b=$(grep -E '^pub const BACKUP_OP_TIMEOUT_SECS: u64 = ' "$AGENT_SVC" | grep -oE '[0-9]+' | tail -1)
+d=$(grep -E '^pub const DB_RESTORE_TIMEOUT_SECS: u64 = ' "$AGENT_SVC" | grep -oE '[0-9]+' | tail -1)
+if [ -n "${b:-}" ] && [ "$b" -ge 600 ]; then
+  ok "BACKUP_OP_TIMEOUT_SECS = $b, longer than the agent's 300s tar pass (it must outlast the agent's own limit)"
+else
+  bad "BACKUP_OP_TIMEOUT_SECS missing or below 600 (got '${b:-none}')"
+fi
+if [ -n "${d:-}" ] && [ "$d" -gt 60 ] && [ "$d" -lt 300 ]; then
+  ok "DB_RESTORE_TIMEOUT_SECS = $d, above the plain 60s and below the router's 300s cut"
+else
+  bad "DB_RESTORE_TIMEOUT_SECS missing or outside 61..299 (got '${d:-none}')"
+fi
+
+echo "── 2. detached tasks wait BACKUP_OP_TIMEOUT_SECS ──"
+B=BACKUP_OP_TIMEOUT_SECS
+long_call routes/backups.rs         '"/backups/{}/create", domain_clone'              $B "manual site backup"
+long_call routes/backups.rs         '"/backups/{}/restore/{}", domain_clone, filename' $B "manual site restore" 3 12
+long_call routes/deploy.rs          '"/backups/{}/create", domain'                    $B "pre-deploy snapshot"
+long_call routes/deploy.rs          'let restore_path = format!("/backups/{}/restore/{}", domain, filename)' $B "auto-rollback restore" 1 3
+long_call services/backup_policy_executor.rs '"/backups/{domain}/create"'             $B "scheduled site backup (both attempts)" 1 1
+long_call services/backup_policy_executor.rs '"/db-backups/dump"'                     $B "scheduled database dump (both attempts)" 1 1
+long_call services/backup_verifier.rs '"/backups/verify/site"'                        $B "scheduled site verification" 1 1
+long_call services/backup_verifier.rs '"/backups/verify/volume"'                      $B "scheduled volume verification" 1 1
+long_call routes/backup_orchestrator.rs '"/backups/verify/site"'                      $B "on-demand site verification" 1 1
+long_call routes/backup_orchestrator.rs '"/backups/verify/volume"'                    $B "on-demand volume verification" 1 1
+long_call routes/docker_apps.rs     '"/apps/deploy"'                                  $B "app deploy (image pull)" 1 1
+
+echo "── 3. handlers that await the call themselves stay under the router's 300s ──"
+D=DB_RESTORE_TIMEOUT_SECS
+long_call routes/backup_orchestrator.rs '"/db-backups/dump"'                          $D "manual database backup" 1 1
+long_call routes/backup_orchestrator.rs 'let agent_path = format!("/volume-backups/{}/restore/{}", backup.container_name' $D "volume restore" 1 8
+long_call routes/sites.rs           '"reason": "pre-delete"'                          $D "pre-delete snapshot" 6 6
+
+echo
+printf 'passed %d, failed %d\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

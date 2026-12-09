@@ -425,11 +425,11 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
             let db_expected = site_dbs.expected() as i32;
             let agent_body = serde_json::json!({ "databases": site_dbs.specs });
 
-            let mut result = agent.post(&format!("/backups/{domain}/create"), Some(agent_body.clone())).await;
+            let mut result = agent.post_long(&format!("/backups/{domain}/create"), Some(agent_body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             // Retry once on failure
             if result.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                result = agent.post(&format!("/backups/{domain}/create"), Some(agent_body)).await;
+                result = agent.post_long(&format!("/backups/{domain}/create"), Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             }
             match result {
                 Ok(resp) => {
@@ -592,11 +592,11 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
                 "encryption_key": encryption_key,
             });
 
-            let mut result = agent.post("/db-backups/dump", Some(body.clone())).await;
+            let mut result = agent.post_long("/db-backups/dump", Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             // Retry once on failure
             if result.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                result = agent.post("/db-backups/dump", Some(body)).await;
+                result = agent.post_long("/db-backups/dump", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             }
             match result {
                 Ok(resp) => {

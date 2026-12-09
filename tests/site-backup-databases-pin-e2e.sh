@@ -60,7 +60,7 @@ hasE "$AGENT_SVC" 'dump_mysql|dump_postgres' \
      "dumping reuses the hardened per-engine dump paths"
 has  "$AGENT_RT" 'body: Option<Json<SiteDbBody>>' \
      "the agent route takes the databases as an OPTIONAL body (no body = files only, as before)"
-hasE "$API" 'agent\.post\(&agent_path, Some\(agent_body\)\)' \
+hasE "$API" 'agent\.post(_long)?\(&agent_path, Some\(agent_body\)' \
      "the panel actually sends the databases to the agent"
 has  "$API" 'async fn site_databases' \
      "the panel resolves a site's databases (the agent cannot — it has no DB access)"

@@ -302,6 +302,12 @@ jobs:
       - name: An agent that answers is not an agent that is offline
         run: bash tests/agent-error-propagation-pin-e2e.sh
 
+      # `AgentHandle::post` gives up after 60s while the agent keeps working, so a
+      # 75s site backup existed on disk and was recorded as failed. Every long
+      # backup / restore / verify / app-deploy call has to use a named budget.
+      - name: Long agent operations are not cut at 60 seconds
+        run: bash tests/backend-long-ops-timeout-pin-e2e.sh
+
   backup-dest-git-env:
     name: Destination + Deploy Env Contracts
     runs-on: ubuntu-latest

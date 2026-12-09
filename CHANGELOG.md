@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a backup that took longer than 60 seconds was recorded as failed
+
+- The panel stopped waiting for the agent after 60 seconds, but the agent kept working. A site of about 1.2 GB needs ~75 seconds, so its archive was written to disk while the backup was shown as failed (and the schedule then took a second one). The same 60-second limit applied to database dumps, backup verification, restoring after a failed deploy, the snapshot before a deploy or before deleting a site, volume restores, and installing a Docker app (a slow image pull failed the install). Scheduled and background work now waits up to 11 minutes; actions you wait on in the browser wait up to 4.5 minutes, just under the 5-minute limit of the web server in front of the panel.
+
 ## [2.254.0]
 
 ### Fixed — site backups with a live SQLite database (#183)
