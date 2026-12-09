@@ -33,6 +33,8 @@ grep -q '"ollama", "pull"' <<<"$start" && bad "start handler still runs ollama p
 grep -q 'kill_on_drop(true)' "$A" && ok "a stopped pull kills its docker client" || bad "pull child is not kill_on_drop"
 grep -q 'OLLAMA_PULL_MAX' "$A" && ok "a stalled pull is bounded" || bad "no upper bound on a pull"
 
+grep -q 'strip_ansi(&String::from_utf8_lossy' "$A" && ok "progress text is stripped of terminal sequences" || bad "progress shows raw ESC sequences"
+
 echo "── 2. one pull per container ──"
 grep -q 'StatusCode::CONFLICT' <<<"$start" && ok "a second model while one runs is refused" || bad "no conflict guard"
 

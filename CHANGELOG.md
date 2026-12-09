@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the Ollama pull progress line showed terminal control characters
+
+- Found on a real server while testing 2.256.0: `ollama pull` ends its progress text with clear-line and cursor sequences, and the dialog showed them as garbage. They are removed.
+
 ## [2.256.0]
 
 ### Fixed — backups made faster than the verifier could check were never verified (#192)
