@@ -554,7 +554,7 @@ pub async fn restore_mysql(
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
             let docker_output = docker_child.wait_with_output().await
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
-            if !gunzip_status.success() {
+            if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("MySQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
@@ -581,6 +581,26 @@ pub async fn restore_mysql(
     result?;
     tracing::info!("MySQL database {db_name} restored from {filepath}");
     Ok(())
+}
+
+/// Decide whether a restore failure is the archive's fault.
+///
+/// The restore pipes `gunzip -c` into the DB client. When the client fails early
+/// (a SQL error, bad credentials) it closes stdin and gunzip dies of SIGPIPE, so a
+/// non-zero gunzip status alone does NOT mean the archive is bad; reporting it as
+/// "corrupt archive" hid the client's real error. Blame the archive when gunzip
+/// failed for its own reasons (truncated/corrupt data, exit 1), or when the client
+/// reported success yet gunzip did not finish (the import was partial).
+fn archive_to_blame(gunzip: std::process::ExitStatus, client_ok: bool) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGPIPE: i32 = 13;
+    if gunzip.success() {
+        false
+    } else if client_ok {
+        true
+    } else {
+        gunzip.signal() != Some(SIGPIPE)
+    }
 }
 
 /// Restore a PostgreSQL database from a backup file.
@@ -640,7 +660,7 @@ pub async fn restore_postgres(
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
             let docker_output = docker_child.wait_with_output().await
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
-            if !gunzip_status.success() {
+            if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("PostgreSQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
@@ -882,6 +902,61 @@ pub fn get_backup_path(db_name: &str, filename: &str) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real pipeline: a consumer that quits early must not make a healthy
+    /// archive look corrupt; a truncated archive must still be reported as such.
+    #[tokio::test]
+    async fn early_exit_consumer_vs_truncated_archive_with_real_gunzip() {
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("dockpanel-test-gz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = dir.join("full.sql.gz");
+        let cut = dir.join("cut.sql.gz");
+        let mk = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("seq 1 3000000 | gzip -c > {f} && head -c 100000 {f} > {c}",
+                f = full.display(), c = cut.display()))
+            .status().unwrap();
+        assert!(mk.success());
+        // (file, consumer, archive is to blame): the consumer either quits after 10
+        // bytes (psql erroring on its first statement) or drains the whole stream.
+        let early = "head -c 10 >/dev/null; exit 3";
+        let drain = "cat >/dev/null; exit 3";
+        for (file, consumer_cmd, consumer_ok_expected_blame) in
+            [(&full, early, false), (&cut, drain, true)]
+        {
+            let mut gz = tokio::process::Command::new("gunzip")
+                .args(["-c"]).arg(file)
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let out = gz.stdout.take().unwrap().into_owned_fd().unwrap();
+            let consumer = tokio::process::Command::new("sh")
+                .args(["-c", consumer_cmd])
+                .stdin(out).status().await.unwrap();
+            let gz_status = gz.wait().await.unwrap();
+            assert!(!consumer.success());
+            let blame = archive_to_blame(gz_status, false);
+            assert_eq!(blame, consumer_ok_expected_blame, "{file:?}: gunzip status {gz_status:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn client_error_is_not_blamed_on_the_archive() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let ok = ExitStatus::from_raw(0);
+        let sigpipe = ExitStatus::from_raw(13); // killed by signal 13
+        let exit1 = ExitStatus::from_raw(1 << 8); // gunzip: unexpected end of file
+        // psql failed early, gunzip died of SIGPIPE: show psql's error
+        assert!(!archive_to_blame(sigpipe, false));
+        // truncated archive: gunzip's own failure wins
+        assert!(archive_to_blame(exit1, false));
+        assert!(archive_to_blame(exit1, true));
+        // client said OK but gunzip did not finish: partial import
+        assert!(archive_to_blame(sigpipe, true));
+        assert!(!archive_to_blame(ok, false));
+        assert!(!archive_to_blame(ok, true));
+    }
 
     #[test]
     fn only_what_the_certificate_authority_said_is_marked() {

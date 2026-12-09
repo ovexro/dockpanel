@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a failed database restore was reported as a "corrupt archive" instead of the real error
+
+- When the database client stopped early during a restore (a SQL error, a wrong object in the dump), the decompressor was cut off and the panel blamed the backup file, hiding the error the database printed. The restore now shows the database's own message; a really truncated or damaged archive is still reported as one.
+
 ### Fixed — the Ollama pull progress line showed terminal control characters
 
 - Found on a real server while testing 2.256.0: `ollama pull` ends its progress text with clear-line and cursor sequences, and the dialog showed them as garbage. They are removed.
