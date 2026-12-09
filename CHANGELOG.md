@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.254.0]
+
 ### Fixed — site backups with a live SQLite database (#183)
 
 - A SQLite database inside a site was copied while it was being written, so the backup could fail ("file changed as we read it") or hold a database that does not open. The agent now takes a consistent snapshot with `sqlite3` and puts that in the archive. Installing and updating add the `sqlite3` package. Thanks to @bakiyuku.
