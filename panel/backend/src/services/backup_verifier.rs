@@ -71,12 +71,14 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
 
     // Database backups resolve their server through the site that owns the database,
     // not through `database_backups.server_id`: that column is nullable and a policy
-    // with no server writes NULL into it. `sites.server_id` is NOT NULL, so this join
-    // cannot produce an ambiguous host. Same join `create_db_backup` already makes.
+    // with no server writes NULL into it. `sites.server_id` and `docker_stacks.server_id` are
+    // NOT NULL and a database has exactly one owner (chk_databases_owner), so this
+    // join cannot produce an ambiguous host. Same join `create_db_backup` already makes.
     let db_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT db.id, db.db_name, db.filename, s.server_id FROM database_backups db \
+        "SELECT db.id, db.db_name, db.filename, COALESCE(s.server_id, st.server_id) FROM database_backups db \
          JOIN databases d ON d.id = db.database_id \
-         JOIN sites s ON s.id = d.site_id \
+         LEFT JOIN sites s ON s.id = d.site_id \
+         LEFT JOIN docker_stacks st ON st.id = d.stack_id \
          LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
          WHERE bv.id IS NULL AND db.created_at > NOW() - INTERVAL '7 days' \
          ORDER BY db.created_at DESC LIMIT 3"

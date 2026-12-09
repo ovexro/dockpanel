@@ -954,11 +954,13 @@ pub async fn create_db_backup(
     AuthUser(claims): AuthUser,
     Json(req): Json<CreateDbBackupRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    // Fetch database details (join with sites for user ownership and server_id)
+    // Fetch database details (owner is a site or a stack: LEFT JOIN both, like databases.rs)
     let row: Option<(Uuid, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, s.server_id \
-         FROM databases d JOIN sites s ON d.site_id = s.id \
-         WHERE d.id = $1 AND s.user_id = $2"
+        "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, COALESCE(s.server_id, st.server_id) \
+         FROM databases d \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE d.id = $1 AND COALESCE(s.user_id, st.user_id) = $2"
     )
     .bind(req.database_id).bind(claims.sub)
     .fetch_optional(&state.db).await
@@ -1066,7 +1068,10 @@ pub async fn list_db_backups(
 
     let backups: Vec<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE COALESCE(s.user_id, st.user_id) = $1 \
          ORDER BY db.created_at DESC LIMIT $2 OFFSET $3"
     )
     .bind(claims.sub).bind(limit).bind(offset)
@@ -1084,8 +1089,10 @@ pub async fn delete_db_backup(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let backup: Option<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
-         WHERE db.id = $2"
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE db.id = $2 AND COALESCE(s.user_id, st.user_id) = $1"
     )
     .bind(claims.sub).bind(id)
     .fetch_optional(&state.db).await
@@ -1133,8 +1140,10 @@ pub async fn restore_db_backup(
     // Look up the backup record, verify ownership
     let backup: Option<DatabaseBackup> = sqlx::query_as(
         "SELECT db.* FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id JOIN sites s ON d.site_id = s.id AND s.user_id = $1 \
-         WHERE db.id = $2"
+         JOIN databases d ON d.id = db.database_id \
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE db.id = $2 AND COALESCE(s.user_id, st.user_id) = $1"
     )
     .bind(claims.sub).bind(id)
     .fetch_optional(&state.db).await

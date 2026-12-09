@@ -203,7 +203,9 @@ pub async fn setup_status(
     let (db_bk,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM database_backups db \
          JOIN databases d ON d.id = db.database_id \
-         JOIN sites s ON d.site_id = s.id AND s.user_id = $1",
+         LEFT JOIN sites s ON d.site_id = s.id \
+         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         WHERE COALESCE(s.user_id, st.user_id) = $1",
     )
     .bind(claims.sub)
     .fetch_one(&state.db)

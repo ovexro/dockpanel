@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — databases that belong to a stack could not be backed up by hand, and their backups were hidden (#205)
+
+- A database created for a stack (not for a site) appeared as a Quick Backup button, but pressing it answered "Database not found". Its backups, once made by a schedule, were missing from the DB Backups tab, could not be restored or deleted from there, and were never checked by the automatic verification. All of these now treat a stack's database like a site's. The onboarding "set up backups" step also counts them. (Scheduled policies already included them.)
+
 ### Fixed — a backup that took longer than 60 seconds was recorded as failed
 
 - The panel stopped waiting for the agent after 60 seconds, but the agent kept working. A site of about 1.2 GB needs ~75 seconds, so its archive was written to disk while the backup was shown as failed (and the schedule then took a second one). The same 60-second limit applied to database dumps, backup verification, restoring after a failed deploy, the snapshot before a deploy or before deleting a site, volume restores, and installing a Docker app (a slow image pull failed the install). Scheduled and background work now waits up to 11 minutes; actions you wait on in the browser wait up to 4.5 minutes, just under the 5-minute limit of the web server in front of the panel.

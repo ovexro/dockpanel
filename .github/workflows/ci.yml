@@ -308,6 +308,11 @@ jobs:
       - name: Long agent operations are not cut at 60 seconds
         run: bash tests/backend-long-ops-timeout-pin-e2e.sh
 
+      # A database owned by a stack (site_id NULL) must reach the manual backup, the
+      # list, restore, delete and the verifier, not only the scheduled policy (#205).
+      - name: Stack-owned databases are backed up like site databases
+        run: bash tests/stack-database-backups-pin-e2e.sh
+
   backup-dest-git-env:
     name: Destination + Deploy Env Contracts
     runs-on: ubuntu-latest
