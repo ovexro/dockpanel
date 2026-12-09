@@ -2196,7 +2196,7 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{container_id}/update-limits", post(update_container_limits))
         .route("/apps/gpu-info", get(gpu_info))
         .route("/apps/{container_id}/ollama/models", get(ollama_list_models))
-        .route("/apps/{container_id}/ollama/pull", post(ollama_pull_model))
+        .route("/apps/{container_id}/ollama/pull", post(ollama_pull_model).get(ollama_pull_status))
         .route("/apps/{container_id}/ollama/delete", post(ollama_delete_model))
 }
 
@@ -2245,7 +2245,124 @@ async fn ollama_list_models(
     Ok(Json(serde_json::json!({ "models": models })))
 }
 
-/// POST /apps/{container_id}/ollama/pull — Pull a model into an Ollama container.
+/// One model download in an Ollama container, kept in memory so the panel can ask how it goes.
+struct OllamaPull {
+    model: String,
+    /// "running", "done" or "failed".
+    state: &'static str,
+    /// Last progress line of `ollama pull` (it redraws one line with `\r`).
+    progress: String,
+    /// Tail of the output once the pull has ended.
+    detail: String,
+    started: std::time::Instant,
+    finished: Option<std::time::Instant>,
+}
+
+type OllamaPulls = tokio::sync::Mutex<HashMap<String, OllamaPull>>;
+
+/// One pull per container; the latest result stays until the next pull or an agent restart.
+static OLLAMA_PULLS: std::sync::OnceLock<std::sync::Arc<OllamaPulls>> = std::sync::OnceLock::new();
+
+fn ollama_pulls() -> std::sync::Arc<OllamaPulls> {
+    OLLAMA_PULLS.get_or_init(Default::default).clone()
+}
+
+/// A pull that never ends (a stalled registry) is stopped after this long.
+const OLLAMA_PULL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Read a pipe of `ollama pull`, keeping the newest progress line and a short tail.
+async fn ollama_pump<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    container_id: String,
+    tail: std::sync::Arc<tokio::sync::Mutex<String>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let pulls = ollama_pulls();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        let line = chunk
+            .split(|c| c == '\r' || c == '\n')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .last()
+            .map(|l| l.chars().take(300).collect::<String>());
+        {
+            let mut t = tail.lock().await;
+            t.push_str(&chunk);
+            if t.len() > 4000 {
+                let mut cut = t.len() - 4000;
+                while !t.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                t.drain(..cut);
+            }
+        }
+        if let Some(line) = line {
+            if let Some(job) = pulls.lock().await.get_mut(&container_id) {
+                job.progress = line;
+            }
+        }
+    }
+}
+
+/// Run `ollama pull` to its end and record how it ended.
+async fn ollama_pull_task(container_id: String, model: String) {
+    let pulls = ollama_pulls();
+    let tail = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let outcome: Result<bool, String> = async {
+        let mut child = safe_command("docker")
+            .args(["exec", &container_id, "ollama", "pull", &model])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let out = child.stdout.take().map(|r| tokio::spawn(ollama_pump(r, container_id.clone(), tail.clone())));
+        let err = child.stderr.take().map(|r| tokio::spawn(ollama_pump(r, container_id.clone(), tail.clone())));
+        let status = tokio::time::timeout(OLLAMA_PULL_MAX, child.wait()).await;
+        // Let the readers drain what is left (they end when the pipes close).
+        for h in [out, err].into_iter().flatten() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
+        }
+        match status {
+            Err(_) => Err("Model pull stopped after 1 hour. Try a smaller model or pull manually.".to_string()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(st)) => Ok(st.success()),
+        }
+    }
+    .await;
+
+    let tail = tail.lock().await.clone();
+    let last = tail
+        .split(|c| c == '\r' || c == '\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string();
+    if let Some(job) = pulls.lock().await.get_mut(&container_id) {
+        job.finished = Some(std::time::Instant::now());
+        match outcome {
+            Ok(true) => job.state = "done",
+            Ok(false) => {
+                job.state = "failed";
+                job.detail = if last.is_empty() { "Pull failed".to_string() } else { last };
+            }
+            Err(e) => {
+                job.state = "failed";
+                job.detail = e;
+            }
+        }
+    }
+}
+
+/// POST /apps/{container_id}/ollama/pull — Start pulling a model into an Ollama container.
+/// Returns at once; a large model takes longer than any HTTP request may. Poll the GET.
 async fn ollama_pull_model(
     Path(container_id): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -2265,25 +2382,52 @@ async fn ollama_pull_model(
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid model name characters" }))));
     }
 
-    // ollama pull can take a long time for large models — 10 minute timeout
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(600),
-        safe_command("docker")
-            .args(["exec", &container_id, "ollama", "pull", model])
-            .output(),
-    )
-    .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, Json(serde_json::json!({"error": "Model pull timed out (10m). Try a smaller model or pull manually."}))))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    {
+        let pulls = ollama_pulls();
+        let mut map = pulls.lock().await;
+        if let Some(job) = map.get(&container_id) {
+            if job.state == "running" {
+                if job.model == model {
+                    return Ok(Json(serde_json::json!({ "status": "running", "model": model })));
+                }
+                return Err((StatusCode::CONFLICT, Json(serde_json::json!({
+                    "error": format!("Already pulling {} into this container; wait for it to finish", job.model)
+                }))));
+            }
+        }
+        map.insert(container_id.clone(), OllamaPull {
+            model: model.to_string(),
+            state: "running",
+            progress: String::new(),
+            detail: String::new(),
+            started: std::time::Instant::now(),
+            finished: None,
+        });
+    }
+    tokio::spawn(ollama_pull_task(container_id, model.to_string()));
+    Ok(Json(serde_json::json!({ "status": "running", "model": model })))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    Ok(Json(serde_json::json!({
-        "success": output.status.success(),
-        "stdout": stdout.chars().take(50000).collect::<String>(),
-        "stderr": stderr.chars().take(10000).collect::<String>(),
-    })))
+/// GET /apps/{container_id}/ollama/pull — State of the latest model pull in this container.
+async fn ollama_pull_status(
+    Path(container_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_valid_container_id(&container_id) {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid container ID" }))));
+    }
+    ensure_managed(&container_id).await?;
+    let pulls = ollama_pulls();
+    let map = pulls.lock().await;
+    Ok(Json(match map.get(&container_id) {
+        None => serde_json::json!({ "status": "idle" }),
+        Some(job) => serde_json::json!({
+            "status": job.state,
+            "model": job.model,
+            "progress": job.progress,
+            "error": if job.state == "failed" { job.detail.as_str() } else { "" },
+            "elapsed_secs": job.finished.unwrap_or_else(std::time::Instant::now).duration_since(job.started).as_secs(),
+        }),
+    }))
 }
 
 /// POST /apps/{container_id}/ollama/delete — Remove a model from an Ollama container.

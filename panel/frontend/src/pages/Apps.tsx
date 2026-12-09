@@ -3825,6 +3825,9 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [pulling, setPulling] = useState<string | null>(null);
+  const [pullProgress, setPullProgress] = useState("");
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [customModel, setCustomModel] = useState("");
   const [pullResult, setPullResult] = useState<{ type: string; msg: string }>({ type: "", msg: "" });
@@ -3840,23 +3843,58 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
 
   useEffect(() => { loadModels(); }, [containerId]);
 
-  const pullModel = async (name: string) => {
-    setPulling(name);
-    setPullResult({ type: "", msg: "" });
-    try {
-      const res = await api.post<{ success: boolean; stderr: string }>(`/apps/${containerId}/ollama/pull`, { model: name });
-      if (res.success) {
-        setPullResult({ type: "success", msg: `Pulled ${name}` });
+  type PullState = { status: string; model?: string; progress?: string; error?: string; success?: boolean; stderr?: string };
+
+  // The agent downloads in the background; ask how it goes until it ends.
+  const watchPull = async (name: string) => {
+    for (;;) {
+      await new Promise(r => setTimeout(r, 2000));
+      if (!alive.current) return;
+      const st = await api.get<PullState>(`/apps/${containerId}/ollama/pull`);
+      if (st.status === "running") { setPullProgress(st.progress || ""); continue; }
+      if (st.status === "done") {
+        setPullResult({ type: "success", msg: `Pulled ${st.model || name}` });
         loadModels();
       } else {
-        setPullResult({ type: "error", msg: res.stderr || "Pull failed" });
+        setPullResult({ type: "error", msg: st.error || "Pull failed" });
+      }
+      return;
+    }
+  };
+
+  const pullModel = async (name: string) => {
+    setPulling(name);
+    setPullProgress("");
+    setPullResult({ type: "", msg: "" });
+    try {
+      const res = await api.post<PullState>(`/apps/${containerId}/ollama/pull`, { model: name });
+      if (res.status === undefined) {
+        // An agent older than the panel still answers after the whole download.
+        if (res.success) { setPullResult({ type: "success", msg: `Pulled ${name}` }); loadModels(); }
+        else setPullResult({ type: "error", msg: res.stderr || "Pull failed" });
+      } else {
+        await watchPull(name);
       }
     } catch (e) {
       setPullResult({ type: "error", msg: e instanceof Error ? e.message : "Failed" });
     } finally {
       setPulling(null);
+      setPullProgress("");
     }
   };
+
+  // Reopening the dialog while a download runs picks it up again.
+  useEffect(() => {
+    let live = true;
+    api.get<PullState>(`/apps/${containerId}/ollama/pull`).then(st => {
+      if (live && st.status === "running" && st.model) {
+        const name = st.model;
+        setPulling(name);
+        watchPull(name).catch(() => {}).finally(() => { if (live) { setPulling(null); setPullProgress(""); } });
+      }
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [containerId]);
 
   const deleteModel = async (name: string) => {
     setDeleting(name);
@@ -3887,6 +3925,11 @@ function OllamaModels({ containerId, onClose }: { containerId: string; onClose: 
             <button onClick={onClose} className="text-dark-300 hover:text-dark-50 text-2xl leading-none">&times;</button>
           </div>
 
+          {pulling && (
+            <div className="text-xs font-mono text-dark-300 bg-dark-800 border border-dark-600 rounded-lg px-3 py-2 break-all">
+              Pulling {pulling}{pullProgress ? `: ${pullProgress}` : "..."}
+            </div>
+          )}
           {pullResult.msg && (
             <div className={`mb-4 px-3 py-2 rounded text-xs ${pullResult.type === "success" ? "bg-rust-500/10 text-rust-400" : "bg-danger-500/10 text-danger-400"}`}>
               {pullResult.msg}

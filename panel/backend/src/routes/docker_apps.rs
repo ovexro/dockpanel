@@ -1861,7 +1861,26 @@ pub async fn ollama_list_models(
     Ok(Json(result))
 }
 
-/// POST /api/apps/{container_id}/ollama/pull — Pull a model into an Ollama container.
+/// GET /api/apps/{container_id}/ollama/pull — State of the latest model pull.
+pub async fn ollama_pull_status(
+    State(_state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(_server_id, agent): ServerScope,
+    Path(container_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    if !is_valid_container_id(&container_id) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid container ID"));
+    }
+    let result = agent
+        .get(&format!("/apps/{container_id}/ollama/pull"))
+        .await
+        .map_err(|e| agent_error("Ollama pull status", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/apps/{container_id}/ollama/pull — Start pulling a model into an Ollama container
+/// (the agent answers at once; the browser polls the GET above).
 pub async fn ollama_pull_model(
     State(_state): State<AppState>,
     AuthUser(claims): AuthUser,

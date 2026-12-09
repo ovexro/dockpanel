@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — pulling a large Ollama model failed with a timeout while the download went on
+
+- Pressing Pull on a model of a few GB waited for the whole download inside one request, and the panel (60 seconds) or the browser gave up first. The agent now starts the download in the background and answers at once; the dialog shows the live progress line, and reopening it during a download picks the download up again. One model at a time per container; a download that stalls for an hour is stopped. A failed pull now shows the error `ollama` printed (for example, an unknown model name).
+
 ## [2.255.0]
 
 ### Fixed — databases that belong to a stack could not be backed up by hand, and their backups were hidden (#205)

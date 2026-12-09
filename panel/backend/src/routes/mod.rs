@@ -1245,7 +1245,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/apps/{container_id}/shell-info", get(docker_apps::shell_info))
         .route("/api/apps/{container_id}/exec", post(docker_apps::exec_command))
         .route("/api/apps/{container_id}/ollama/models", get(docker_apps::ollama_list_models))
-        .route("/api/apps/{container_id}/ollama/pull", post(docker_apps::ollama_pull_model))
+        .route("/api/apps/{container_id}/ollama/pull", post(docker_apps::ollama_pull_model).get(docker_apps::ollama_pull_status))
         .route("/api/apps/{container_id}/ollama/delete", post(docker_apps::ollama_delete_model))
         .route("/api/apps/{container_id}/volumes", get(docker_apps::container_volumes))
         .route("/api/apps/{container_id}/snapshot", post(docker_apps::snapshot_container))
