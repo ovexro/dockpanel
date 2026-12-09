@@ -5,7 +5,18 @@ use crate::services::agent::{AgentError, AgentRegistry, DRILL_TIMEOUT_SECS};
 use crate::services::backup_policy_executor::database_check_body;
 use crate::services::notifications;
 
-/// Run the backup verifier — every 6 hours, picks unverified backups and verifies them.
+/// Backups fetched per query, and how many such batches one tick may drain per type.
+/// A tick used to take a fixed 3 + 3 + 2 newest archives, so a policy that writes more
+/// than that per 6 h grew an unverified backlog without bound (#192). It now drains
+/// every unverified backup of the last 7 days, newest first, capped at
+/// `MAX_BATCHES_PER_TICK * BATCH_SIZE` per type so a first tick after a long outage
+/// cannot run for hours. IDs already tried this tick are excluded: an unreachable
+/// server leaves its row unverified (eligible next tick) and must not be re-fetched
+/// forever inside this one.
+const BATCH_SIZE: i64 = 10;
+const MAX_BATCHES_PER_TICK: usize = 20;
+
+/// Run the backup verifier — every 6 hours, verifies every unverified backup of the last 7 days (bounded per tick).
 ///
 /// Every driving query is fleet-wide, so the verifier gets the REGISTRY: an archive is
 /// read on the host that wrote it. Verifying a member's backup against the panel's disk
@@ -56,17 +67,24 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
     // `preview_cleanup` uses, and the reason no migration is needed for `backups`.
     // It is NOT NULL (20260319000000_multi_server.sql:76) and a site never moves
     // hosts: nothing in the codebase issues `UPDATE sites SET server_id`.
-    let site_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT b.id, s.domain, b.filename, s.server_id FROM backups b \
-         JOIN sites s ON s.id = b.site_id \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'site' AND bv.backup_id = b.id \
-         WHERE bv.id IS NULL AND b.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY b.created_at DESC LIMIT 3"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    let mut site_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let site_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+            "SELECT b.id, s.domain, b.filename, s.server_id FROM backups b \
+             JOIN sites s ON s.id = b.site_id \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'site' AND bv.backup_id = b.id \
+             WHERE bv.id IS NULL AND b.created_at > NOW() - INTERVAL '7 days' \
+             AND b.id <> ALL($1) \
+             ORDER BY b.created_at DESC LIMIT $2"
+        )
+        .bind(&site_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if site_backups.is_empty() { break; }
 
-    for (backup_id, domain, filename, server_id) in &site_backups {
-        verify_one(db, agents, jwt_secret, *server_id, "site", *backup_id, domain, filename).await;
+        for (backup_id, domain, filename, server_id) in &site_backups {
+            site_seen.push(*backup_id);
+            verify_one(db, agents, jwt_secret, *server_id, "site", *backup_id, domain, filename).await;
+        }
     }
 
     // Database backups resolve their server through the site that owns the database,
@@ -74,51 +92,65 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
     // with no server writes NULL into it. `sites.server_id` and `docker_stacks.server_id` are
     // NOT NULL and a database has exactly one owner (chk_databases_owner), so this
     // join cannot produce an ambiguous host. Same join `create_db_backup` already makes.
-    let db_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT db.id, db.db_name, db.filename, COALESCE(s.server_id, st.server_id) FROM database_backups db \
-         JOIN databases d ON d.id = db.database_id \
-         LEFT JOIN sites s ON s.id = d.site_id \
-         LEFT JOIN docker_stacks st ON st.id = d.stack_id \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
-         WHERE bv.id IS NULL AND db.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY db.created_at DESC LIMIT 3"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    let mut db_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let db_backups: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+            "SELECT db.id, db.db_name, db.filename, COALESCE(s.server_id, st.server_id) FROM database_backups db \
+             JOIN databases d ON d.id = db.database_id \
+             LEFT JOIN sites s ON s.id = d.site_id \
+             LEFT JOIN docker_stacks st ON st.id = d.stack_id \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'database' AND bv.backup_id = db.id \
+             WHERE bv.id IS NULL AND db.created_at > NOW() - INTERVAL '7 days' \
+             AND db.id <> ALL($1) \
+             ORDER BY db.created_at DESC LIMIT $2"
+        )
+        .bind(&db_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if db_backups.is_empty() { break; }
 
-    for (backup_id, db_name, filename, server_id) in &db_backups {
-        verify_one(db, agents, jwt_secret, *server_id, "database", *backup_id, db_name, filename).await;
+        for (backup_id, db_name, filename, server_id) in &db_backups {
+            db_seen.push(*backup_id);
+            verify_one(db, agents, jwt_secret, *server_id, "database", *backup_id, db_name, filename).await;
+        }
     }
 
     // A volume backup has no site to join through, so `vb.server_id` is the only
     // handle — which is why `create_volume_backup` had to stop stamping it from
     // "some online server". Rows written before that fix may still carry a wrong or
     // NULL id; NULL ones are skipped below rather than silently verified here.
-    let vol_backups: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT vb.id, vb.container_name, vb.filename, vb.server_id FROM volume_backups vb \
-         LEFT JOIN backup_verifications bv ON bv.backup_type = 'volume' AND bv.backup_id = vb.id \
-         WHERE bv.id IS NULL AND vb.created_at > NOW() - INTERVAL '7 days' \
-         ORDER BY vb.created_at DESC LIMIT 2"
-    )
-    .fetch_all(db).await.map_err(|e| e.to_string())?;
+    let mut vol_seen: Vec<Uuid> = Vec::new();
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        let vol_backups: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT vb.id, vb.container_name, vb.filename, vb.server_id FROM volume_backups vb \
+             LEFT JOIN backup_verifications bv ON bv.backup_type = 'volume' AND bv.backup_id = vb.id \
+             WHERE bv.id IS NULL AND vb.created_at > NOW() - INTERVAL '7 days' \
+             AND vb.id <> ALL($1) \
+             ORDER BY vb.created_at DESC LIMIT $2"
+        )
+        .bind(&vol_seen).bind(BATCH_SIZE)
+        .fetch_all(db).await.map_err(|e| e.to_string())?;
+        if vol_backups.is_empty() { break; }
 
-    for (backup_id, container_name, filename, server_id) in &vol_backups {
-        let Some(sid) = server_id else {
-            // Deliberately NOT `for_server_or_local`. An unscoped volume backup is a
-            // row we cannot place, and defaulting it to this host is exactly the
-            // wrong-host read being removed. Leaving it unverified keeps it eligible.
-            tracing::warn!(
-                "Volume backup {backup_id} ({filename}) has no server_id — leaving it \
-                 unverified rather than reading this host's disk for it."
-            );
-            continue;
-        };
-        verify_one(db, agents, jwt_secret, *sid, "volume", *backup_id, container_name, filename).await;
+        for (backup_id, container_name, filename, server_id) in &vol_backups {
+            vol_seen.push(*backup_id);
+            let Some(sid) = server_id else {
+                // Deliberately NOT `for_server_or_local`. An unscoped volume backup is a
+                // row we cannot place, and defaulting it to this host is exactly the
+                // wrong-host read being removed. Leaving it unverified keeps it eligible.
+                tracing::warn!(
+                    "Volume backup {backup_id} ({filename}) has no server_id — leaving it \
+                     unverified rather than reading this host's disk for it."
+                );
+                continue;
+            };
+            verify_one(db, agents, jwt_secret, *sid, "volume", *backup_id, container_name, filename).await;
+        }
     }
 
     // "considered", not "verified": a row whose server is unreachable is skipped
     // above, and the old wording printed the same line whether every backup passed
     // or every one errored.
-    let total = site_backups.len() + db_backups.len() + vol_backups.len();
+    let total = site_seen.len() + db_seen.len() + vol_seen.len();
     if total > 0 {
         tracing::info!("Backup verifier: considered {total} backups");
     }
