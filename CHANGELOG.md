@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.255.0]
+
 ### Fixed — databases that belong to a stack could not be backed up by hand, and their backups were hidden (#205)
 
 - A database created for a stack (not for a site) appeared as a Quick Backup button, but pressing it answered "Database not found". Its backups, once made by a schedule, were missing from the DB Backups tab, could not be restored or deleted from there, and were never checked by the automatic verification. All of these now treat a stack's database like a site's. The onboarding "set up backups" step also counts them. (Scheduled policies already included them.) The Terraform database listing (`/api/iac/resources/databases`) also omitted them and now includes them.
