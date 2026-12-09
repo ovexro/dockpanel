@@ -2270,6 +2270,30 @@ fn ollama_pulls() -> std::sync::Arc<OllamaPulls> {
 /// A pull that never ends (a stalled registry) is stopped after this long.
 const OLLAMA_PULL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Drop terminal control sequences (`ESC [ ... letter`, e.g. clear-line and cursor show/hide)
+/// that `ollama pull` writes even without a terminal.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                // parameters and intermediates, then one final byte in @..~
+                while let Some(&n) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Read a pipe of `ollama pull`, keeping the newest progress line and a short tail.
 async fn ollama_pump<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
@@ -2284,7 +2308,7 @@ async fn ollama_pump<R: tokio::io::AsyncRead + Unpin>(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let chunk = String::from_utf8_lossy(&buf[..n]);
+        let chunk = strip_ansi(&String::from_utf8_lossy(&buf[..n]));
         let line = chunk
             .split(|c| c == '\r' || c == '\n')
             .map(str::trim)
@@ -2834,5 +2858,24 @@ mod bollard_image_format_tests {
             extract_container_id_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod ollama_pull_tests {
+    use super::strip_ansi;
+
+    /// A real `ollama pull` line (seen on a VPS, v2.256.0): the progress text is followed by
+    /// clear-line and cursor show/hide sequences that the panel showed as garbage.
+    #[test]
+    fn strip_ansi_removes_ollama_terminal_sequences() {
+        let raw = "pulling eb2c714d40d4:  99% \u{2595}\u{2588}\u{2588} \u{258f}  90 MB/ 91 MB   59 MB/s      0s\u{1b}[K\u{1b}[?25h\u{1b}[?2026l";
+        assert_eq!(
+            strip_ansi(raw),
+            "pulling eb2c714d40d4:  99% \u{2595}\u{2588}\u{2588} \u{258f}  90 MB/ 91 MB   59 MB/s      0s"
+        );
+        assert_eq!(strip_ansi("success \u{1b}[K\u{1b}[?25h"), "success ");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("cut \u{1b}[?20"), "cut ");
     }
 }
