@@ -10,26 +10,36 @@ WF=.github/workflows/regression-pins.yml
 EXCL=$(grep -oE '[a-z0-9|.-]+\) continue ;;' "$WF" | sed 's/) continue ;;//' | tr '|' '\n')
 [ -n "$EXCL" ] || { echo "run-pins: no exclusion list read from $WF" >&2; exit 1; }
 
-LOG=$(mktemp) || exit 1
-trap 'rm -f "$LOG"' EXIT
-ran=0
-broke=()
+suites=()
 for s in tests/*-pin-e2e.sh; do
-  grep -qxF -- "$(basename "$s")" <<< "$EXCL" && continue
-  if ! bash "$s" >"$LOG" 2>&1; then
-    broke+=("$(basename "$s")")
-    echo "── $s FAILED"
-    grep -aE '✗|✘|passed|PASS|FAIL' "$LOG" | tail -15
-  fi
-  ran=$((ran + 1))
+  grep -qxF -- "$(basename "$s")" <<< "$EXCL" || suites+=("$s")
 done
-
-echo "ran $ran source-only pin suites"
-if [ "$ran" -lt 30 ]; then
-  echo "run-pins: only $ran suites ran, the enumeration is wrong" >&2
+if [ "${#suites[@]}" -lt 30 ]; then
+  echo "run-pins: only ${#suites[@]} suites found, the enumeration is wrong" >&2
   exit 1
 fi
-if [ "${#broke[@]}" -ne 0 ]; then
-  echo "run-pins: ${#broke[@]} suite(s) failed: ${broke[*]}" >&2
+
+# The suites only read the tree (scratch work goes to their own mktemp dirs), so
+# they run in parallel. Each worker reports a failure in a single write.
+run_one() {
+  local out
+  out=$(bash "$1" 2>&1) && return 0
+  printf 'BROKE %s\n%s\n' "$1" "$(grep -aE '✗|✘|passed|PASS|FAIL' <<< "$out" | tail -15)"
+}
+export -f run_one
+jobs=$(( $(nproc) - 2 ))
+[ "$jobs" -ge 1 ] || jobs=1
+
+report=$(printf '%s\0' "${suites[@]}" | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _)
+rc=$?
+
+[ -z "$report" ] || printf '%s\n' "$report"
+echo "ran ${#suites[@]} source-only pin suites ($jobs in parallel)"
+if [ "$rc" -ne 0 ]; then
+  echo "run-pins: a worker did not finish (xargs exit $rc)" >&2
+  exit 1
+fi
+if grep -q '^BROKE ' <<< "$report"; then
+  echo "run-pins: failed: $(grep '^BROKE ' <<< "$report" | cut -d' ' -f2 | tr '\n' ' ')" >&2
   exit 1
 fi

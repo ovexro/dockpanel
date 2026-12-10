@@ -7,7 +7,7 @@ clone, CI, or a second machine got nothing.
 | Hook | Gates |
 |---|---|
 | `pre-commit` | Infrastructure-leak scan (real IPs, hostnames, tokens) |
-| `pre-push` | Secrets scan, stale `panel/frontend/dist`, version consistency across the four packages, and `npm audit` + `cargo audit` across all six manifests; the source-only regression pins (`scripts/run-pins.sh`, same set as CI, about 4 minutes) |
+| `pre-push` | Secrets scan, stale `panel/frontend/dist`, version consistency across the four packages, and `npm audit` + `cargo audit` across all six manifests; the source-only regression pins (`scripts/run-pins.sh`, same set as CI, about 2 minutes) |
 
 ## Install
 
