@@ -10,6 +10,15 @@ WF=.github/workflows/regression-pins.yml
 EXCL=$(grep -oE '[a-z0-9|.-]+\) continue ;;' "$WF" | sed 's/) continue ;;//' | tr '|' '\n')
 [ -n "$EXCL" ] || { echo "run-pins: no exclusion list read from $WF" >&2; exit 1; }
 
+# CI runs the pins under gawk; mawk reads escapes in `awk -v` differently, so a
+# pin can be green under it and red on CI. Point DP_GAWK_BIN at a dir holding a
+# gawk named `awk` on boxes whose default awk is something else.
+[ -n "${DP_GAWK_BIN:-}" ] && PATH="$DP_GAWK_BIN:$PATH"
+case $(awk --version 2>/dev/null) in
+  'GNU Awk'*) ;;
+  *) echo "run-pins: awk is not GNU Awk; install gawk or set DP_GAWK_BIN" >&2; exit 1 ;;
+esac
+
 suites=()
 for s in tests/*-pin-e2e.sh; do
   grep -qxF -- "$(basename "$s")" <<< "$EXCL" || suites+=("$s")
