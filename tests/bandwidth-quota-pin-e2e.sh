@@ -124,11 +124,16 @@ must_contain "$SCHED_FLAT" 'ifsite.enabled&&site.bandwidth_suspended_at.is_none(
 must_contain "$SCHED_FLAT" 'ifused>quota_bytes{suspend_for_quota(pool,&agent,site,used,quota_mb).await;}' \
   "suspend_for_quota fires only once the accumulated usage actually exceeds the quota"
 
+# Mutations are applied to COPIES. The suites run in parallel (run-pins.sh), and
+# rewriting a real source file lets a neighbour read it half-written.
+MUT_DIR=$(mktemp -d)
+trap 'rm -rf -- "${MUT_DIR:?}"' EXIT
+
 # Mutation-test the guard itself: with `bandwidth_suspended_at.is_none()`
 # dropped from the condition, a site already suspended this month would be
 # re-evaluated (and re-notified) on every single tick while still over quota.
-cp "$SCHEDULER_RS" /tmp/bwq-sched-backup.rs
-python3 - "$SCHEDULER_RS" <<'PYEOF'
+cp "$SCHEDULER_RS" "$MUT_DIR/sched.rs"
+python3 - "$MUT_DIR/sched.rs" <<'PYEOF'
 import sys
 path = sys.argv[1]
 src = open(path).read()
@@ -139,21 +144,19 @@ if needle not in src:
 open(path, "w").write(src.replace(needle, replacement, 1))
 PYEOF
 if [ $? -eq 0 ]; then
-  if grep -q 'if site.enabled && site.bandwidth_suspended_at.is_none() {' "$SCHEDULER_RS"; then
+  if grep -q 'if site.enabled && site.bandwidth_suspended_at.is_none() {' "$MUT_DIR/sched.rs"; then
     bad "MUTATION did not apply — suspend-once guard mutation test is broken"
   else
     ok "MUTATION applied: dropped the bandwidth_suspended_at.is_none() guard"
   fi
-  cp /tmp/bwq-sched-backup.rs "$SCHEDULER_RS"
   if grep -q 'if site.enabled && site.bandwidth_suspended_at.is_none() {' "$SCHEDULER_RS"; then
-    ok "MUTATION reverted — suspend-once guard restored"
+    ok "the real suspend-once guard is still in place"
   else
-    bad "failed to revert the suspend-once guard mutation — $SCHEDULER_RS is left mutated"
+    bad "$SCHEDULER_RS no longer has the suspend-once guard"
   fi
 else
   bad "could not locate the suspend-once guard to mutation-test"
 fi
-rm -f /tmp/bwq-sched-backup.rs
 
 # ── §4 — auto-recovery: new month, quota raised/removed, and a manual re-enable ──
 echo "── §4 three independent recovery paths, all clearing bandwidth_suspended_at ──"
@@ -180,8 +183,8 @@ else
 fi
 
 # Mutation-test that exact clearing clause.
-cp "$SITES_RS" /tmp/bwq-sites-backup.rs
-python3 - "$SITES_RS" <<'PYEOF'
+cp "$SITES_RS" "$MUT_DIR/sites.rs"
+python3 - "$MUT_DIR/sites.rs" <<'PYEOF'
 import sys
 path = sys.argv[1]
 src = open(path).read()
@@ -192,21 +195,19 @@ if needle not in src:
 open(path, "w").write(src.replace(needle, replacement, 1))
 PYEOF
 if [ $? -eq 0 ]; then
-  if grep -q 'bandwidth_suspended_at = CASE WHEN \$1' "$SITES_RS"; then
+  if grep -q 'bandwidth_suspended_at = CASE WHEN \$1' "$MUT_DIR/sites.rs"; then
     bad "MUTATION did not apply — toggle_enabled clear-flag mutation test is broken"
   else
     ok "MUTATION applied: toggle_enabled no longer clears bandwidth_suspended_at"
   fi
-  cp /tmp/bwq-sites-backup.rs "$SITES_RS"
   if grep -q 'bandwidth_suspended_at = CASE WHEN \$1' "$SITES_RS"; then
-    ok "MUTATION reverted — toggle_enabled's flag-clearing restored"
+    ok "the real toggle_enabled still clears the flag"
   else
-    bad "failed to revert the toggle_enabled mutation — $SITES_RS is left mutated"
+    bad "$SITES_RS no longer clears bandwidth_suspended_at"
   fi
 else
   bad "could not locate toggle_enabled's UPDATE to mutation-test"
 fi
-rm -f /tmp/bwq-sites-backup.rs
 
 # ── §5 — quota edits recover a suspended site in the SAME request, not a 5-minute wait ──
 echo "── §5 update_limits recovers a suspended site inline when the new quota clears it ──"

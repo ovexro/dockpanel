@@ -29,7 +29,9 @@ if [ "${#suites[@]}" -lt 30 ]; then
 fi
 
 # The suites only read the tree (scratch work goes to their own mktemp dirs), so
-# they run in parallel. Each worker reports a failure in a single write.
+# they run in parallel. A suite that writes a tracked file, even to restore it
+# afterwards, lets a neighbour read it half-written, so that fails the run (below).
+# Each worker reports a failure in a single write.
 run_one() {
   local out
   out=$(bash "$1" 2>&1) && return 0
@@ -39,8 +41,12 @@ export -f run_one
 jobs=$(( $(nproc) - 2 ))
 [ "$jobs" -ge 1 ] || jobs=1
 
+marker=$(mktemp)
+trap 'rm -f -- "${marker:?}"' EXIT
 report=$(printf '%s\0' "${suites[@]}" | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _)
 rc=$?
+
+touched=$(git ls-files -z | while IFS= read -r -d '' f; do [ "$f" -nt "$marker" ] && printf '%s\n' "$f"; done)
 
 [ -z "$report" ] || printf '%s\n' "$report"
 echo "ran ${#suites[@]} source-only pin suites ($jobs in parallel)"
@@ -50,5 +56,10 @@ if [ "$rc" -ne 0 ]; then
 fi
 if grep -q '^BROKE ' <<< "$report"; then
   echo "run-pins: failed: $(grep '^BROKE ' <<< "$report" | cut -d' ' -f2 | tr '\n' ' ')" >&2
+  exit 1
+fi
+if [ -n "$touched" ]; then
+  echo "run-pins: tracked files were written during the run (a suite mutating the tree, or an edit made meanwhile):" >&2
+  printf '%s\n' "$touched" >&2
   exit 1
 fi
