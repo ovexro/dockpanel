@@ -1,1 +1,6 @@
-/*  /index.html  200
+# One line per client-side route in src/main.tsx. No catch-all: it answered every
+# missing file with the home page and status 200, and under /assets/ that page was
+# cached as an immutable file. Anything not listed here gets 404.html.
+/privacy   /  200
+/terms     /  200
+/security  /  200
