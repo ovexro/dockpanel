@@ -241,13 +241,12 @@ done
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 if command -v cargo-audit >/dev/null 2>&1; then
   # The four crates have separate Cargo.lock files — none is redundant.
-  # `-n` uses the cached RustSec DB (fast + offline-safe); fall back to a
-  # fetching run when the DB has never been cloned.
-  NOFETCH="-n"
-  [ -d "$HOME/.cargo/advisory-db" ] || NOFETCH=""
+  # Always fetch the RustSec DB, as CI does: with a cached DB (`-n`) the hook
+  # passes a tree that CI fails on an advisory published since the last fetch.
+  # An unreachable DB only warns (below).
   for CRATE in panel/agent panel/backend panel/cli panel/mcp; do
     [ -f "$CRATE/Cargo.lock" ] || continue
-    OUT=$( (cd "$CRATE" && cargo audit $NOFETCH) 2>&1 )
+    OUT=$( (cd "$CRATE" && cargo audit) 2>&1 )
     if [ $? -eq 0 ]; then
       echo -e "${GREEN}cargo audit clean: ${CRATE}${NC}"
     elif echo "$OUT" | grep -ciE "couldn't fetch|failed to fetch|network|could not resolve" >/dev/null; then

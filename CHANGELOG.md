@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — updated the email library (lettre 0.11.26)
+
+- Five advisories published against lettre on 2026-12-09 (RUSTSEC-2026-0665 to 0669: SMTP command and header injection, denial of service, path traversal in the file transport). The panel uses it to send mail over SMTP; the file transport and custom header names are not used.
+
 ### Fixed — a failed database restore was reported as a "corrupt archive" instead of the real error
 
 - When the database client stopped early during a restore (a SQL error, a wrong object in the dump), the decompressor was cut off and the panel blamed the backup file, hiding the error the database printed. The restore now shows the database's own message; a really truncated or damaged archive is still reported as one.
