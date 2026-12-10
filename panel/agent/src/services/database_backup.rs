@@ -937,7 +937,10 @@ mod tests {
             let blame = archive_to_blame(gz_status, false);
             assert_eq!(blame, consumer_ok_expected_blame, "{file:?}: gunzip status {gz_status:?}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        for f in [&full, &cut] {
+            std::fs::remove_file(f).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

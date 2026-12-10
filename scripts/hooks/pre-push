@@ -263,6 +263,18 @@ else
   echo -e "${YELLOW}  → cargo install cargo-audit${NC}"
 fi
 
+# Regression pins — BLOCKING. CI runs them on every push; run them here first.
+# A tree with pins but no runner fails closed.
+ROOT="$(git rev-parse --show-toplevel)"
+if compgen -G "$ROOT/tests/*-pin-e2e.sh" >/dev/null; then
+  echo ""
+  echo "=== Regression pins ==="
+  if ! bash "$ROOT/scripts/run-pins.sh"; then
+    echo -e "${RED}BLOCKED: regression pins failed${NC}"
+    FOUND=1
+  fi
+fi
+
 if [ "$FOUND" -eq 1 ]; then
   echo -e "${RED}Push blocked. Fix issues above then retry.${NC}"
   exit 1
