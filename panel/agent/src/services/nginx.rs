@@ -1117,7 +1117,7 @@ pub fn render_site_config_with(
         // Written into an nginx config: a caller that did not validate must not
         // be able to put a `;` or a regex name on this line.
         if !crate::routes::is_valid_server_alias(alias) {
-            return Err(tera::Error::msg(format!("Invalid alias: {alias}")));
+            return Err(tera::Error::message(format!("Invalid alias: {alias}")));
         }
         if !names.contains(alias) {
             names.push(alias.clone());
