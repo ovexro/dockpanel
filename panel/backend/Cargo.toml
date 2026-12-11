@@ -40,7 +40,7 @@ sha2 = "0.11"
 hmac = "0.13"
 hex = "0.4"
 aes-gcm = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
