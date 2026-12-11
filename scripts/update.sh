@@ -460,6 +460,14 @@ if [ "$INSTALL_FROM_RELEASE" = "1" ]; then
     log "Frontend updated"
 else
     # Build from source
+    # The frontend build needs a recent Node: refuse now, before the long Rust builds.
+    if [ -d "$FRONTEND_DIR" ]; then
+        if ! command -v node &> /dev/null || ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit((a===20&&b>=19)||(a===22&&b>=12)||a>22?0:1)' 2>/dev/null; then
+            error "Building from source needs Node.js 20.19+ (or 22.12+) for the frontend; found: $(node --version 2>/dev/null || echo none)."
+            error "Upgrade Node.js, or drop BUILD_FROM_SOURCE=1 so update.sh fetches the pre-built release."
+            exit 1
+        fi
+    fi
     # Detect Rust toolchain
     if command -v cargo &> /dev/null; then
         CARGO_CMD="cargo"

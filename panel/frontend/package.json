@@ -4,6 +4,9 @@
   "version": "2.256.1",
   "license": "AGPL-3.0-only",
   "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "scripts": {
     "dev": "vite",
     "prebuild": "node scripts/stage-install-agent.mjs",
@@ -25,9 +28,9 @@
     "@types/dompurify": "^3.2.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^4.4.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^6.4.3"
+    "vite": "^8.4.2"
   }
 }

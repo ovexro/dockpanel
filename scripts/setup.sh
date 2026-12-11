@@ -845,6 +845,13 @@ install_node() {
 
     if command -v node &> /dev/null; then
         log "Node.js already installed: $(node --version)"
+        # The frontend build (Vite 8) needs Node ^20.19 or >=22.12; an older one
+        # dies mid-build with a syntax error. Refuse now, with the reason.
+        if ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit((a===20&&b>=19)||(a===22&&b>=12)||a>22?0:1)' 2>/dev/null; then
+            error "Node.js $(node --version) is too old to build the frontend: need 20.19+ (or 22.12+)."
+            error "Upgrade Node.js and re-run, or install from a release (no Node needed)."
+            exit 1
+        fi
     else
         # `set -o pipefail` inside the wrapper is load-bearing: without it a
         # failed nodesource curl pipes nothing into `bash -` (which exits 0),

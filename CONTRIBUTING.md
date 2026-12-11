@@ -7,7 +7,7 @@ Thanks for your interest in contributing! This guide covers development setup, c
 ### Prerequisites
 
 - **Rust 1.94+**: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-- **Node.js 20+**: For building the frontend
+- **Node.js 20.19+ (or 22.12+)**: For building the frontend
 - **Docker**: For running PostgreSQL locally
 - **Build tools**: `build-essential cmake pkg-config` (Ubuntu/Debian) or `gcc gcc-c++ cmake make` (RHEL/Fedora)
 
