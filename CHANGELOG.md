@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — building from source needs Node.js 20.19+ (or 22.12+)
+
+- The frontend moved to Vite 8, which needs it. `setup.sh` and `update.sh` accepted any Node already on the server and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built frontend) need no Node. Dependency bumps: tera 2, TypeScript 7, axum-server 0.9, base64 0.23.
+
 ### Fixed — a site could only ever have one domain alias, and aliases were lost on any vhost rewrite (#191)
 
 - Adding a second alias failed with "Could not find server_name directive": the first alias had changed the line the second one was looked up by. Removing an alias also deleted that text from the whole vhost file, so a name that was part of a longer one (or of another directive) was damaged, and a failed `nginx -t` after a removal still reported success.
