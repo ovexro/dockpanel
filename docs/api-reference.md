@@ -172,7 +172,7 @@ returns, and a certificate that is real and healthy sits behind it.
 | GET | `/api/sites/{id}/php-errors` | PHP error log |
 | POST/GET | `/api/sites/{id}/redirects` | URL redirects |
 | POST/GET | `/api/sites/{id}/password-protect` | HTTP basic auth |
-| POST/GET | `/api/sites/{id}/aliases` | Domain aliases |
+| POST/GET | `/api/sites/{id}/aliases` | Domain aliases (administrators may add `*.zone`) |
 | POST/GET/DELETE | `/api/sites/{id}/staging` | Staging environments |
 | GET/POST | `/api/sites/{id}/wordpress/*` | WordPress management |
 

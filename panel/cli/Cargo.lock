@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "dockpanel"
-version = "2.256.1"
+version = "2.257.0"
 dependencies = [
  "clap",
  "clap_complete",

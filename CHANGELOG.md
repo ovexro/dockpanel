@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.257.0]
+
 ### Changed — building from source needs Node.js 20.19+ (or 22.12+)
 
 - The frontend moved to Vite 8, which needs it. `setup.sh` and `update.sh` accepted any Node already on the server and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built frontend) need no Node. Dependency bumps: tera 2, TypeScript 7, axum-server 0.9, base64 0.23.
