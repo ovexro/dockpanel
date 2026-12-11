@@ -2590,7 +2590,13 @@ pub struct AddAliasBody {
     pub alias: String,
 }
 
-/// POST /api/sites/{id}/aliases — Add a domain alias.
+/// The zone of a `*.zone` wildcard alias, `None` for an ordinary name. It does not
+/// validate the zone; the caller does, with the same check as any domain.
+fn alias_wildcard_zone(alias: &str) -> Option<&str> {
+    alias.trim().strip_prefix("*.")
+}
+
+/// POST /api/sites/{id}/aliases — Add a domain alias (administrators: or a `*.zone` wildcard).
 pub async fn add_alias(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -2598,8 +2604,17 @@ pub async fn add_alias(
     headers: HeaderMap,
     Json(body): Json<AddAliasBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !is_valid_domain(&body.alias) {
-        return Err(err(StatusCode::BAD_REQUEST, "Invalid alias: must be a valid domain name"));
+    let wildcard_zone = alias_wildcard_zone(&body.alias);
+    if !is_valid_domain(wildcard_zone.unwrap_or(&body.alias)) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Invalid alias: must be a valid domain name, or *.domain for a wildcard",
+        ));
+    }
+    // A wildcard answers for every name under the zone that no other vhost names,
+    // so it is an administrator's decision, not a tenant's.
+    if wildcard_zone.is_some() && claims.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Only an administrator can add a wildcard alias"));
     }
 
     // This handler needs the host as a VALUE, not just as a handle, so it reads both
@@ -2623,7 +2638,21 @@ pub async fn add_alias(
     // live domain as an alias and hijack its traffic / intercept its ACME
     // HTTP-01 challenge. Reject reserved domains and any domain already served
     // by a site or git deployment on this server.
-    let alias = ensure_domain_available(&state, &body.alias, &headers, &claims.role).await?;
+    //
+    // A wildcard names a zone, not a host: the zone is usually the site's own
+    // domain, which `ensure_domain_available` rightly reports as taken. What a
+    // wildcard must not do is sit on a reserved zone (the panel's own host or
+    // `RESERVED_DOMAINS`); an exact name on any vhost still wins over it in nginx.
+    let alias = match wildcard_zone {
+        Some(zone) => {
+            let zone = domain_claim::normalise(zone);
+            if crate::routes::is_reserved_domain_for(&zone, &headers) {
+                return Err(err(StatusCode::FORBIDDEN, "This domain is reserved and cannot be used"));
+            }
+            format!("*.{zone}")
+        }
+        None => ensure_domain_available(&state, &body.alias, &headers, &claims.role).await?,
+    };
 
     let result = agent
         .post(
@@ -4741,6 +4770,20 @@ mod tests {
         assert!(is_safe_proxy_port(3000));
         assert!(is_safe_proxy_port(5001));
         assert!(is_safe_proxy_port(65535));
+    }
+
+    #[test]
+    fn a_wildcard_alias_names_its_zone_and_the_zone_is_checked_as_a_domain() {
+        assert_eq!(alias_wildcard_zone("*.example.com"), Some("example.com"));
+        assert_eq!(alias_wildcard_zone("example.com"), None);
+        assert_eq!(alias_wildcard_zone("a.*.example.com"), None);
+        // The caller validates the zone like any domain: a bare TLD, a second
+        // star, a regex name or an empty zone never pass.
+        for bad in ["*.com", "*.", "**.example.com", "*.*.example.com", "*.~x.example.com"] {
+            let zone = alias_wildcard_zone(bad).unwrap_or(bad);
+            assert!(!is_valid_domain(zone), "{bad} reached nginx");
+        }
+        assert!(is_valid_domain(alias_wildcard_zone("*.example.co.uk").unwrap()));
     }
 }
 

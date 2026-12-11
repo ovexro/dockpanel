@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a site could only ever have one domain alias, and aliases were lost on any vhost rewrite (#191)
+
+- Adding a second alias failed with "Could not find server_name directive": the first alias had changed the line the second one was looked up by. Removing an alias also deleted that text from the whole vhost file, so a name that was part of a longer one (or of another directive) was damaged, and a failed `nginx -t` after a removal still reported success.
+- The aliases lived only in the vhost file, and every change that renders the vhost anew (a setting, a certificate issue or renewal, a deploy) wrote the site's own name alone. They are now read back from the file being replaced and kept. A TLS site now names them in both server blocks, as before.
+
+### Added — wildcard aliases (`*.example.com`) for administrators (#191)
+
+- An administrator can add `*.zone` as an alias, so every name under the zone that no other vhost names reaches the site. The zone must be a real domain with at least two labels (`*.com` is refused), reserved panel domains are refused, and a name written exactly on another vhost still wins over the wildcard in nginx. Browsers only trust HTTPS on a wildcard name if the site's certificate covers it (a wildcard certificate through DNS-01).
+
 ## [2.256.1]
 
 ### Security — updated the email library (lettre 0.11.26)

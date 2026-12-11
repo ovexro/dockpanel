@@ -1571,13 +1571,66 @@ async fn remove_protection(
 // Domain Aliases
 // ──────────────────────────────────────────────────────────────
 
+// The extra names live on the vhost's `server_name` line and nowhere else:
+// `services::nginx::render_site_config` reads them back from the file it
+// replaces, so every writer (settings change, certificate renewal, deploy)
+// keeps them. Adding and removing go through the same two helpers.
+
 #[derive(Deserialize)]
 struct AliasRequest {
     domain: String,
     alias: String,
 }
 
-/// POST /nginx/aliases/add — Add a domain alias to a site.
+/// Replace the extra names of `domain`'s vhost with `change(current)`, then make
+/// nginx load it; the old body is put back if nginx refuses the new one. A site
+/// that is switched off has its body parked and nothing in service, so it is
+/// only written.
+async fn edit_aliases(
+    domain: &str,
+    change: impl FnOnce(Vec<String>) -> Result<Vec<String>, ApiErr>,
+) -> Result<(), ApiErr> {
+    let _guard = crate::site_lock::lock_site(domain).await;
+    let target = services::nginx::vhost_target(domain);
+    let path = target.path().to_string();
+    let content = std::fs::read_to_string(&path)
+        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
+
+    let aliases = change(services::nginx::server_aliases_in(&content, domain))?;
+    let new_content = services::nginx::with_server_aliases(&content, domain, &aliases)
+        .ok_or_else(|| {
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not find server_name directive")
+        })?;
+
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, &new_content)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"))
+        })?;
+
+    if !target.is_live() {
+        return Ok(());
+    }
+    match services::nginx::test_config().await {
+        Ok(output) if output.success => services::nginx::reload().await.map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Config saved but nginx reload failed: {e}"),
+            )
+        }),
+        _ => {
+            services::nginx::restore_or_remove(&path, Some(&content));
+            if let Err(e) = services::nginx::reload().await {
+                tracing::warn!("Nginx reload failed during alias rollback for {domain}: {e}");
+            }
+            Err(api_err(StatusCode::BAD_REQUEST, "Nginx test failed — change reverted"))
+        }
+    }
+}
+
+/// POST /nginx/aliases/add — Add a domain alias (or `*.zone` wildcard) to a site.
 async fn add_alias(
     Json(body): Json<AliasRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
@@ -1587,57 +1640,21 @@ async fn add_alias(
     if !super::is_valid_domain(&body.domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    if !super::is_valid_domain(&body.alias) {
+    if !super::is_valid_server_alias(&body.alias) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid alias domain format"));
     }
-
-    let site_conf = format!("{}/{}.conf", services::nginx::sites_dir(), body.domain);
-    let content = std::fs::read_to_string(&site_conf)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
-
-    // Add alias to server_name line
-    let new_content = content.replace(
-        &format!("server_name {};", body.domain),
-        &format!("server_name {} {};", body.domain, body.alias),
-    );
-
-    if new_content == content {
-        return Err(api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not find server_name directive",
-        ));
+    if body.alias == body.domain {
+        return Err(api_err(StatusCode::BAD_REQUEST, "The alias is the site's own domain"));
     }
-
-    let tmp = format!("{site_conf}.tmp");
-    std::fs::write(&tmp, &new_content)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
-    std::fs::rename(&tmp, &site_conf).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"))
-    })?;
-
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
-                return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
-                ));
-            }
+    let alias = body.alias.clone();
+    edit_aliases(&body.domain, |mut names| {
+        if names.contains(&alias) {
+            return Err(api_err(StatusCode::CONFLICT, "Alias already exists"));
         }
-        _ => {
-            // Revert
-            std::fs::write(&site_conf, &content).ok();
-            if let Err(e) = services::nginx::reload().await {
-                tracing::warn!("Nginx reload failed during alias rollback for {}: {e}", body.domain);
-            }
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "Nginx test failed — alias reverted",
-            ));
-        }
-    }
-
+        names.push(alias);
+        Ok(names)
+    })
+    .await?;
     tracing::info!("Domain alias added: {} → {}", body.alias, body.domain);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1647,30 +1664,10 @@ async fn list_aliases(Path(domain): Path<String>) -> Result<Json<serde_json::Val
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let site_conf = format!("{}/{domain}.conf", services::nginx::sites_dir());
-    let content = std::fs::read_to_string(&site_conf).unwrap_or_default();
-
-    let mut aliases: Vec<String> = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("server_name ") {
-            let names_part = trimmed
-                .strip_prefix("server_name ")
-                .unwrap_or("")
-                .trim_end_matches(';')
-                .trim();
-            for name in names_part.split_whitespace() {
-                if name != domain {
-                    aliases.push(name.to_string());
-                }
-            }
-        }
-    }
-
-    // Deduplicate
+    let content = std::fs::read_to_string(services::nginx::vhost_target(&domain).path())
+        .unwrap_or_default();
+    let mut aliases = services::nginx::server_aliases_in(&content, &domain);
     aliases.sort();
-    aliases.dedup();
-
     Ok(Json(serde_json::json!({ "aliases": aliases })))
 }
 
@@ -1682,42 +1679,20 @@ async fn remove_alias(
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let alias = body
-        .get("alias")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let alias = body.get("alias").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if alias.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Alias required"));
     }
-
-    let site_conf = format!("{}/{domain}.conf", services::nginx::sites_dir());
-    let content = std::fs::read_to_string(&site_conf)
-        .map_err(|_| api_err(StatusCode::NOT_FOUND, "Site config not found"))?;
-
-    // Remove alias from server_name lines
-    let new_content = content
-        .replace(&format!(" {alias}"), "")
-        .replace(&format!("{alias} "), "");
-
-    std::fs::write(&site_conf, &new_content).ok();
-
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
-                return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
-                ));
-            }
+    let wanted = alias.clone();
+    edit_aliases(&domain, |mut names| {
+        let before = names.len();
+        names.retain(|n| *n != wanted);
+        if names.len() == before {
+            return Err(api_err(StatusCode::NOT_FOUND, "Alias not found"));
         }
-        _ => {
-            std::fs::write(&site_conf, &content).ok();
-            if let Err(e) = services::nginx::reload().await {
-                tracing::warn!("Nginx reload failed during alias removal rollback for {domain}: {e}");
-            }
-        }
-    }
-
+        Ok(names)
+    })
+    .await?;
     tracing::info!("Domain alias removed: {alias} from {domain}");
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -3065,5 +3040,110 @@ mod rename_pool_tests {
         assert!(renamed.contains("unix:/run/php-fpm/b_test.sock;"));
         assert!(renamed.contains("php83/run/php-fpm/b_test.sock;"));
         assert!(renamed.contains("unix:/run/php-fpm/www.sock;"));
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::SiteConfig;
+    use crate::services::nginx::{
+        init_templates, render_site_config_with, server_aliases_in, with_server_aliases,
+    };
+
+    fn render(ssl: bool) -> String {
+        render_with(ssl, &[]).unwrap()
+    }
+
+    fn render_with(ssl: bool, aliases: &[&str]) -> Result<String, tera::Error> {
+        let cfg: SiteConfig = serde_json::from_value(serde_json::json!({
+            "runtime": "proxy", "proxy_port": 3000, "ssl": ssl,
+            "ssl_cert": if ssl { Some("/etc/ssl/a/fullchain.pem") } else { None },
+            "ssl_key": if ssl { Some("/etc/ssl/a/privkey.pem") } else { None },
+        }))
+        .unwrap();
+        render_site_config_with(&init_templates(), "a.example.com", &cfg, &names(aliases))
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_second_alias_extends_a_line_that_already_has_one() {
+        let one = with_server_aliases(&render(false), "a.example.com", &names(&["b.example.com"])).unwrap();
+        let mut now = server_aliases_in(&one, "a.example.com");
+        now.push("*.example.com".into());
+        let two = with_server_aliases(&one, "a.example.com", &now).unwrap();
+        assert!(two.contains("server_name a.example.com b.example.com *.example.com;"), "{two}");
+    }
+
+    #[test]
+    fn a_tls_vhost_is_rewritten_in_both_server_blocks_and_nothing_else_moves() {
+        let base = render(true);
+        let out = with_server_aliases(&base, "a.example.com", &names(&["b.example.com"])).unwrap();
+        assert_eq!(out.matches("server_name a.example.com b.example.com;").count(), 2);
+        assert_eq!(out.replace(" b.example.com;", ";"), base);
+    }
+
+    #[test]
+    fn removing_an_alias_touches_only_the_server_name_line() {
+        // The old text replace removed " alias" from the whole file, including
+        // other directives and longer names that merely contained it.
+        let body = "server {\n    server_name a.example.com b.example.com x.b.example.com;\n    proxy_set_header Host b.example.com ;\n}\n";
+        let mut now = server_aliases_in(body, "a.example.com");
+        now.retain(|n| n != "b.example.com");
+        let out = with_server_aliases(body, "a.example.com", &now).unwrap();
+        assert!(out.contains("server_name a.example.com x.b.example.com;"), "{out}");
+        assert!(out.contains("Host b.example.com ;"), "{out}");
+    }
+
+    #[test]
+    fn a_regenerated_vhost_keeps_the_names_read_from_the_one_it_replaces() {
+        // The replaced file's names go in as `aliases`; two renders in a row
+        // are the regeneration that used to drop them.
+        let old = with_server_aliases(&render(true), "a.example.com", &names(&["b.example.com", "*.example.com"])).unwrap();
+        let carried = server_aliases_in(&old, "a.example.com");
+        for ssl in [false, true] {
+            let out = render_with(ssl, &carried.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            assert!(out.contains("server_name a.example.com b.example.com *.example.com;"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_render_refuses_a_name_that_could_leave_the_line() {
+        for bad in ["b.example.com; return 301 http://x.example", "~^(.*)$", "*.com", "b.example.com }"] {
+            assert!(render_with(false, &[bad]).is_err(), "accepted {bad:?}");
+        }
+        let dup = render_with(false, &["b.example.com", "b.example.com", "a.example.com"]).unwrap();
+        assert!(dup.contains("server_name a.example.com b.example.com;"));
+    }
+
+    #[test]
+    fn the_names_are_read_back_from_the_file_a_render_replaces() {
+        let one = with_server_aliases(&render(true), "a.example.com", &names(&["b.example.com", "*.example.com"])).unwrap();
+        assert_eq!(server_aliases_in(&one, "a.example.com"), names(&["b.example.com", "*.example.com"]));
+    }
+
+    #[test]
+    fn a_line_that_is_not_this_domains_yields_nothing() {
+        assert!(server_aliases_in("server { server_name other.example b.example.com; }\n", "a.example.com").is_empty());
+        assert!(server_aliases_in("nothing here", "a.example.com").is_empty());
+        assert!(with_server_aliases("server { listen 80; }\n", "a.example.com", &[]).is_none());
+    }
+
+    #[test]
+    fn text_that_could_leave_the_server_name_line_is_dropped_on_read() {
+        let body = "server_name a.example.com ok.example.com ~^(.*)$ .example.com *.com a*.example.com }  a.example.com;\n";
+        assert_eq!(server_aliases_in(body, "a.example.com"), names(&["ok.example.com"]));
+    }
+
+    #[test]
+    fn the_alias_validator_takes_hosts_and_zone_wildcards_only() {
+        use crate::routes::is_valid_server_alias as ok;
+        assert!(ok("b.example.com") && ok("*.example.com") && ok("*.a.b.example.co.uk"));
+        for bad in ["", "*", "*.com", "**.example.com", "*.*.example.com", "a*.example.com",
+                    "~x.example.com", ".example.com", "b.example.com;", "a b.example.com"] {
+            assert!(!ok(bad), "accepted {bad:?}");
+        }
     }
 }

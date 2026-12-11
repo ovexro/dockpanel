@@ -1015,10 +1015,80 @@ pub async fn apply_vhost_extras(domain: &str) -> Result<(), String> {
 }
 
 /// Render the appropriate nginx config for a site.
+/// The extra names on the first `server_name` line of a vhost body, when that
+/// line is this domain's (its first name is `domain`). Names that are not valid
+/// hostnames or `*.zone` wildcards are dropped: the result is written back into
+/// nginx config, so a hand-edited line cannot smuggle anything through.
+pub fn server_aliases_in(body: &str, domain: &str) -> Vec<String> {
+    for line in body.lines() {
+        let Some(rest) = line.trim().strip_prefix("server_name ") else { continue };
+        let mut names = rest.trim_end_matches(';').split_whitespace();
+        if names.next() != Some(domain) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for n in names {
+            if crate::routes::is_valid_server_alias(n) && n != domain && !out.iter().any(|o| o == n) {
+                out.push(n.to_string());
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// `body` with its `server_name` lines naming `domain` followed by `aliases`.
+/// Every such line is rewritten (a TLS vhost has one per server block); `None`
+/// when no line names the domain.
+pub fn with_server_aliases(body: &str, domain: &str, aliases: &[String]) -> Option<String> {
+    let mut hit = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        let ours = t
+            .strip_prefix("server_name ")
+            .is_some_and(|r| r.trim_end_matches(';').split_whitespace().next() == Some(domain));
+        if ours {
+            hit = true;
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let mut names = vec![domain.to_string()];
+            names.extend(aliases.iter().cloned());
+            out.push(format!("{indent}server_name {};", names.join(" ")));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    hit.then(|| {
+        let mut s = out.join("\n");
+        if body.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    })
+}
+
 pub fn render_site_config(
     templates: &Tera,
     domain: &str,
     config: &SiteConfig,
+) -> Result<String, tera::Error> {
+    // The vhost this render replaces is the only record of the site's extra
+    // names (aliases, wildcards). Every writer renders from a config that does
+    // not mention them, so they are read back from the file about to be
+    // overwritten; otherwise any settings change, certificate renewal or deploy
+    // dropped them.
+    let aliases = std::fs::read_to_string(vhost_target(domain).path())
+        .map(|body| server_aliases_in(&body, domain))
+        .unwrap_or_default();
+    render_site_config_with(templates, domain, config, &aliases)
+}
+
+/// [`render_site_config`] with the extra `server_name`s given, not read from disk.
+pub fn render_site_config_with(
+    templates: &Tera,
+    domain: &str,
+    config: &SiteConfig,
+    aliases: &[String],
 ) -> Result<String, tera::Error> {
     // Validate fields that get inserted into nginx config
     if let Some(ref root) = config.root {
@@ -1042,8 +1112,22 @@ pub fn render_site_config(
         }
     }
 
+    let mut names = vec![domain.to_string()];
+    for alias in aliases {
+        // Written into an nginx config: a caller that did not validate must not
+        // be able to put a `;` or a regex name on this line.
+        if !crate::routes::is_valid_server_alias(alias) {
+            return Err(tera::Error::msg(format!("Invalid alias: {alias}")));
+        }
+        if !names.contains(alias) {
+            names.push(alias.clone());
+        }
+    }
+    let server_names = names.join(" ");
+
     let mut ctx = Context::new();
     ctx.insert("domain", domain);
+    ctx.insert("server_names", &server_names);
     ctx.insert("root", config.root.as_deref().unwrap_or("/var/www"));
     ctx.insert("bind_ip", &detect_bind_ip());
     ctx.insert("runtime", &config.runtime);

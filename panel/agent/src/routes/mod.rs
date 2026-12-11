@@ -94,6 +94,17 @@ pub fn is_valid_domain(domain: &str) -> bool {
     }) && domain.contains('.')
 }
 
+/// Validate an extra `server_name` for a site: a plain hostname, or a wildcard
+/// `*.zone` whose zone is itself a hostname with at least two labels (so `*.com`
+/// is refused). The text lands in an nginx `server_name` line, so nothing else
+/// may pass: no regex form (`~`), no leading-dot form, no `*` anywhere else.
+pub fn is_valid_server_alias(name: &str) -> bool {
+    match name.strip_prefix("*.") {
+        Some(zone) => is_valid_domain(zone),
+        None => is_valid_domain(name),
+    }
+}
+
 /// Validate a resource name (database, app, container, etc.).
 pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty()

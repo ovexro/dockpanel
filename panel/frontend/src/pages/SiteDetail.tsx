@@ -53,6 +53,7 @@ export default function SiteDetail() {
   const { user } = useAuth();
   /** Holds sites, cannot claim a new domain — see `domain_claim::ensure_claimable`. */
   const isClient = user?.role === "client";
+  const isAdmin = user?.role === "admin";
   const [site, setSite] = useState<Site | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -2708,7 +2709,7 @@ export default function SiteDetail() {
                     type="text"
                     value={newAlias}
                     onChange={(e) => setNewAlias(e.target.value)}
-                    placeholder="www.example.com"
+                    placeholder={isAdmin ? "www.example.com or *.example.com" : "www.example.com"}
                     className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
                   />
                 </div>
