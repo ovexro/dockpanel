@@ -1093,22 +1093,22 @@ pub fn render_site_config_with(
     // Validate fields that get inserted into nginx config
     if let Some(ref root) = config.root {
         if !is_safe_path(root) {
-            return Err(tera::Error::msg("Invalid root path"));
+            return Err(tera::Error::message("Invalid root path"));
         }
     }
     if let Some(ref socket) = config.php_socket {
         if !is_safe_php_socket(socket) {
-            return Err(tera::Error::msg("Invalid PHP socket path"));
+            return Err(tera::Error::message("Invalid PHP socket path"));
         }
     }
     if let Some(ref cert) = config.ssl_cert {
         if !is_safe_path(cert) {
-            return Err(tera::Error::msg("Invalid SSL certificate path"));
+            return Err(tera::Error::message("Invalid SSL certificate path"));
         }
     }
     if let Some(ref key) = config.ssl_key {
         if !is_safe_path(key) {
-            return Err(tera::Error::msg("Invalid SSL key path"));
+            return Err(tera::Error::message("Invalid SSL key path"));
         }
     }
 
@@ -1144,7 +1144,7 @@ pub fn render_site_config_with(
     // Custom nginx directives — validate before inserting
     let custom_nginx = config.custom_nginx.clone().or(extras.custom_nginx);
     if let Some(ref custom) = custom_nginx {
-        validate_custom_nginx(custom).map_err(tera::Error::msg)?;
+        validate_custom_nginx(custom).map_err(tera::Error::message)?;
     }
     ctx.insert("custom_nginx", &custom_nginx.as_deref().unwrap_or(""));
 
