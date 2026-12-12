@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a firewall installed after the agent started was never noticed
+
+- The agent worked out once, at its first use, which firewall the host runs, and kept the answer until restart. On a fresh Debian host where the agent started before `ufw` existed, that answer was "none": Diagnostics kept reporting "No firewall is active" after ufw was installed and enabled, and service installers opened no ports. It now looks at every call. Reproduced on a Debian 13 VPS (released agent stays on "none" after ufw is enabled, the fixed one clears it at once).
+
 ### Fixed — the process list showed threads as processes (found testing sysinfo 0.40)
 
 - With the new sysinfo, `/system/processes` (the Dashboard's top processes) listed every thread as its own entry, so the top 20 could repeat one process under names like `tokio-rt-worker`, each with the whole process's memory. Threads are no longer collected, which also makes the walk cheaper. Run on a fresh Debian 13 VPS together with `/system/info`, `/system/network` and the phone-home check-in, which all returned correct figures.

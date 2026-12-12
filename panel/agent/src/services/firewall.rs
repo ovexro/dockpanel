@@ -8,7 +8,6 @@
 
 use crate::safe_cmd::safe_command;
 use std::time::Duration;
-use tokio::sync::OnceCell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Firewall {
@@ -20,24 +19,31 @@ pub enum Firewall {
     None,
 }
 
-static FW: OnceCell<Firewall> = OnceCell::const_new();
-
-/// Detected once per process. A firewall can in principle be installed while
-/// the agent runs, but every caller here is a service installer, and the
-/// alternative is re-probing on every port.
+/// Which firewall is enforcing right now.
+///
+/// Probed on every call, never cached. This used to be a process-wide
+/// `OnceCell`: on a fresh Debian install the agent starts before `ufw` is
+/// installed, the first call stored `None`, and every later call (mail install,
+/// the Security page, Diagnostics) kept answering "no firewall" until the agent
+/// was restarted, so installers opened no ports. A probe is one or two short
+/// subprocesses and the callers are installers and admin pages, not hot paths.
 pub async fn detect() -> Firewall {
-    *FW.get_or_init(|| async {
-        // firewalld first: when both are present it is the one whose nftables
-        // rules the kernel is actually consulting on these distros.
-        if run("firewall-cmd", &["--state"]).await {
-            Firewall::Firewalld
-        } else if run("ufw", &["status"]).await {
-            Firewall::Ufw
-        } else {
-            Firewall::None
-        }
-    })
-    .await
+    let firewalld = run("firewall-cmd", &["--state"]).await;
+    // ufw only matters when firewalld is not running: skip its probe otherwise.
+    let ufw = !firewalld && run("ufw", &["status"]).await;
+    classify(firewalld, ufw)
+}
+
+/// firewalld first: when both are present it is the one whose nftables rules
+/// the kernel is actually consulting on these distros.
+fn classify(firewalld_running: bool, ufw_answers: bool) -> Firewall {
+    if firewalld_running {
+        Firewall::Firewalld
+    } else if ufw_answers {
+        Firewall::Ufw
+    } else {
+        Firewall::None
+    }
 }
 
 /// True when `firewalld` binaries are installed on this host.
@@ -73,8 +79,8 @@ pub async fn is_enforcing(unit: &str) -> bool {
 /// Return the systemd unit name of the firewall this host uses (`"firewalld"`
 /// or `"ufw"`).
 ///
-/// Unlike [`detect`], which only reports an actively enforcing firewall and
-/// caches once per process, this probes live state (active or installed) and
+/// Unlike [`detect`], which only reports an actively enforcing firewall, this
+/// probes live state (active or installed) and
 /// falls back to the package-manager family default — so Diagnostics,
 /// Telemetry, and Services status inspect the host's real firewall even when
 /// it is currently stopped.
@@ -264,6 +270,16 @@ async fn run(bin: &str, args: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{classify, Firewall};
+
+    #[test]
+    fn classify_prefers_firewalld_then_ufw_then_none() {
+        assert_eq!(classify(true, true), Firewall::Firewalld);
+        assert_eq!(classify(true, false), Firewall::Firewalld);
+        assert_eq!(classify(false, true), Firewall::Ufw);
+        assert_eq!(classify(false, false), Firewall::None);
+    }
+
     #[test]
     fn ufw_status_decides_whether_ufw_is_enforcing() {
         assert!(super::ufw_status_is_active("Status: active\n\nTo  Action  From\n"));
