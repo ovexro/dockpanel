@@ -89,6 +89,27 @@ fn root_after_edit(requested: Option<bool>, stored: bool, command_changed: bool,
 /// One line over [`crate::helpers::site_domain_for_caller`], which is shared with
 /// the five other modules that each carried their own copy of this query. The
 /// rules — including why only the admin arm is scoped by server — live there.
+/// Ask the agent whether it would schedule this job, so a job it would skip is
+/// refused here instead of being saved, listed as enabled and never run. The
+/// agent's command filter is not this panel's (`is_safe_shell_command`), and
+/// only the agent knows which one decides what reaches the crontab.
+///
+/// An agent that predates `/crons/check` answers 404: the job is accepted as
+/// before, since that agent has nothing to ask.
+async fn require_agent_accepts(agent: &AgentHandle, command: &str, schedule: &str) -> Result<(), ApiError> {
+    let body = serde_json::json!({ "command": command, "schedule": schedule });
+    match agent.post("/crons/check", Some(body)).await {
+        Ok(v) if v.get("ok").and_then(|o| o.as_bool()) == Some(false) => {
+            let why = v.get("reason").and_then(|r| r.as_str()).unwrap_or("not allowed");
+            Err(err(StatusCode::BAD_REQUEST, &format!("This server will not schedule that cron job: {why}")))
+        }
+        Ok(_) => Ok(()),
+        Err(crate::services::agent::AgentError::NotFound(_))
+        | Err(crate::services::agent::AgentError::Status(404 | 405, _)) => Ok(()),
+        Err(e) => Err(agent_error("Cron check", e)),
+    }
+}
+
 async fn get_site_domain(state: &AppState, site_id: Uuid, claims: &Claims) -> Result<String, ApiError> {
     crate::helpers::site_domain_for_caller(state, site_id, claims).await
 }
@@ -241,6 +262,8 @@ pub async fn create(
         return Err(err(StatusCode::BAD_REQUEST, "Schedule must have 5 fields (minute hour day month weekday)"));
     }
 
+    require_agent_accepts(&agent, body.command.trim(), body.schedule.trim()).await?;
+
     let label = body.label.unwrap_or_default();
     validate_label(&label)?;
     if body.run_as_root {
@@ -281,15 +304,15 @@ pub async fn update(
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
     // Verify cron belongs to this site
-    let existing: Option<(String, bool)> =
-        sqlx::query_as("SELECT command, run_as_root FROM crons WHERE id = $1 AND site_id = $2")
+    let existing: Option<(String, bool, String)> =
+        sqlx::query_as("SELECT command, run_as_root, schedule FROM crons WHERE id = $1 AND site_id = $2")
             .bind(cron_id)
             .bind(id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| internal_error("update crons", e))?;
 
-    let Some((old_command, old_root)) = existing else {
+    let Some((old_command, old_root, old_schedule)) = existing else {
         return Err(err(StatusCode::NOT_FOUND, "Cron job not found"));
     };
     if body.run_as_root == Some(true) {
@@ -312,6 +335,12 @@ pub async fn update(
 
     if let Some(ref label) = body.label {
         validate_label(label)?;
+    }
+
+    if body.command.is_some() || body.schedule.is_some() {
+        let command = body.command.as_deref().unwrap_or(&old_command);
+        let schedule = body.schedule.as_deref().unwrap_or(&old_schedule);
+        require_agent_accepts(&agent, command.trim(), schedule.trim()).await?;
     }
 
     // Validate schedule if provided

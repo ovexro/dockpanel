@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a cron job the server would not schedule was saved and shown as enabled
+
+- The panel and the agent each had their own list of forbidden commands, and the agent's is stricter (for example `> /var/...`, `curl`, `wget`). A job only the agent refused was saved, listed as enabled and never ran; only an agent log line said why. The panel now asks the agent before saving or editing a job and refuses it with the reason. A remote server with an older agent keeps the old behaviour until it is updated.
+
 ## [2.258.0]
 
 ### Fixed — a firewall installed after the agent started was never noticed

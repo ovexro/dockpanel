@@ -61,9 +61,41 @@ const CRONTAB_MARKER: &str = "# dockpanel:";
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/crons/sync", post(sync_crons))
+        .route("/crons/check", post(check_cron))
         .route("/crons/run", post(run_cron))
         .route("/crons/list", get(list_crons))
         .route("/crons/remove/{id}", delete(remove_cron))
+}
+
+/// Why the agent would refuse to schedule this command and schedule, or `None`
+/// when it would. The ONE place both `/crons/sync` and `/crons/check` ask, so
+/// the panel can refuse a job at save time for exactly the reason the sync
+/// would later skip it (the panel keeps its own, different command filter, and
+/// a job it accepted but this one refused was listed as enabled and never ran).
+fn job_problem(command: &str, schedule: &str) -> Option<String> {
+    if !is_valid_schedule(schedule) {
+        Some(format!("invalid schedule {schedule:?}"))
+    } else if command.is_empty() {
+        Some("empty command".to_string())
+    } else if !command_filter::is_safe_cron_command(command) {
+        Some("command contains disallowed characters or patterns".to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckRequest {
+    command: String,
+    schedule: String,
+}
+
+/// POST /crons/check — Would `/crons/sync` schedule this job? Writes nothing.
+async fn check_cron(AxumJson(body): AxumJson<CheckRequest>) -> Json<serde_json::Value> {
+    match job_problem(body.command.trim(), body.schedule.trim()) {
+        None => Json(serde_json::json!({ "ok": true })),
+        Some(why) => Json(serde_json::json!({ "ok": false, "reason": why })),
+    }
 }
 
 /// POST /crons/sync — Write this site's crons to the system crontab.
@@ -134,14 +166,8 @@ async fn sync_crons(
             Some("id contains characters that do not belong on one crontab line".to_string())
         } else if !is_safe_label(cron.label.as_deref().unwrap_or("")) {
             Some("label contains control characters or line breaks".to_string())
-        } else if !is_valid_schedule(&cron.schedule) {
-            Some(format!("invalid schedule {:?}", cron.schedule))
-        } else if cron.command.is_empty() {
-            Some("empty command".to_string())
-        } else if !command_filter::is_safe_cron_command(&cron.command) {
-            Some("command contains disallowed characters or patterns".to_string())
         } else {
-            None
+            job_problem(&cron.command, &cron.schedule)
         };
 
         if let Some(why) = reject {
@@ -385,5 +411,23 @@ mod sync_scope_tests {
         let line = "*/5 * * * * /bin/true # dockpanel:abc-1234 label";
         assert_ne!(marker_id(line), Some("abc-123"));
         assert_eq!(marker_id(line), Some("abc-1234"));
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::job_problem;
+
+    /// The panel refuses a job at save time on this answer, so it has to match
+    /// what the sync does with the same job: a command the panel's own filter
+    /// lets through (`> /var/...`, `curl`) but this one blocks must be reported.
+    #[test]
+    fn a_job_the_sync_would_skip_is_reported_with_a_reason() {
+        assert!(job_problem("php artisan schedule:run", "* * * * *").is_none());
+        assert!(job_problem("a && b || c", "0 3 * * *").is_none());
+        assert!(job_problem("echo hi > /var/log/mine.log", "* * * * *").is_some());
+        assert!(job_problem("curl https://example.com/ping", "* * * * *").is_some());
+        assert!(job_problem("", "* * * * *").is_some());
+        assert!(job_problem("true", "not a schedule").is_some());
     }
 }
