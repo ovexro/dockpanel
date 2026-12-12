@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — PowerDNS DNSSEC management and registrar DS / DNSKEY export
+
+- PowerDNS zones now support DNSSEC in the DNS page and API (`GET` and `PUT /api/dns/zones/{id}/dnssec`): administrators can view DNSSEC status, enable DNSSEC (ECDSA P-256 CSK with RFC 9276 NSEC3 `1 0 0 -` and `api_rectify` enabled so subsequent record edits stay signed), or disable it behind a confirmation prompt warning to remove registrar DS records first.
+- Active PowerDNS zones display copy-ready **DS records** (SHA-256 / SHA-384) and parsed **DNSKEY fields** (Flags, Algorithm, Key Tag, Public Key) for registrars such as DENIC/Netcup, without ever exposing private key material. Cloudflare zones also display their existing DS record in the same panel when active.
+
 ## [2.262.0]
 
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence

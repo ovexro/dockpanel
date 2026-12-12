@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-ninety-two suites, **5176 assertions**, all green at the current commit:
+survivable. One-hundred-ninety-three suites, **5186 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -597,6 +597,7 @@ survivable. One-hundred-ninety-two suites, **5176 assertions**, all green at the
 | `git-deploy-auto-rollback-pin-e2e.sh` | 4 |
 | `ollama-pull-async-pin-e2e.sh` | 12 |
 | `website-routes-pin-e2e.sh` | 4 |
+| `powerdns-dnssec-pin-e2e.sh` | 10 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

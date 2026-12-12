@@ -38,11 +38,34 @@ interface HealthCheckResult {
   total: number;
 }
 
+interface DnssecKey {
+  id: number;
+  keytype: string;
+  active: boolean;
+  published: boolean;
+  flags: number;
+  protocol?: number | null;
+  algorithm_id?: number | null;
+  algorithm: string;
+  bits?: number | null;
+  key_tag?: number | null;
+  public_key: string;
+  dnskey: string;
+  ds: string[];
+}
+
 interface DnssecStatus {
   supported: boolean;
+  manageable?: boolean;
+  provider?: string;
   active: boolean;
   status?: string;
-  ds_record?: string;
+  nsec3param?: string;
+  api_rectify?: boolean;
+  ds_record?: string | null;
+  key_tag?: number | null;
+  algorithm?: string | null;
+  keys?: DnssecKey[];
 }
 
 interface ChangelogData {
@@ -114,8 +137,11 @@ export default function Dns() {
   const [healthCheck, setHealthCheck] = useState<HealthCheckResult | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
-  // DNSSEC Status (Feature #7)
+  // DNSSEC Status & Management (Feature #7)
   const [dnssec, setDnssec] = useState<DnssecStatus | null>(null);
+  const [showDnssec, setShowDnssec] = useState(false);
+  const [updatingDnssec, setUpdatingDnssec] = useState(false);
+  const [copiedValue, setCopiedValue] = useState("");
 
   // Bulk Record Management (Feature #8)
   const [selectedRecords, setSelectedRecords] = useState<Set<string>>(new Set());
@@ -159,6 +185,7 @@ export default function Dns() {
     setHealthCheck(null);
     setShowChangelog(false);
     setDnssec(null);
+    setShowDnssec(false);
     setAnalytics(null);
     try {
       const data = await api.get<{ records: DnsRecord[] }>(`/dns/zones/${zone.id}/records`);
@@ -171,11 +198,13 @@ export default function Dns() {
     } finally {
       setLoadingRecords(false);
     }
-    // Load DNSSEC, analytics, and settings for Cloudflare zones
+    // Load DNSSEC for both Cloudflare and PowerDNS; analytics/settings for Cloudflare
     setCfSettings(null);
     setCfMsg("");
-    if (zone.provider === "cloudflare") {
+    if (zone.provider === "cloudflare" || zone.provider === "powerdns") {
       loadDnssec(zone.id);
+    }
+    if (zone.provider === "cloudflare") {
       loadAnalytics(zone.id);
       loadCfSettings(zone.id);
     }
@@ -318,6 +347,8 @@ export default function Dns() {
       selectZone(selectedZone);
     } else if (type === "purge-everything") {
       purgeCfCache();
+    } else if (type === "disable-dnssec") {
+      setDnssecEnabled(false);
     }
   };
 
@@ -452,13 +483,47 @@ export default function Dns() {
     }
   };
 
-  // ── DNSSEC Status (Feature #7) ───────────────────────────────────────
+  // ── DNSSEC Status & Management (Feature #7) ──────────────────────────
   const loadDnssec = async (zoneId: string) => {
     try {
       const data = await api.get<DnssecStatus>(`/dns/zones/${zoneId}/dnssec`);
       setDnssec(data);
     } catch {
       setDnssec(null);
+    }
+  };
+
+  const setDnssecEnabled = async (enabled: boolean) => {
+    if (!selectedZone) return;
+    setUpdatingDnssec(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.put<DnssecStatus>(`/dns/zones/${selectedZone.id}/dnssec`, { enabled });
+      setDnssec(data);
+      setShowDnssec(true);
+      setMessage({
+        text: enabled
+          ? "DNSSEC enabled. Add the DS or DNSKEY record below at your domain registrar."
+          : "DNSSEC disabled and keys removed.",
+        type: "success",
+      });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to update DNSSEC",
+        type: "error",
+      });
+    } finally {
+      setUpdatingDnssec(false);
+    }
+  };
+
+  const copyDnssecText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedValue(key);
+      window.setTimeout(() => setCopiedValue(prev => (prev === key ? "" : prev)), 2000);
+    } catch {
+      setMessage({ text: "Failed to copy to clipboard", type: "error" });
     }
   };
 
@@ -829,13 +894,18 @@ export default function Dns() {
                       <h2 className="text-base sm:text-lg font-semibold text-dark-50 font-mono truncate">{selectedZone.domain}</h2>
                       {providerBadge(selectedZone.provider)}
                       {dnssec && dnssec.supported && (
-                        <span className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded ${
-                          dnssec.active
-                            ? "bg-rust-500/15 text-rust-400 border border-rust-500/20"
-                            : "bg-dark-700 text-dark-300 border border-dark-500"
-                        }`}>
+                        <button
+                          type="button"
+                          onClick={() => setShowDnssec(v => !v)}
+                          title="Inspect or manage DNSSEC records"
+                          className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded cursor-pointer transition-colors ${
+                            dnssec.active
+                              ? "bg-rust-500/15 text-rust-400 border border-rust-500/20 hover:bg-rust-500/25"
+                              : "bg-dark-700 text-dark-300 border border-dark-500 hover:text-dark-100"
+                          }`}
+                        >
                           {dnssec.active ? "DNSSEC" : "No DNSSEC"}
-                        </span>
+                        </button>
                       )}
                     </div>
                     <p className="text-xs text-dark-200">{records.length} record{records.length !== 1 ? "s" : ""}</p>
@@ -859,6 +929,19 @@ export default function Dns() {
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium transition-colors">
                       Templates
                     </button>
+                    {dnssec && dnssec.supported && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDnssec(v => !v)}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium transition-colors ${
+                          showDnssec
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        DNSSEC
+                      </button>
+                    )}
                     <button onClick={runHealthCheck} disabled={checkingHealth}
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {checkingHealth ? "Checking..." : "Health Check"}
@@ -1161,6 +1244,169 @@ export default function Dns() {
                     <p className={`text-xs mt-3 font-medium ${propagation.fully_propagated ? "text-rust-400" : "text-warn-400"}`}>
                       {propagation.propagated}/{propagation.total} resolvers responding
                     </p>
+                  </div>
+                </div>
+              )}
+
+              {/* DNSSEC Status & Registrar Keys (Feature #7) */}
+              {showDnssec && dnssec && dnssec.supported && (
+                <div className="px-4 sm:px-5 py-4 border-t border-dark-600">
+                  <div className="bg-dark-900 rounded-lg border border-dark-500 p-4 space-y-4">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                          DNSSEC — {selectedZone.domain}
+                        </h4>
+                        <span className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded ${
+                          dnssec.active
+                            ? "bg-rust-500/15 text-rust-400 border border-rust-500/20"
+                            : "bg-dark-700 text-dark-300 border border-dark-500"
+                        }`}>
+                          {dnssec.active ? "Active" : "Disabled"}
+                        </span>
+                        {dnssec.nsec3param && (
+                          <span className="px-2 py-0.5 text-[10px] font-mono bg-dark-800 text-dark-300 border border-dark-600 rounded">
+                            NSEC3: {dnssec.nsec3param}
+                          </span>
+                        )}
+                        {dnssec.manageable && dnssec.active && (
+                          <span className="px-2 py-0.5 text-[10px] font-mono bg-dark-800 text-dark-300 border border-dark-600 rounded">
+                            API Rectify: {dnssec.api_rectify ? "ON" : "OFF"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {dnssec.manageable && !dnssec.active && (
+                          <button
+                            type="button"
+                            disabled={updatingDnssec}
+                            onClick={() => setDnssecEnabled(true)}
+                            className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+                          >
+                            {updatingDnssec ? "Enabling..." : "Enable DNSSEC (ECDSA P-256)"}
+                          </button>
+                        )}
+                        {dnssec.manageable && dnssec.active && (
+                          <button
+                            type="button"
+                            disabled={updatingDnssec}
+                            onClick={() =>
+                              setPendingConfirm({
+                                type: "disable-dnssec",
+                                data: selectedZone,
+                                label:
+                                  `Disable DNSSEC and delete signing keys for ${selectedZone.domain}?\n\n` +
+                                  "Remove the DS / DNSKEY record at your domain registrar first and wait for TTL expiry — disabling DNSSEC while DS records remain published causes SERVFAIL for validating resolvers.",
+                              })
+                            }
+                            className="px-3 py-1.5 bg-danger-500/10 text-danger-400 border border-danger-500/20 rounded-lg text-xs font-medium hover:bg-danger-500/20 disabled:opacity-50 transition-colors"
+                          >
+                            {updatingDnssec ? "Disabling..." : "Disable DNSSEC"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowDnssec(false)}
+                          className="text-xs text-dark-300 hover:text-dark-100"
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+
+                    {!dnssec.active ? (
+                      <p className="text-xs text-dark-300">
+                        {dnssec.manageable
+                          ? "DNSSEC is not enabled for this zone. Enabling it creates an ECDSA P-256 (algorithm 13) CSK with RFC 9276 NSEC3 and automatic API rectification, then displays the DS and DNSKEY records to copy to your domain registrar."
+                          : "DNSSEC is not active on this Cloudflare zone. Enable it in the Cloudflare dashboard to generate DS records."}
+                      </p>
+                    ) : dnssec.keys && dnssec.keys.length > 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-xs text-dark-300">
+                          Publish either the DS record (most registrars) or the DNSKEY fields (e.g. DENIC / .de registrars) at your domain registrar to complete the chain of trust.
+                        </p>
+                        {dnssec.keys.map((key) => (
+                          <div key={key.id} className="bg-dark-800 rounded-lg border border-dark-600 p-3 space-y-3">
+                            <div className="flex items-center gap-2 flex-wrap text-xs">
+                              <span className="px-1.5 py-0.5 rounded font-mono uppercase bg-accent-500/15 text-accent-400">
+                                {key.keytype}
+                              </span>
+                              <span className="font-mono text-dark-100">
+                                Flags: {key.flags}
+                              </span>
+                              <span className="font-mono text-dark-200">
+                                Algorithm: {key.algorithm_id ? `${key.algorithm_id} (${key.algorithm})` : key.algorithm}
+                              </span>
+                              {key.key_tag !== undefined && key.key_tag !== null && (
+                                <span className="font-mono text-dark-200">
+                                  Key Tag: {key.key_tag}
+                                </span>
+                              )}
+                            </div>
+
+                            {key.public_key && (
+                              <div>
+                                <div className="flex items-center justify-between mb-1">
+                                  <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                                    Public Key (DNSKEY)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyDnssecText(`pub-${key.id}`, key.public_key)}
+                                    className="text-[11px] text-accent-400 hover:text-accent-300 font-medium"
+                                  >
+                                    {copiedValue === `pub-${key.id}` ? "Copied" : "Copy"}
+                                  </button>
+                                </div>
+                                <code className="block w-full px-2.5 py-1.5 bg-dark-900 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                                  {key.public_key}
+                                </code>
+                              </div>
+                            )}
+
+                            {key.ds.length > 0 && (
+                              <div className="space-y-1.5">
+                                <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                                  DS Records
+                                </span>
+                                {key.ds.map((ds, idx) => (
+                                  <div key={idx} className="flex items-center gap-2">
+                                    <code className="flex-1 px-2.5 py-1.5 bg-dark-900 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                                      {ds}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyDnssecText(`ds-${key.id}-${idx}`, ds)}
+                                      className="shrink-0 px-2.5 py-1.5 bg-dark-700 hover:bg-dark-600 text-dark-200 rounded text-[11px] font-medium"
+                                    >
+                                      {copiedValue === `ds-${key.id}-${idx}` ? "Copied" : "Copy"}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : dnssec.ds_record ? (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-medium text-dark-300 uppercase font-mono">
+                            DS Record
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyDnssecText("cf-ds", dnssec.ds_record || "")}
+                            className="text-[11px] text-accent-400 hover:text-accent-300 font-medium"
+                          >
+                            {copiedValue === "cf-ds" ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <code className="block w-full px-2.5 py-1.5 bg-dark-800 border border-dark-600 rounded text-[11px] font-mono text-dark-100 break-all">
+                          {dnssec.ds_record}
+                        </code>
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               )}
