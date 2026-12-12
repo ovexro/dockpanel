@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — PowerDNS per-zone AXFR and Secondary NS transfer management
+
+- Added `GET`/`PUT /api/dns/zones/{id}/pdns/transfers` to view and configure PowerDNS `ALLOW-AXFR-FROM` (IPv4/IPv6, CIDR, or `AUTO-NS`) and `ALSO-NOTIFY` (IPv4/IPv6 with optional port) zone metadata, plus `POST /api/dns/zones/{id}/pdns/notify` to queue an immediate DNS `NOTIFY` to secondary nameservers.
+- Added a collapsible **Zone Transfers (AXFR / Secondary NS)** panel to the DNS Management page for PowerDNS zones, with all updates and notifications recorded in the DNS Changelog.
+
 ## [2.262.0]
 
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence

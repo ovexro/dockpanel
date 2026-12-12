@@ -1401,6 +1401,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/dns/zones/{id}/analytics", get(dns::dns_analytics))
         .route("/api/dns/zones/{id}/cf/settings", get(dns::cf_zone_settings).put(dns::cf_update_setting))
         .route("/api/dns/zones/{id}/cf/cache/purge", post(dns::cf_purge_cache))
+        .route("/api/dns/zones/{id}/pdns/transfers", get(dns::pdns_get_transfers).put(dns::pdns_update_transfers))
+        .route("/api/dns/zones/{id}/pdns/notify", post(dns::pdns_notify))
         // WordPress Toolkit
         .route("/api/wordpress/sites", get(wordpress::all_wp_sites))
         .route("/api/wordpress/bulk-update", post(wordpress::bulk_update))

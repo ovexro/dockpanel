@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 843 REST endpoints (546 backend + 297 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 845 REST endpoints (548 backend + 297 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -488,6 +488,8 @@ Add a DNS record.
 | GET | `/api/dns/zones/{id}/dnssec` | DNSSEC status |
 | GET | `/api/dns/zones/{id}/changelog` | Record change history |
 | GET | `/api/dns/zones/{id}/analytics` | Query volume |
+| GET/PUT | `/api/dns/zones/{id}/pdns/transfers` | View or update PowerDNS `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` metadata |
+| POST | `/api/dns/zones/{id}/pdns/notify` | Queue a PowerDNS `NOTIFY` to secondary nameservers |
 
 ---
 
