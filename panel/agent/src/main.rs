@@ -172,7 +172,7 @@ async fn main() {
     let templates = services::nginx::init_templates();
 
     // Initialize cached System instance (refreshed per request instead of rebuilt)
-    let mut sys = System::new_all();
+    let mut sys = System::new_all().expect("sysinfo is unsupported on this platform");
     sys.refresh_all();
 
     // CPU usage is sampled on its own fixed cadence rather than inside request

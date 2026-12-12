@@ -480,6 +480,13 @@ else
         error "(note: building from source needs ~4 GB RAM — most production VPSes won't have it)"
         exit 1
     fi
+    # The agent's dependencies (sysinfo 0.40) need rustc 1.95+: refuse now, before the long builds.
+    rustc_ver=$("$(dirname "$(command -v "$CARGO_CMD" 2>/dev/null || echo "$CARGO_CMD")")/rustc" --version 2>/dev/null | cut -d' ' -f2)
+    if [ -z "$rustc_ver" ] || [ "$(printf '1.95.0\n%s\n' "${rustc_ver%%-*}" | sort -V | head -n1)" != "1.95.0" ]; then
+        error "Building from source needs Rust 1.95+ (rustc); found: ${rustc_ver:-none}."
+        error "Run 'rustup update stable', or drop BUILD_FROM_SOURCE=1 so update.sh fetches the pre-built release."
+        exit 1
+    fi
 
     log "Building agent..."
     (cd "$AGENT_SRC" && $CARGO_CMD build --release 2>&1 | tail -1)

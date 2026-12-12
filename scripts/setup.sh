@@ -1317,6 +1317,14 @@ build_binaries() {
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y > /dev/null 2>&1
         CARGO_CMD="$HOME/.cargo/bin/cargo"
     fi
+    # The agent's dependencies (sysinfo 0.40) need rustc 1.95+; an older distro
+    # toolchain dies mid-build. Refuse now, with the reason.
+    rustc_ver=$("$(dirname "$(command -v "$CARGO_CMD" 2>/dev/null || echo "$CARGO_CMD")")/rustc" --version 2>/dev/null | cut -d' ' -f2)
+    if [ -z "$rustc_ver" ] || [ "$(printf '1.95.0\n%s\n' "${rustc_ver%%-*}" | sort -V | head -n1)" != "1.95.0" ]; then
+        error "Rust ${rustc_ver:-none} is too old to build DockPanel: need 1.95+ (rustc)."
+        error "Run 'rustup update stable' and re-run, or install from a release (no Rust needed)."
+        exit 1
+    fi
 
     # Stop running services so cp can overwrite their binaries (see note in
     # download_binaries — same "Text file busy" trap).

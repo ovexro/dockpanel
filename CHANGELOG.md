@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — building from source needs Rust 1.95+
+
+- The agent moved to sysinfo 0.40 (#202), which needs rustc 1.95. `setup.sh` and `update.sh` accepted whatever Rust was installed and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built binaries) need no Rust. Host figures that cannot be read (uptime, load average, disks, temperature, network list) now report zero or nothing instead of aborting the request.
+
 ## [2.257.0]
 
 ### Changed — building from source needs Node.js 20.19+ (or 22.12+)

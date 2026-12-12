@@ -50,16 +50,22 @@ fn collect_system_info(cpu: &CpuSampler) -> serde_json::Value {
     // Only what the payload reads: the CPU list (for its length) and memory.
     // Refreshing processes here is what corrupted the CPU figure above, and
     // nothing in the payload needs them.
-    let mut sys = System::new_with_specifics(
+    let sys = System::new_with_specifics(
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::nothing())
             .with_memory(MemoryRefreshKind::everything()),
-    );
-    sys.refresh_memory();
+    )
+    .map_err(|e| tracing::warn!("sysinfo init failed, reporting zeroed hardware: {e}"))
+    .ok()
+    .map(|mut sys| {
+        sys.refresh_memory();
+        sys
+    });
 
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok();
     let root_disk = disks
         .iter()
+        .flat_map(|d| d.iter())
         .find(|d| d.mount_point() == std::path::Path::new("/"));
     let disk_total_gb = root_disk
         .map(|d| (d.total_space() as f64 / 1_073_741_824.0).round() as i64)
@@ -79,16 +85,16 @@ fn collect_system_info(cpu: &CpuSampler) -> serde_json::Value {
         "server_id": "",  // filled by caller
         "os_info": System::long_os_version().unwrap_or_default(),
         "hostname": System::host_name().unwrap_or_default(),
-        "cpu_cores": sys.cpus().len(),
-        "ram_mb": (sys.total_memory() / 1_048_576) as i64,
+        "cpu_cores": sys.as_ref().map_or(0, |s| s.cpus().len()),
+        "ram_mb": sys.as_ref().map_or(0, |s| (s.total_memory() / 1_048_576) as i64),
         "disk_gb": disk_total_gb,
         "disk_used_gb": disk_used_gb,
         "disk_usage_pct": disk_usage_pct,
         "agent_version": env!("CARGO_PKG_VERSION"),
         // Live metrics
         "cpu_usage": cpu.usage(),
-        "mem_used_mb": (sys.used_memory() / 1_048_576) as i64,
-        "uptime_secs": System::uptime(),
+        "mem_used_mb": sys.as_ref().map_or(0, |s| (s.used_memory() / 1_048_576) as i64),
+        "uptime_secs": System::uptime().unwrap_or_default(),
         // Replay prevention: server rejects requests >120s old
         "timestamp": chrono::Utc::now().timestamp(),
     })

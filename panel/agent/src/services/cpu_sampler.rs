@@ -84,9 +84,15 @@ impl CpuSampler {
             // A CPU-usage-only `System`: no process list, no memory, no disks.
             // Refreshing it reads a single line of /proc/stat, so the sampler
             // does not meaningfully appear in its own measurement.
-            let mut sys = System::new_with_specifics(
-                RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
-            );
+            let mut sys = match System::new_with_specifics(
+                RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
+            ) {
+                Ok(sys) => sys,
+                Err(e) => {
+                    tracing::error!("CPU sampler disabled, sysinfo init failed: {e}");
+                    return;
+                }
+            };
 
             // The constructor's refresh is the baseline; it has no predecessor
             // to diff against, so its value is not a measurement of anything.
