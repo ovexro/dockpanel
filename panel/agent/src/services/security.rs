@@ -470,17 +470,7 @@ pub async fn get_fail2ban_status() -> Result<Fail2banStatus, String> {
         .map_err(|e| format!("Failed to query jail {name}: {e}"))?;
 
         let jail_stdout = String::from_utf8_lossy(&jail_output.stdout);
-
-        // Parse "Currently banned:" line
-        let banned_count = jail_stdout
-            .lines()
-            .find(|l| l.contains("Currently banned:"))
-            .and_then(|l| {
-                l.split("Currently banned:")
-                    .nth(1)
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-            })
-            .unwrap_or(0);
+        let banned_count = parse_fail2ban_jail_banned(&jail_stdout).unwrap_or(0);
 
         jails.push(JailInfo {
             name: name.clone(),
@@ -492,6 +482,49 @@ pub async fn get_fail2ban_status() -> Result<Fail2banStatus, String> {
         running: true,
         jails,
     })
+}
+
+/// Parse the `Currently banned:` count from `fail2ban-client status <jail>`
+/// output, returning `None` unless the output confirms a valid jail status.
+pub(crate) fn parse_fail2ban_jail_banned(stdout: &str) -> Option<u32> {
+    if !stdout.lines().any(|l| l.contains("Status for the jail:")) {
+        return None;
+    }
+    stdout
+        .lines()
+        .find(|l| l.contains("Currently banned:"))
+        .and_then(|l| {
+            l.split("Currently banned:")
+                .nth(1)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+}
+
+/// Query a single fail2ban jail and return its currently-banned count when the
+/// daemon is running and that specific jail is active.
+///
+/// Returns `None` on any error, timeout, missing binary, stopped daemon, or
+/// disabled jail so callers fail safe and never assume protection on error.
+pub async fn fail2ban_jail_banned_count(jail: &str) -> Option<u32> {
+    if jail.is_empty()
+        || !jail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+
+    let mut cmd = safe_command("fail2ban-client");
+    cmd.args(["status", jail]);
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_fail2ban_jail_banned(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Expand one `Include` argument (a single path, or a glob with one `*`) to
@@ -1236,5 +1269,29 @@ mod tests {
     fn rich_rule_spec_picks_ipv6_family_from_a_colon_address() {
         let spec = crate::services::firewall::rich_rule_spec("443", "tcp", "deny", Some("fd00::1"));
         assert!(spec.contains(r#"family="ipv6""#), "got: {spec}");
+    }
+
+    // ── fail2ban jail status parser ──────────────────────────────────────
+
+    #[test]
+    fn parse_fail2ban_jail_banned_handles_active_and_error_output() {
+        let active = "Status for the jail: sshd\n\
+|- Filter\n\
+|  |- Currently failed:\t2\n\
+|  `- Total failed:\t6\n\
+`- Actions\n\
+   |- Currently banned:\t3\n\
+   `- Banned IP list:\t198.51.100.1 198.51.100.2 198.51.100.3\n";
+        assert_eq!(parse_fail2ban_jail_banned(active), Some(3));
+
+        let zero = "Status for the jail: sshd\n`- Actions\n   |- Currently banned:\t0\n";
+        assert_eq!(parse_fail2ban_jail_banned(zero), Some(0));
+
+        assert_eq!(
+            parse_fail2ban_jail_banned("ERROR   NOK: ('sshd',)\nSorry but the jail 'sshd' does not exist\n"),
+            None
+        );
+        assert_eq!(parse_fail2ban_jail_banned("Currently banned:\t1\n"), None);
+        assert_eq!(parse_fail2ban_jail_banned(""), None);
     }
 }

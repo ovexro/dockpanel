@@ -562,45 +562,26 @@ async fn check_log_patterns() -> Vec<DiagnosticFinding> {
         }
     }
 
-    // Check the auth log for brute force patterns (last 500 lines). RHEL
-    // family logs the same sshd events to /var/log/secure, not
-    // /var/log/auth.log — this used to hardcode the Debian path, so this
-    // finding never fired on a RHEL box, whatever the actual login traffic
-    // looked like (same gap class as `security::get_login_audit`, s454).
-    if let Ok(Ok(output)) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        safe_command("tail")
-            .args(["-n", "500", crate::services::logs::resolve_auth_log_path()])
-            .output(),
-    )
-    .await
+    // Check the auth log for brute force patterns (last 500 lines, scored over
+    // 15-minute and 1-hour windows). RHEL family logs the same sshd events to
+    // /var/log/secure, not /var/log/auth.log — this used to hardcode the Debian
+    // path, so this finding never fired on a RHEL box, whatever the actual
+    // login traffic looked like (same gap class as `security::get_login_audit`,
+    // s454).
+    let mut auth_tail = safe_command("tail");
+    auth_tail.args(["-n", "500", crate::services::logs::resolve_auth_log_path()]);
+    auth_tail.kill_on_drop(true);
+    if let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), auth_tail.output()).await
     {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let failed_ssh = stdout
-            .lines()
-            .filter(|l| l.contains("Failed password") || l.contains("Invalid user"))
-            .count();
-
-        if failed_ssh >= 50 {
-            findings.push(DiagnosticFinding {
-                id: "log-ssh-bruteforce".into(),
-                category: "logs".into(),
-                severity: "critical".into(),
-                title: format!("{failed_ssh} failed SSH login attempts in recent logs"),
-                description: "Possible brute force attack. Ensure fail2ban is active.".into(),
-                fix_available: true,
-                fix_id: Some("restart-service:fail2ban".into()),
-            });
-        } else if failed_ssh >= 10 {
-            findings.push(DiagnosticFinding {
-                id: "log-ssh-failures".into(),
-                category: "logs".into(),
-                severity: "warning".into(),
-                title: format!("{failed_ssh} failed SSH login attempts in recent logs"),
-                description: "Monitor for brute force patterns.".into(),
-                fix_available: false,
-                fix_id: None,
-            });
+        let counts = count_recent_ssh_failures(&stdout, chrono::Local::now().fixed_offset());
+        if counts.last_1h >= 10 || counts.last_15m >= 10 {
+            let sshd_jail_banned =
+                crate::services::security::fail2ban_jail_banned_count("sshd").await;
+            if let Some(finding) = classify_ssh_auth_findings(counts, sshd_jail_banned) {
+                findings.push(finding);
+            }
         }
     }
 
@@ -1009,5 +990,247 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
             }
         }
         _ => Err(format!("Unknown fix action: {action}")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SshFailureCounts {
+    last_15m: usize,
+    last_1h: usize,
+}
+
+/// Parse either RFC 3339 / ISO 8601 (Debian 12+/Ubuntu 24.04 default rsyslog)
+/// or traditional BSD syslog (`Dec 12 21:03:02` / `Dec  3 08:05:01`, RHEL
+/// family) timestamps from the start of an auth-log line.
+fn parse_syslog_timestamp(
+    line: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    use chrono::{Datelike, Duration, NaiveDateTime, TimeZone};
+
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next()?;
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first) {
+        return Some(dt);
+    }
+
+    let day = tokens.next()?;
+    let hms = tokens.next()?;
+    let year = now.year();
+    let parse_for_year = |y: i32| {
+        let candidate = format!("{y} {first} {day} {hms}");
+        NaiveDateTime::parse_from_str(&candidate, "%Y %b %d %H:%M:%S")
+            .ok()
+            .and_then(|ndt| now.offset().from_local_datetime(&ndt).single())
+    };
+
+    if let Some(dt) = parse_for_year(year) {
+        // Handle Dec -> Jan rollover when reading entries logged before midnight on Jan 1.
+        if dt.signed_duration_since(now) > Duration::hours(24) {
+            return parse_for_year(year - 1);
+        }
+        return Some(dt);
+    }
+    // Leap-day entry (Feb 29) read during the following non-leap year.
+    parse_for_year(year - 1)
+}
+
+/// Count failed SSH auth lines falling inside the last 15 minutes and last 1 hour.
+///
+/// Lines whose timestamp format is unrecognized are counted conservatively in
+/// `last_1h` so non-standard syslog templates never blind brute-force detection.
+fn count_recent_ssh_failures(
+    log: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> SshFailureCounts {
+    use chrono::Duration;
+
+    let mut counts = SshFailureCounts::default();
+    for line in log.lines() {
+        if !(line.contains("Failed password") || line.contains("Invalid user")) {
+            continue;
+        }
+        match parse_syslog_timestamp(line, now) {
+            Some(ts) => {
+                let age = now.signed_duration_since(ts);
+                if age < Duration::minutes(-5) {
+                    continue;
+                }
+                if age <= Duration::minutes(15) {
+                    counts.last_15m += 1;
+                    counts.last_1h += 1;
+                } else if age <= Duration::hours(1) {
+                    counts.last_1h += 1;
+                }
+            }
+            None => {
+                counts.last_1h += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Classify recent SSH auth failures given whether the `fail2ban` `sshd` jail
+/// is actively running (`Some(currently_banned)`) or not (`None`, fail-safe).
+fn classify_ssh_auth_findings(
+    counts: SshFailureCounts,
+    sshd_jail_banned: Option<u32>,
+) -> Option<DiagnosticFinding> {
+    let last_15m = counts.last_15m;
+    let last_1h = counts.last_1h.max(last_15m);
+    if last_1h < 10 {
+        return None;
+    }
+
+    match sshd_jail_banned {
+        None => {
+            if last_15m >= 25 || last_1h >= 50 {
+                let title = if last_15m >= 25 {
+                    format!(
+                        "{last_15m} failed SSH login attempts in the last 15 minutes ({last_1h} in the last hour)"
+                    )
+                } else {
+                    format!("{last_1h} failed SSH login attempts in the last hour")
+                };
+                Some(DiagnosticFinding {
+                    id: "log-ssh-bruteforce".into(),
+                    category: "logs".into(),
+                    severity: "critical".into(),
+                    title,
+                    description: "Possible brute force attack. Ensure fail2ban is active and its sshd jail is enabled.".into(),
+                    fix_available: true,
+                    fix_id: Some("restart-service:fail2ban".into()),
+                })
+            } else {
+                Some(DiagnosticFinding {
+                    id: "log-ssh-failures".into(),
+                    category: "logs".into(),
+                    severity: "warning".into(),
+                    title: format!("{last_1h} failed SSH login attempts in the last hour"),
+                    description: "Monitor for brute force patterns and consider enabling fail2ban.".into(),
+                    fix_available: false,
+                    fix_id: None,
+                })
+            }
+        }
+        Some(banned) => {
+            if last_15m >= 50 {
+                Some(DiagnosticFinding {
+                    id: "log-ssh-bruteforce".into(),
+                    category: "logs".into(),
+                    severity: "warning".into(),
+                    title: format!(
+                        "{last_15m} failed SSH login attempts in the last 15 minutes ({last_1h} in the last hour)"
+                    ),
+                    description: format!(
+                        "High-rate SSH brute force burst despite active fail2ban sshd jail ({banned} currently banned). Consider restricting SSH access or moving off port 22."
+                    ),
+                    fix_available: false,
+                    fix_id: None,
+                })
+            } else {
+                Some(DiagnosticFinding {
+                    id: "log-ssh-failures".into(),
+                    category: "logs".into(),
+                    severity: "info".into(),
+                    title: format!("{last_1h} failed SSH login attempts in the last hour"),
+                    description: format!(
+                        "fail2ban sshd jail is active ({banned} currently banned)."
+                    ),
+                    fix_available: false,
+                    fix_id: None,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ssh_bruteforce_tests {
+    use super::{SshFailureCounts, classify_ssh_auth_findings, count_recent_ssh_failures};
+    use chrono::DateTime;
+
+    #[test]
+    fn count_recent_ssh_failures_buckets_rfc3339_bsd_rollover_and_unparseable() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T21:10:00+01:00").unwrap();
+        let log = "\
+2026-12-12T21:05:00.123456+01:00 host sshd[1]: Failed password for root from 198.51.100.1 port 1\n\
+2026-12-12T19:50:00Z host sshd[2]: Failed password for root from 198.51.100.2 port 2\n\
+Dec 12 21:02:00 host sshd-session[3]: Invalid user bob from 198.51.100.3 port 3\n\
+Dec 12 20:30:00 host sshd-session[4]: Invalid user alice from 198.51.100.4 port 4\n\
+Dec 12 18:00:00 host sshd-session[5]: Invalid user stale from 198.51.100.5 port 5\n\
+Dec  3 08:05:01 host sshd[6]: Failed password for root from 198.51.100.6 port 6\n\
+Dec 12 21:09:00 host sshd[7]: Accepted publickey for root from 198.51.100.7 port 7\n\
+unformatted sshd[8]: Failed password for root from 198.51.100.8 port 8\n";
+
+        // Line 1: 5m ago (15m + 1h)
+        // Line 2: 20m ago (19:50Z == 20:50+01:00 -> 1h only)
+        // Line 3: 8m ago (15m + 1h)
+        // Line 4: 40m ago (1h only)
+        // Line 5: 3h10m ago (stale, excluded)
+        // Line 6: 9 days ago, double-space single-digit day (stale, excluded)
+        // Line 7: Accepted (ignored)
+        // Line 8: unparseable timestamp (fail-safe -> 1h)
+        let counts = count_recent_ssh_failures(log, now);
+        assert_eq!(counts, SshFailureCounts { last_15m: 2, last_1h: 5 });
+    }
+
+    #[test]
+    fn count_recent_ssh_failures_handles_new_year_and_leap_day_rollover() {
+        let jan1 = DateTime::parse_from_rfc3339("2025-01-01T00:05:00+00:00").unwrap();
+        let log = "\
+Dec 31 23:58:00 host sshd[1]: Failed password for root from 198.51.100.1 port 1\n\
+Feb 29 12:00:00 host sshd[2]: Failed password for root from 198.51.100.2 port 2\n";
+        // Dec 31 23:58 is 7m before Jan 1 00:05 (in 15m + 1h); Feb 29 2024 is stale.
+        let counts = count_recent_ssh_failures(log, jan1);
+        assert_eq!(counts, SshFailureCounts { last_15m: 1, last_1h: 1 });
+    }
+
+    #[test]
+    fn classify_ssh_auth_findings_preserves_fail_safe_without_fail2ban() {
+        assert!(classify_ssh_auth_findings(SshFailureCounts { last_15m: 9, last_1h: 9 }, None).is_none());
+
+        let warn = classify_ssh_auth_findings(SshFailureCounts { last_15m: 5, last_1h: 20 }, None).unwrap();
+        assert_eq!(warn.id, "log-ssh-failures");
+        assert_eq!(warn.severity, "warning");
+        assert!(!warn.fix_available);
+
+        let crit_burst = classify_ssh_auth_findings(SshFailureCounts { last_15m: 25, last_1h: 25 }, None).unwrap();
+        assert_eq!(crit_burst.id, "log-ssh-bruteforce");
+        assert_eq!(crit_burst.severity, "critical");
+        assert!(crit_burst.fix_available);
+        assert_eq!(crit_burst.fix_id.as_deref(), Some("restart-service:fail2ban"));
+
+        let crit_hour = classify_ssh_auth_findings(SshFailureCounts { last_15m: 10, last_1h: 55 }, None).unwrap();
+        assert_eq!(crit_hour.id, "log-ssh-bruteforce");
+        assert_eq!(crit_hour.severity, "critical");
+        assert!(crit_hour.fix_available);
+    }
+
+    #[test]
+    fn classify_ssh_auth_findings_downgrades_noise_and_warns_on_burst_when_fail2ban_active() {
+        assert!(classify_ssh_auth_findings(SshFailureCounts { last_15m: 4, last_1h: 9 }, Some(1)).is_none());
+
+        // Ordinary port-22 noise over 1h with active sshd jail -> info, no restart fix.
+        let info = classify_ssh_auth_findings(SshFailureCounts { last_15m: 6, last_1h: 22 }, Some(1)).unwrap();
+        assert_eq!(info.id, "log-ssh-failures");
+        assert_eq!(info.severity, "info");
+        assert!(!info.fix_available);
+        assert!(info.fix_id.is_none());
+        assert!(info.description.contains("1 currently banned"));
+
+        // Sustained 1h total (>=50) without a 15m burst stays info when fail2ban is active.
+        let steady = classify_ssh_auth_findings(SshFailureCounts { last_15m: 15, last_1h: 60 }, Some(4)).unwrap();
+        assert_eq!(steady.severity, "info");
+        assert!(!steady.fix_available);
+
+        // Acute high-rate burst (>=50 in 15m) still surfaces as warning even with fail2ban active.
+        let burst = classify_ssh_auth_findings(SshFailureCounts { last_15m: 50, last_1h: 60 }, Some(12)).unwrap();
+        assert_eq!(burst.id, "log-ssh-bruteforce");
+        assert_eq!(burst.severity, "warning");
+        assert!(!burst.fix_available);
+        assert!(burst.fix_id.is_none());
+        assert!(burst.description.contains("12 currently banned"));
     }
 }

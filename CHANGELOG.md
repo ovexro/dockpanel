@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — SSH brute-force diagnostics ignored log timestamps and active fail2ban protection
+
+- Diagnostics previously counted every `Failed password` / `Invalid user` line in the last 500 lines of the auth log regardless of age and without checking whether `fail2ban` was protecting SSH, causing public servers on port 22 with an active `sshd` jail to stay in `critical` (`-20` health points / "Degraded Performance") and offer a no-op "Restart fail2ban" button.
+- Failed SSH attempts are now bucketed into 15-minute and 1-hour windows (supporting both RFC 3339 and BSD syslog timestamps, with unrecognized timestamp formats counted conservatively in the 1-hour window) so resolved spikes clear automatically after an hour.
+- When `fail2ban-client status sshd` confirms the `sshd` jail is active, background noise (`≥ 10` in 1 hour) is reported as `info` with the currently banned count and no restart button, while an acute burst (`≥ 50` in 15 minutes) still surfaces as `warning`. If `fail2ban` or its `sshd` jail is inactive or unreachable, diagnostics fails safe to the existing `critical` (`≥ 25` in 15 minutes or `≥ 50` in 1 hour, with `restart-service:fail2ban`) and `warning` (`≥ 10` in 1 hour) findings.
+
 ## [2.262.0]
 
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
