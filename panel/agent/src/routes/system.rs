@@ -143,10 +143,17 @@ async fn processes() -> Json<Vec<ProcessInfo>> {
     let Ok(mut sys) = System::new() else {
         return Json(Vec::new());
     };
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    // sysinfo 0.40 lists every thread as its own entry unless tasks are off
+    // (ProcessRefreshKind::default() has tasks on): a top-20 by CPU then repeats one process
+    // under its thread names (tokio-rt-worker, jemalloc_bg_thd) with the whole process's memory.
+    let kind = sysinfo::ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .without_tasks();
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
     // Brief pause then refresh again for accurate CPU readings
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
 
     let mut procs: Vec<ProcessInfo> = sys
         .processes()
@@ -356,4 +363,29 @@ pub fn router() -> Router<AppState> {
         .route("/system/port-check", get(port_check))
         .route("/system/cleanup", axum::routing::post(disk_cleanup))
         .route("/system/hostname", axum::routing::post(change_hostname))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sysinfo 0.40 lists each thread as its own entry unless tasks are switched off, so
+    /// the top-20 repeated one process under its thread names. Every pid listed must be a
+    /// thread-group leader (Tgid == pid in /proc/<pid>/status).
+    #[tokio::test]
+    async fn process_list_has_no_threads() {
+        // Threads of this test binary: more than enough of them are alive while it runs.
+        let Json(list) = processes().await;
+        assert!(!list.is_empty(), "process list came back empty");
+        for p in list {
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", p.pid)) else {
+                continue; // exited since the sample
+            };
+            let tgid = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Tgid:"))
+                .map(|v| v.trim().to_string());
+            assert_eq!(tgid, Some(p.pid.to_string()), "{} ({}) is a thread", p.name, p.pid);
+        }
+    }
 }

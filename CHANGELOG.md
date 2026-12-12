@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the process list showed threads as processes (found testing sysinfo 0.40)
+
+- With the new sysinfo, `/system/processes` (the Dashboard's top processes) listed every thread as its own entry, so the top 20 could repeat one process under names like `tokio-rt-worker`, each with the whole process's memory. Threads are no longer collected, which also makes the walk cheaper. Run on a fresh Debian 13 VPS together with `/system/info`, `/system/network` and the phone-home check-in, which all returned correct figures.
+
 ### Changed — building from source needs Rust 1.95+
 
 - The agent moved to sysinfo 0.40 (#202), which needs rustc 1.95. `setup.sh` and `update.sh` accepted whatever Rust was installed and would have failed halfway through the build; they now refuse before building, with the version found. Release installs (pre-built binaries) need no Rust. Host figures that cannot be read (uptime, load average, disks, temperature, network list) now report zero or nothing instead of aborting the request.
