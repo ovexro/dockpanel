@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.258.0]
+
 ### Fixed — a firewall installed after the agent started was never noticed
 
 - The agent worked out once, at its first use, which firewall the host runs, and kept the answer until restart. On a fresh Debian host where the agent started before `ufw` existed, that answer was "none": Diagnostics kept reporting "No firewall is active" after ufw was installed and enabled, and service installers opened no ports. It now looks at every call. Reproduced on a Debian 13 VPS (released agent stays on "none" after ufw is enabled, the fixed one clears it at once).
