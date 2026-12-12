@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — automatic security updates were reported as unconfigured on RPM hosts and stayed green after being disabled on Debian/Ubuntu
+
+- Diagnostics and `GET /api/auto-updates/status` only checked `/etc/apt/apt.conf.d/20auto-upgrades`, so AlmaLinux, Rocky, CentOS Stream, and Fedora servers running `dnf-automatic` always showed *"Automatic security updates not configured"* and `enabled: false`, and suggested installing Debian's `unattended-upgrades`. Both paths now share one check that recognizes `dnf-automatic-install.timer` as well as `dnf-automatic.timer` / `dnf5-automatic.timer` when `/etc/dnf/automatic.conf` sets `apply_updates = yes` under `[commands]`, and recommends `dnf-automatic` on RPM hosts.
+- On Debian and Ubuntu, the same check now reads `APT::Periodic::Unattended-Upgrade` instead of only testing file existence or any `"1"` substring, so disabling auto-updates (`"0"`) is reported honestly. Enabling or toggling `dnf-automatic` from Settings on RPM hosts remains out of scope.
+
 ## [2.262.0]
 
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
