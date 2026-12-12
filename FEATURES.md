@@ -234,7 +234,7 @@ honest:
 | Metric | Value | Source | Verified |
 |--------|-------|--------|----------|
 | API binary | 25 MB | release | v2.236.0 |
-| Agent binary | 22 MB | release | v2.239.0 |
+| Agent binary | 20 MB | release | v2.257.0 |
 | CLI binary | 3.9 MB | release | v2.222.0 |
 | MCP binary | 6.1 MB | release | v2.240.0 |
 | Panel binaries, all four | 57 MB | release | v2.240.0 |
