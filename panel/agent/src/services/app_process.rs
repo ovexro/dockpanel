@@ -76,6 +76,57 @@ fn without_environment_file(unit: &str) -> Option<String> {
     Some(out)
 }
 
+/// `unit` with its `User=`/`Group=` lines naming `user`/`group`, or `None`
+/// when it already runs as them (or has no such lines).
+fn with_run_user(unit: &str, user: &str, group: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(unit.len());
+    for line in unit.lines() {
+        let want = match line.split_once('=') {
+            Some(("User", v)) if v != user => Some(format!("User={user}")),
+            Some(("Group", v)) if v != group => Some(format!("Group={group}")),
+            _ => None,
+        };
+        match want {
+            Some(l) => {
+                changed = true;
+                out.push_str(&l);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    changed.then_some(out)
+}
+
+/// Make `domain`'s running app use `user:group`, as `create_app_service` does
+/// for a new one: SFTP enable/disable moves the site's files to another
+/// account, and a unit left on the old one either cannot read them or, after
+/// the account is deleted, crash-loops on `Restart=always`. Rewrites the unit
+/// and restarts it only if it is running. `Ok(false)` when there is no unit of
+/// this domain's or it already runs as `user:group`.
+pub fn set_run_user(domain: &str, user: &str, group: &str) -> Result<bool, String> {
+    let Some(svc) = owned_service_name(domain) else { return Ok(false) };
+    let unit_path = format!("/etc/systemd/system/{svc}.service");
+    let unit = std::fs::read_to_string(&unit_path).map_err(|e| format!("{unit_path}: {e}"))?;
+    let Some(new) = with_run_user(&unit, user, group) else { return Ok(false) };
+    std::fs::write(&unit_path, new).map_err(|e| format!("{unit_path}: {e}"))?;
+    for args in [vec!["daemon-reload"], vec!["try-restart", svc.as_str()]] {
+        let out = safe_command_sync("systemctl")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("systemctl {args:?}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    tracing::info!("App service {svc} now runs as {user}:{group}");
+    Ok(true)
+}
+
 /// Rewrite app units made by earlier versions, and restart the running ones:
 /// a process started the old way still holds whatever PID1 loaded into it.
 pub fn migrate_env_file_units() -> Result<usize, String> {
@@ -344,5 +395,31 @@ mod env_file_migration_tests {
         ));
         assert!(new.contains("Environment=PORT=5000\n"));
         assert_eq!(without_environment_file(&new), None, "second run changes nothing");
+    }
+}
+
+#[cfg(test)]
+mod run_user_tests {
+    use super::with_run_user;
+
+    const UNIT: &str = "[Service]\nType=simple\nUser=www-data\nGroup=www-data\nExecStart=node a.js\nEnvironment=USER=x\n";
+
+    #[test]
+    fn user_and_group_lines_change_and_nothing_else() {
+        let new = with_run_user(UNIT, "sftp30001", "sftpg30001").unwrap();
+        assert_eq!(
+            new,
+            "[Service]\nType=simple\nUser=sftp30001\nGroup=sftpg30001\nExecStart=node a.js\nEnvironment=USER=x\n"
+        );
+    }
+
+    #[test]
+    fn a_unit_already_running_as_them_is_left_alone() {
+        assert_eq!(with_run_user(UNIT, "www-data", "www-data"), None);
+    }
+
+    #[test]
+    fn a_unit_without_user_lines_is_left_alone() {
+        assert_eq!(with_run_user("[Service]\nExecStart=x\n", "a", "b"), None);
     }
 }

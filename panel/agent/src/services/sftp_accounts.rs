@@ -512,6 +512,11 @@ async fn provision_tree(
         return Err(format!("Failed to write owner marker for uid {uid}: {e}"));
     }
 
+    // 6.5. A running node/python app is a systemd unit with its own `User=`:
+    // left on the web user it could no longer read the tree handed over above.
+    crate::services::app_process::set_run_user(domain, username, groupname)
+        .map_err(|e| format!("could not move the app service to {username}: {e}"))?;
+
     ensure_sshd_dropin().await?;
 
     Ok(())
@@ -612,6 +617,15 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         let (u, g) = crate::services::host_env::php_site_owner();
         if let Err(e) = hand_site(&site_dir, u, g).await {
             tracing::warn!("{e}");
+        }
+    }
+
+    // 2.5. The app service back to the web user BEFORE the account goes: the
+    // unit has `Restart=always`, so one still naming a deleted user crash-loops.
+    {
+        let (u, g) = crate::services::host_env::php_site_owner();
+        if let Err(e) = crate::services::app_process::set_run_user(domain, u, g) {
+            tracing::warn!("Could not move the app service of {domain} back to {u}: {e}");
         }
     }
 

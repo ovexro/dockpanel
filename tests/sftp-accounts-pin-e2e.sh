@@ -390,6 +390,20 @@ must_contain "$BACKEND_FLAT" 'fnundo_sftp_enable' \
   "the shared undo helper exists"
 
 echo
+echo "── X: a running node/python app follows its site to the new account and back ──"
+# A node/python app is a systemd unit with its own User=. Enable re-owned the
+# tree but left the unit on the web user (it could no longer read its files);
+# disable deleted the account under a Restart=always unit (crash loop).
+must_contain "$SVC_FLAT" 'app_process::set_run_user(domain,username,groupname)' \
+  "enable moves the app unit to the new account"
+must_contain "$SVC_FLAT" 'app_process::set_run_user(domain,u,g)' \
+  "teardown moves the app unit back to the web user"
+case "$SVC_FLAT" in
+  *'set_run_user(domain,u,g)'*'pkill'*'-9'*'-u'*) ok "the unit is reverted before the account's processes are killed and the account removed" ;;
+  *) bad "teardown no longer reverts the app unit before killing the account's processes" ;;
+esac
+
+echo
 if [ "$FAIL" -eq 0 ]; then
   printf '\033[0;32mPASS %d  FAIL 0\033[0m\n' "$PASS"
 else
