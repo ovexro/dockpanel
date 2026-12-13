@@ -2100,6 +2100,13 @@ fn rollback_refusal(status: &str, image_tag: &str) -> Option<&'static str> {
     None
 }
 
+/// The newest candidate (rows newest first) the auto-rollback can redeploy.
+fn auto_rollback_target(candidates: Vec<(String, String)>) -> Option<(String, String)> {
+    candidates
+        .into_iter()
+        .find(|(image_tag, _)| rollback_refusal("success", image_tag).is_none())
+}
+
 /// POST /api/git-deploys/{id}/keygen — Generate SSH deploy key.
 pub async fn keygen(
     State(state): State<AppState>,
@@ -3300,17 +3307,20 @@ fn spawn_deploy_task(
                                     let container_name = format!("dockpanel-git-{monitor_config_name}");
                                     tracing::warn!("Auto-rollback: container {container_name} may have crashed, checking...");
 
-                                    // Get last successful deploy before this one
-                                    let prev: Option<(String, String)> = sqlx::query_as(
+                                    // Last successful deploy before this one that left an image
+                                    // to go back to. A compose deploy ('compose') or a row with no
+                                    // tag is not one: the agent accepts only `dockpanel-git-*`.
+                                    let candidates: Vec<(String, String)> = sqlx::query_as(
                                         "SELECT image_tag, commit_hash FROM git_deploy_history \
                                          WHERE git_deploy_id = $1 AND status = 'success' AND image_tag != $2 \
-                                         ORDER BY created_at DESC LIMIT 1"
+                                         ORDER BY created_at DESC LIMIT 50"
                                     )
                                     .bind(monitor_gd_id)
                                     .bind(&monitor_image)
-                                    .fetch_optional(&monitor_db)
+                                    .fetch_all(&monitor_db)
                                     .await
-                                    .unwrap_or_else(|e| { tracing::warn!("Failed to fetch previous deploy for rollback: {e}"); None });
+                                    .unwrap_or_else(|e| { tracing::warn!("Failed to fetch previous deploy for rollback: {e}"); Vec::new() });
+                                    let prev = auto_rollback_target(candidates);
 
                                     if let Some((prev_image, prev_commit)) = prev {
                                         tracing::warn!("Auto-rollback: rolling back {monitor_name} to {prev_image}");
@@ -3383,7 +3393,13 @@ fn spawn_deploy_task(
                                             notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Auto-rollback: {}", monitor_name), "Deploy failed, rolled back to previous version", "warning", "deploy", Some("/git-deploys")).await;
 
                                             tracing::info!("Auto-rollback complete: {monitor_name} → {prev_image}");
+                                        } else {
+                                            tracing::error!("Auto-rollback of {monitor_name} to {prev_image} failed");
+                                            notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Auto-rollback failed: {}", monitor_name), "The container crashed and rolling back to the previous image failed. The site may be down.", "critical", "deploy", Some("/git-deploys")).await;
                                         }
+                                    } else {
+                                        tracing::warn!("Auto-rollback: {monitor_name} crashed and has no earlier image to go back to");
+                                        notifications::notify_panel(&monitor_db, Some(monitor_user), &format!("Container crashed: {}", monitor_name), "The container is down and there is no earlier image to roll back to.", "critical", "deploy", Some("/git-deploys")).await;
                                     }
                                     return; // Stop monitoring after rollback
                                 }
@@ -5152,7 +5168,7 @@ pub async fn reject_deploy(
 mod tests {
     use super::{
         compose_deploy_body, compose_teardown_body, is_no_stack_containers, DeployBody, blank_to_none, build_deploy_body, env_object, is_valid_cron,
-        mask_repo_credentials, preview_cleanup_target, rollback_refusal, strip_container_prefix, delivery_is_not_a_branch_push,
+        mask_repo_credentials, preview_cleanup_target, rollback_refusal, auto_rollback_target, strip_container_prefix, delivery_is_not_a_branch_push,
     };
 
     #[test]
@@ -5496,6 +5512,21 @@ mod tests {
         assert!(delivery_is_not_a_branch_push(&hdr("x-github-event", "ping"), &serde_json::json!({ "zen": "x" })).is_some());
         assert!(delivery_is_not_a_branch_push(&hdr("x-gitlab-event", "Tag Push Hook"), &branch).is_some());
         assert!(delivery_is_not_a_branch_push(&none, &serde_json::json!({ "ref": "refs/tags/v1" })).is_some());
+    }
+
+    #[test]
+    fn auto_rollback_skips_rows_without_an_image_of_their_own() {
+        let rows = vec![
+            ("compose".to_string(), "c3".to_string()),
+            (String::new(), "c2".to_string()),
+            ("dockpanel-git-app:old1234".to_string(), "c1".to_string()),
+        ];
+        assert_eq!(
+            auto_rollback_target(rows),
+            Some(("dockpanel-git-app:old1234".to_string(), "c1".to_string()))
+        );
+        assert_eq!(auto_rollback_target(vec![("compose".to_string(), "c".to_string())]), None);
+        assert_eq!(auto_rollback_target(Vec::new()), None);
     }
 
     #[test]

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
+
+Two minutes after a deploy the panel watches the container and, if it dies, redeploys the previous image. It took the newest earlier successful deploy even when that one was a Docker Compose deploy or had no image, so the rollback aimed at something the agent refuses and skipped an older image that would have worked. And when the rollback failed, or there was nothing to roll back to, nobody was told. It now skips deploys without an image of their own, and raises a critical panel notification when the container is down and the rollback failed or has no target.
+
 ### Fixed — turning SFTP off could report success with the account still on the server
 
 When the operating system refused to remove the site's SFTP user or group (a process still running as it, for example), the agent only logged a warning and answered success. The panel then cleared the SFTP flag, and the next enable failed on the leftover group. A failed removal is now an error, the flag stays set, and turning SFTP off again retries it. An account that is already gone still counts as removed.
