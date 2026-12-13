@@ -66,4 +66,20 @@ for _ in $(seq 1 60); do
 done
 [ "$got" = "$want" ] || { echo "TIMEOUT: deployed, but dockpanel.dev still does not name this build's files" >&2; exit 3; }
 
+# The docs are a separate Pages project and propagate on their own clock: the
+# website being live says nothing about them (v2.262.0: dp-push read the old
+# stamp seconds after this script reported success).
+echo "== wait: docs.dockpanel.dev serves this build =="
+stamp() { grep -om1 'Reflects v[0-9]*\.[0-9]*\.[0-9]*' || true; }
+want_doc="$(stamp < docs/testing.md)"
+[ -n "$want_doc" ] || { echo "no 'Reflects vX.Y.Z' stamp in docs/testing.md" >&2; exit 1; }
+got_doc=""
+for _ in $(seq 1 60); do
+  page="$(curl -fsSL -m 10 https://docs.dockpanel.dev/testing.html || true)"
+  got_doc="$(stamp <<<"$page")"
+  [ "$got_doc" = "$want_doc" ] && break
+  sleep 5
+done
+[ "$got_doc" = "$want_doc" ] || { echo "TIMEOUT: deployed, but docs.dockpanel.dev still says '${got_doc:-unreadable}', not '$want_doc'" >&2; exit 3; }
+
 echo "Both sites deployed. Check Live Surfaces before pushing the release."
