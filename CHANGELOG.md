@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a failed "enable SFTP" left a half-made account behind
+
+- When enabling per-site SFTP failed after the system account was created (the jail folder, the bind mount, the ownership change or the owner marker), the account, its group, the jail and the new owner of the site folder stayed, while the panel kept SFTP switched off. The next try took a new account number, so nothing ever cleaned the first one up, and the site's files belonged to an account its web server did not run as. The agent now undoes everything it made in that attempt and says so in the error. Proven on a Debian 13 VPS: the old agent left the account, group, jail and a re-owned folder; the new one left nothing, and a retry, then a disable, worked.
+
 ### Fixed — a cron job the server would not schedule was saved and shown as enabled
 
 - The panel and the agent each had their own list of forbidden commands, and the agent's is stricter (for example `> /var/...`, `curl`, `wget`). A job only the agent refused was saved, listed as enabled and never ran; only an agent log line said why. The panel now asks the agent before saving or editing a job and refuses it with the reason. A remote server with an older agent keeps the old behaviour until it is updated.

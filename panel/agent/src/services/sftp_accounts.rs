@@ -437,6 +437,35 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
         return Err(format!("useradd {username} (uid {uid}) failed: {stderr}"));
     }
 
+    // Everything from here on runs against a fresh account. A failure leaves
+    // that account, its jail, maybe a mount and maybe a re-owned site folder
+    // behind, while the backend keeps `sftp_enabled = false` and the next
+    // attempt allocates a NEW uid: nothing would ever clean the first one up.
+    // So undo it here, where this call has just created the account and so can
+    // prove it is its own (the owner marker is written last, so `deprovision`
+    // would refuse).
+    let mut handed = false;
+    if let Err(e) = provision_tree(domain, &username, &groupname, uid, &site_dir, &mut handed).await {
+        return Err(match teardown(domain, uid, gid, false, handed).await {
+            Ok(()) => format!("{e} (the new SFTP account was rolled back)"),
+            Err(t) => format!("{e} (rolling back the new SFTP account also failed: {t})"),
+        });
+    }
+
+    tracing::info!("SFTP provisioned for {domain}: user={username} uid={uid} gid={gid}");
+    Ok(())
+}
+
+/// Steps 3 to 6 of [`provision`]. `handed` turns true just before the site
+/// folder is re-owned, so the caller knows whether a rollback must hand it back.
+async fn provision_tree(
+    domain: &str,
+    username: &str,
+    groupname: &str,
+    uid: i32,
+    site_dir: &str,
+    handed: &mut bool,
+) -> Result<(), String> {
     // 3. Jail tree: root-owned boundary (OpenSSH requires this, not
     // configurable), empty content/ mountpoint. `/var/dockpanel-sftp` is a
     // brand-new top-level directory this feature creates on first use, so a
@@ -459,6 +488,7 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    let jail = jail_root(domain);
     let _ = safe_command_unsandboxed("chown", &[]).args(["root:root", &jail]).output().await;
     let _ = safe_command_unsandboxed("chmod", &[]).args(["0755", &jail]).output().await;
 
@@ -469,7 +499,8 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
     // is re-pointed at this same identity by the caller (`put_site`, driven by
     // `pool_user`/`pool_group` on the next vhost rebuild — the backend sends
     // those the moment `sftp_enabled` flips true).
-    hand_site(&site_dir, &username, &groupname).await?;
+    *handed = true;
+    hand_site(site_dir, username, groupname).await?;
 
     // 6. Owner marker — written last, only once every step above has actually
     // succeeded, so a marker on disk is never a promise this function did not
@@ -483,7 +514,6 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
 
     ensure_sshd_dropin().await?;
 
-    tracing::info!("SFTP provisioned for {domain}: user={username} uid={uid} gid={gid}");
     Ok(())
 }
 
@@ -556,6 +586,13 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
         ));
     }
 
+    teardown(domain, uid, gid, last_sftp_site, true).await
+}
+
+/// The body of [`deprovision`] without its ownership check, so `provision` can
+/// undo an account it has just created and not yet marked. `revert_owner` is
+/// false when the site folder was never handed to the account.
+async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert_owner: bool) -> Result<(), String> {
     let username = sftp_username(uid);
     let groupname = sftp_groupname(gid);
     let site_dir = format!("/var/www/{domain}");
@@ -571,7 +608,7 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     // (reverting the PHP-FPM pool) in the SAME transition — order between
     // this and that rebuild does not matter, since both converge on
     // `www-data` and neither reads the other's intermediate state.
-    if std::path::Path::new(&site_dir).exists() {
+    if revert_owner && std::path::Path::new(&site_dir).exists() {
         let (u, g) = crate::services::host_env::php_site_owner();
         if let Err(e) = hand_site(&site_dir, u, g).await {
             tracing::warn!("{e}");

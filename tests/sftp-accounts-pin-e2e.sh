@@ -203,7 +203,7 @@ must_contain "$(flat panel/agent/dockpanel-agent.service)" '-/var/dockpanel-sftp
 
 echo
 echo "── F: PHP-FPM pool ownership — the actual isolation, both directions ──"
-must_contain "$SVC_FLAT" 'hand_site(&site_dir,&username,&groupname).await?' \
+must_contain "$SVC_FLAT" 'hand_site(site_dir, username, groupname).await?' \
   "provision() re-owns the real site directory to the new per-site identity"
 must_contain "$SVC_FLAT" 'hand_site(&site_dir,u,g).await' \
   "deprovision() reverts the site directory back to the distro's web owner"
@@ -359,6 +359,23 @@ case "$SAFE_CMD_FLAT" in
 esac
 must_contain "$SAFE_CMD_FLAT" 'fna_dollar_sign_in_an_argument_is_escaped_for_systemd_run' \
   "a unit test proves the escape actually applies through the real arg()/args() call path"
+
+echo "── Z: a failed enable undoes the account it just created ──"
+# Live-reproduced on a fresh VPS: an enable that failed after useradd left the
+# account, group, jail and a re-owned site folder behind (the backend keeps
+# sftp_enabled = false and the retry takes a NEW uid, so nothing cleaned up).
+# `deprovision` cannot do it: it refuses without the owner marker, written last.
+must_contain "$SVC_FLAT" 'provision_tree(domain,&username,&groupname,uid,&site_dir,&muthanded).await' \
+  "provision runs everything after useradd in one helper it can roll back"
+must_contain "$SVC_FLAT" 'teardown(domain,uid,gid,false,handed).await' \
+  "a failure after useradd tears the new account down, handing the folder back only if it was handed over"
+must_contain "$SVC_FLAT" 'teardown(domain,uid,gid,last_sftp_site,true).await' \
+  "deprovision still ends in the same teardown"
+# deprovision's marker check must come BEFORE its teardown call: teardown has none
+case "$SVC_FLAT" in
+  *'may_delete(){'*'teardown(domain,uid,gid,last_sftp_site,true).await'*) ok "deprovision checks the owner marker before it tears anything down" ;;
+  *) bad "deprovision no longer checks the owner marker before teardown" ;;
+esac
 
 echo
 if [ "$FAIL" -eq 0 ]; then
