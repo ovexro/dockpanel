@@ -244,7 +244,7 @@ honest:
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
 | HTTP routes | 843 (546 backend + 297 agent) | derived | every commit |
-| Regression-pin assertions | 5167 (190 suites) | derived | every commit |
+| Regression-pin assertions | 5170 (191 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
 | DB migrations | 146 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
