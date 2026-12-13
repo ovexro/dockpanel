@@ -4335,13 +4335,24 @@ async fn handle_preview_deploy(
     }
 
     // Allocate preview port (scoped to this server via git_deploys)
-    let used_ports: Vec<(i32,)> = sqlx::query_as(
+    // A failed read is NOT "no port is taken": it used to fall back to an empty set,
+    // so the preview was handed 8000 whether or not another preview already held it.
+    let used_ports: Vec<(i32,)> = match sqlx::query_as(
         "SELECT gp.host_port FROM git_previews gp \
          JOIN git_deploys gd ON gd.id = gp.git_deploy_id \
          WHERE gd.server_id = $1"
     )
     .bind(config.server_id)
-    .fetch_all(&state.db).await.unwrap_or_default();
+    .fetch_all(&state.db).await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("Failed to read the preview ports in use for branch '{branch}': {e}");
+            return Err(
+                "the preview ports in use could not be read, so this push was not taken up — retry the push".to_string(),
+            );
+        }
+    };
     let used: std::collections::HashSet<i32> = used_ports.into_iter().map(|(p,)| p).collect();
     let port = match (8000..=8999).find(|p| !used.contains(p)) {
         Some(p) => p,
@@ -4365,7 +4376,11 @@ async fn handle_preview_deploy(
     // space. The upsert below overwrites that name, so unless it is torn down
     // first the container, its port, its vhost and its checkout are orphaned
     // with nothing left in the database pointing at them.
-    let previous: Option<(String, Option<String>, i32)> = sqlx::query_as(
+    //
+    // A failed read is not "there was no predecessor": treating it so skips the
+    // teardown and lets the upsert overwrite the name, which is the orphaning this
+    // block exists to prevent.
+    let previous: Option<(String, Option<String>, i32)> = match sqlx::query_as(
         "SELECT container_name, domain, host_port FROM git_previews \
          WHERE git_deploy_id = $1 AND branch = $2",
     )
@@ -4373,7 +4388,15 @@ async fn handle_preview_deploy(
     .bind(branch)
     .fetch_optional(&state.db)
     .await
-    .unwrap_or(None);
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!("Failed to read the existing preview row for branch '{branch}': {e}");
+            return Err(
+                "the existing preview could not be read, so this push was not taken up — retry the push".to_string(),
+            );
+        }
+    };
     if let Some((prev_name, prev_domain, prev_port)) = previous {
         if prev_name != container_name {
             tracing::info!(
@@ -4436,7 +4459,13 @@ async fn handle_preview_deploy(
                 crate::services::domain_claim::Holder::GitDeploy(config.id),
             )
             .await
-            .unwrap_or(None)
+            .unwrap_or_else(|e| {
+                // Fail closed: an occupancy check that could not run is not proof
+                // the name is free, and the cost of a wrong "free" is a vhost
+                // repointed at a branch build. The preview deploys without a domain.
+                tracing::warn!("Preview domain check failed for {candidate}: {}", api_error_message(e));
+                Some(crate::services::domain_claim::Occupant::Site)
+            })
         };
         if taken.is_some() {
             tracing::warn!(
