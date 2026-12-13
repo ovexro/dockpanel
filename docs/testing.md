@@ -405,7 +405,7 @@ survivable. One-hundred-ninety suites, **5164 assertions**, all green at the cur
 
 | Suite | Assertions |
 |---|---|
-| `sftp-accounts-pin-e2e.sh` | 65 |
+| `sftp-accounts-pin-e2e.sh` | 68 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
 | `resource-mutation-audit-log-pin-e2e.sh` | 47 |
