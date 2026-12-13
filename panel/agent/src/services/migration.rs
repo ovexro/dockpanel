@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
-use crate::safe_cmd::safe_command;
+use crate::safe_cmd::{safe_command, DockerEnvFile};
 
 const MIGRATION_DIR: &str = "/tmp/dockpanel-migration";
 
@@ -693,14 +693,23 @@ pub async fn import_database(migration_id: &str, sql_file: &str, container_name:
     let file = std::fs::File::open(&actual_path)
         .map_err(|e| format!("Failed to open SQL file: {e}"))?;
 
-    let password_arg = format!("-p{}", password);
+    // The password travels in an env file, never in argv (visible to every local
+    // user through /proc and `ps`), as every other database door of the agent does.
+    let env_file = if engine == "mysql" || engine == "mariadb" {
+        DockerEnvFile::new(&[("MYSQL_PWD", password)])
+    } else {
+        DockerEnvFile::new(&[("PGPASSWORD", password)])
+    }
+    .map_err(|e| format!("Failed to prepare credentials: {e}"))?;
     let mut cmd = safe_command("docker");
-    cmd.arg("exec").arg("-i").arg(container_name);
+    cmd.arg("exec").arg("-i").arg("--env-file").arg(env_file.path()).arg(container_name);
 
     if engine == "mysql" || engine == "mariadb" {
-        cmd.args(["mariadb", "-u", user, &password_arg, db_name]);
+        cmd.args(["mariadb", "-u", user, db_name]);
     } else {
-        cmd.args(["psql", "-U", user, "-d", db_name]);
+        // psql continues past a failed statement and exits 0 unless told otherwise:
+        // without these a half-imported database reported success.
+        cmd.args(["psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-U", user, "-d", db_name]);
     }
 
     let output = tokio::time::timeout(
@@ -711,12 +720,17 @@ pub async fn import_database(migration_id: &str, sql_file: &str, container_name:
     .map_err(|_| "Database import timed out (600s)".to_string())?
     .map_err(|e| format!("Import command failed: {e}"))?;
 
+    // Any non-zero exit is a failed import. This used to accept it unless stderr
+    // happened to contain "ERROR": a client that could not start (the runtime's
+    // sentence is on stdout), or psql's lower-case "psql: error: ...", imported
+    // nothing and still answered "Imported".
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Some MySQL warnings are OK — check for actual errors
-        if stderr.contains("ERROR") {
-            return Err(format!("Database import error: {stderr}"));
-        }
+        let said = crate::services::database_backup::client_failure_text(&output);
+        return Err(if said.is_empty() {
+            format!("Database import failed: the client exited with {}", output.status)
+        } else {
+            format!("Database import error: {said}")
+        });
     }
 
     Ok(format!("Imported {db_name} from {sql_file}"))
@@ -735,4 +749,26 @@ pub async fn cleanup(migration_id: &str) -> Result<(), String> {
         tracing::info!("Cleaned up migration directory: {dir}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    // Needs docker and a running postgres container `dockpanel-test-pg` (user
+    // dockpanel, password pw, database probe): run by hand with --ignored.
+    #[tokio::test]
+    #[ignore]
+    async fn a_bad_statement_fails_the_import_and_a_good_dump_succeeds() {
+        let dir = "/tmp/dockpanel-migration-testimp";
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(format!("{dir}/bad.sql"), "CREATE TABLE bt(a int);\nSELECT * FROM nope;\n").unwrap();
+        std::fs::write(format!("{dir}/good.sql"), "CREATE TABLE IF NOT EXISTS g(a int);\n").unwrap();
+        let bad = import_database("testimp", "bad.sql", "dockpanel-test-pg", "probe", "postgres", "dockpanel", "pw").await;
+        let good = import_database("testimp", "good.sql", "dockpanel-test-pg", "probe", "postgres", "dockpanel", "pw").await;
+        std::fs::remove_dir_all(dir).ok();
+        let e = bad.unwrap_err();
+        assert!(e.contains("nope"), "the bad dump must fail with psql sentence: {e}");
+        assert!(good.is_ok(), "{good:?}");
+    }
 }

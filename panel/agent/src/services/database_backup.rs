@@ -590,7 +590,7 @@ pub async fn restore_mysql(
 /// `exec -i` session carries that sentence on STDOUT and leaves stderr empty
 /// (exit 126). Reading stderr alone reported a restore into a container
 /// without its client as "exited with 126 and produced no error output".
-fn client_failure_text(out: &std::process::Output) -> String {
+pub(crate) fn client_failure_text(out: &std::process::Output) -> String {
     let err = String::from_utf8_lossy(&out.stderr);
     let err = err.trim();
     if !err.is_empty() {

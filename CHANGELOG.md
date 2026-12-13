@@ -14,6 +14,10 @@ The app's systemd unit is named after the domain and points at `/var/www/{domain
 
 Docker reports "executable file not found" for `docker exec -i` on stdout, not stderr, and the agent read only stderr. A MongoDB restore of a larger archive therefore answered "stdin write error: Broken pipe", and a MySQL or PostgreSQL restore answered "exited with 126 and produced no error output". The restore now reports the client's own sentence, and the write error only when the client has none.
 
+### Fixed — a migration's database import could report success after failing
+
+The import ran `psql` without `ON_ERROR_STOP`, so a failed statement left a half-imported database and exit code 0, and any failure whose stderr lacked the capital word "ERROR" (a client that could not start, psql's own "psql: error: ...") was answered "Imported". Any failure now fails the import, PostgreSQL imports run in one transaction that rolls back, and the database password goes to the client through an env file instead of the command line.
+
 ## [2.259.0]
 
 ### Fixed — a failed "enable SFTP" left a half-made account behind
