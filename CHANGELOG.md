@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.262.0]
+
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
 
 Two minutes after a deploy the panel watches the container and, if it dies, redeploys the previous image. It took the newest earlier successful deploy even when that one was a Docker Compose deploy or had no image, so the rollback aimed at something the agent refuses and skipped an older image that would have worked. And when the rollback failed, or there was nothing to roll back to, nobody was told. It now skips deploys without an image of their own, and raises a critical panel notification when the container is down and the rollback failed or has no target.

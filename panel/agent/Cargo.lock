@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "dockpanel-agent"
-version = "2.261.0"
+version = "2.262.0"
 dependencies = [
  "axum",
  "axum-server",
