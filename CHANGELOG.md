@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 The app's systemd unit is named after the domain and points at `/var/www/{domain}`. A domain rename moved the directory and the vhost but not the unit, so the app kept running (or, after a restart, crash-looped) against a path that no longer existed, and SFTP enable/disable could no longer find it. The rename now writes the unit under the new name with its paths, description and journal identifier updated, removes the old one and starts the new one only if the old one was running. If that step fails the rename still succeeds and says so. On an SFTP site the account move kills the account's processes, so whether the app was running is read before it.
 
+### Fixed — a database restore into a container without its client said "Broken pipe" or nothing
+
+Docker reports "executable file not found" for `docker exec -i` on stdout, not stderr, and the agent read only stderr. A MongoDB restore of a larger archive therefore answered "stdin write error: Broken pipe", and a MySQL or PostgreSQL restore answered "exited with 126 and produced no error output". The restore now reports the client's own sentence, and the write error only when the client has none.
+
 ## [2.259.0]
 
 ### Fixed — a failed "enable SFTP" left a half-made account behind

@@ -558,8 +558,8 @@ pub async fn restore_mysql(
                 return Err("MySQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
-                let stderr = stderr.trim();
+                let stderr = client_failure_text(&docker_output);
+                let stderr = stderr.as_str();
                 // Never report a bare "restore failed:" with nothing after it —
                 // a failure with no reason is unactionable, and this path can
                 // fail with empty stderr (e.g. the client binary is missing and
@@ -581,6 +581,22 @@ pub async fn restore_mysql(
     result?;
     tracing::info!("MySQL database {db_name} restored from {filepath}");
     Ok(())
+}
+
+/// What a failed `docker exec -i <client>` said, for the caller to read.
+///
+/// Measured on docker 29: when the runtime cannot start the client at all
+/// ("OCI runtime exec failed: ... executable file not found"), the attached
+/// `exec -i` session carries that sentence on STDOUT and leaves stderr empty
+/// (exit 126). Reading stderr alone reported a restore into a container
+/// without its client as "exited with 126 and produced no error output".
+fn client_failure_text(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    if !err.is_empty() {
+        return err.to_string();
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// Decide whether a restore failure is the archive's fault.
@@ -664,7 +680,7 @@ pub async fn restore_postgres(
                 return Err("PostgreSQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
             }
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
+                let stderr = client_failure_text(&docker_output);
                 return Err(format!("PostgreSQL restore failed: {stderr}"));
             }
             Ok(())
@@ -721,16 +737,25 @@ pub async fn restore_mongo(
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         async {
-            write_handle.await
+            // A client that dies early closes stdin, so the copy fails with a broken
+            // pipe. That is the symptom, not the cause: read the client's own verdict
+            // first and report the write error only when the client has none.
+            let wrote = write_handle.await
                 .map_err(|e| format!("write task error: {e}"))?
-                .map_err(|e| format!("stdin write error: {e}"))?;
+                .map_err(|e| format!("stdin write error: {e}"));
             let docker_output = docker_child.wait_with_output().await
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
             if !docker_output.status.success() {
-                let stderr = String::from_utf8_lossy(&docker_output.stderr);
+                let stderr = client_failure_text(&docker_output);
+                if stderr.is_empty() {
+                    return Err(wrote.err().unwrap_or_else(|| format!(
+                        "MongoDB restore failed: mongorestore exited with {} and produced no error output",
+                        docker_output.status
+                    )));
+                }
                 return Err(format!("MongoDB restore failed: {stderr}"));
             }
-            Ok(())
+            wrote
         }
     )
     .await
@@ -1124,5 +1149,37 @@ mod tests {
         // ⚠ It must NOT claim .enc forms are importable — the panel refuses those, and
         // two sentences on one screen disagreeing is worse than either alone.
         assert!(!other.contains(".enc"), "must not advertise .enc as importable: {other}");
+    }
+
+    // Needs docker and a running container named dockpanel-test-mongo without
+    // mongorestore (e.g. alpine:3 sleep): run by hand with --ignored.
+    #[tokio::test]
+    #[ignore]
+    async fn mongo_restore_reports_the_clients_error_not_a_broken_pipe() {
+        let f = std::env::temp_dir().join("dockpanel-test-mongo-big.archive.gz");
+        std::fs::write(&f, vec![7u8; 3_000_000]).unwrap();
+        let r = restore_mongo("dockpanel-test-mongo", "probe", f.to_str().unwrap()).await;
+        std::fs::remove_file(&f).ok();
+        let e = r.unwrap_err();
+        assert!(e.contains("MongoDB restore failed") && !e.contains("Broken pipe"), "{e}");
+        assert!(e.contains("executable file not found"), "{e}");
+    }
+
+    // Same container: the sql clients are missing too, and their restores must
+    // name that instead of "exited with 126 and produced no error output".
+    #[tokio::test]
+    #[ignore]
+    async fn sql_restores_report_a_missing_client() {
+        let f = std::env::temp_dir().join("dockpanel-test-sql.sql.gz");
+        let gz = std::process::Command::new("sh").arg("-c")
+            .arg(format!("head -c 3000000 /dev/zero | gzip -c > {}", f.display()))
+            .status().unwrap();
+        assert!(gz.success());
+        let p = f.to_str().unwrap();
+        let my = restore_mysql("dockpanel-test-mongo", "probe", "u", "p", p).await.unwrap_err();
+        let pg = restore_postgres("dockpanel-test-mongo", "probe", "u", "p", p).await.unwrap_err();
+        std::fs::remove_file(&f).ok();
+        assert!(my.contains("executable file not found"), "{my}");
+        assert!(pg.contains("executable file not found"), "{pg}");
     }
 }
