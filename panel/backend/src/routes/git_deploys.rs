@@ -4283,14 +4283,14 @@ async fn report_deploy_failure(
         let message = format!("Git deploy '{name}' failed (commit: {commit_hash}): {err}");
         let html = format!(
             "<div style=\"font-family:sans-serif\"><h2 style=\"color:#ef4444\">Deploy Failed</h2>\
-             <p><strong>{}</strong> deployment failed.</p>\
-             <p>Commit: <code>{}</code></p>\
-             <p>Error: {}</p>\
+             <p><strong>{notify_name}</strong> deployment failed.</p>\
+             <p>Commit: <code>{notify_commit}</code></p>\
+             <p>Error: {notify_err}</p>\
              <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
-            crate::helpers::html_escape(name),
-            crate::helpers::html_escape(commit_hash),
-            crate::helpers::html_escape(err),
             chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+            notify_name = crate::helpers::html_escape(name),
+            notify_commit = crate::helpers::html_escape(commit_hash),
+            notify_err = crate::helpers::html_escape(err),
         );
         notifications::send_notification(db, &channels, &subject, &message, &html, None).await;
     }
