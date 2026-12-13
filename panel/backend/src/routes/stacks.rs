@@ -550,16 +550,17 @@ pub async fn create(
     })?;
 
     // Deploy with stack_id label
-    let deploy_result = match deploy_stack(
+    let deploy_result = match post_within_request(
         &agent,
-        serde_json::json!({
+        "/apps/compose/deploy",
+        Some(serde_json::json!({
             "yaml": body.yaml,
             "stack_id": stack.id.to_string(),
             "domain": domain,
             "ssl_email": tls.deploy_email(),
             "tls_mode": tls.mode,
             "tls_certificate": tls.alias,
-        }),
+        })),
     )
     .await
     {
@@ -649,24 +650,26 @@ pub async fn create(
     ))
 }
 
-/// `POST /apps/compose/deploy`, waiting as long as a request-bound handler can.
+/// A POST to the agent that waits as long as a request-bound handler can.
 ///
-/// The plain `post` gives up after 60s, but the agent pulls each service's image with
-/// up to 300s apiece, one after the other, so a first deploy of a real stack outlasts
-/// that routinely. The panel then answered "failed" (and `create` deleted the row)
-/// while the agent went on and brought the containers up. The wait is
+/// The plain `post` gives up after 60s, but a compose deploy has the agent pull each
+/// service's image with up to 300s apiece, one after the other, so a first deploy of a
+/// real stack outlasts that routinely. The panel then answered "failed" (and `create`
+/// deleted the row) while the agent went on and brought the containers up. The wait is
 /// `DB_RESTORE_TIMEOUT_SECS`, the longest a handler awaiting the agent can stay under
 /// the server's own 300s `TimeoutLayer`; the inner budget is larger so the outer clock
 /// is the one that fires, which makes `None` unambiguous: we stopped watching, the
-/// agent did NOT report a failure.
-pub(crate) async fn deploy_stack(
+/// agent did NOT report a failure. The path stays a literal at every call site (the
+/// deploy-gate and certificate pins find the doors by it), so it is an argument here.
+pub(crate) async fn post_within_request(
     agent: &AgentHandle,
-    body: serde_json::Value,
+    path: &str,
+    body: Option<serde_json::Value>,
 ) -> Option<Result<serde_json::Value, crate::services::agent::AgentError>> {
     let budget = crate::services::agent::DB_RESTORE_TIMEOUT_SECS;
     tokio::time::timeout(
         std::time::Duration::from_secs(budget),
-        agent.post_long("/apps/compose/deploy", Some(body), budget + 60),
+        agent.post_long(path, body, budget + 60),
     )
     .await
     .ok()
@@ -1149,16 +1152,17 @@ pub async fn update(
     }
 
     // Deploy new containers with same stack_id
-    let deploy_result = deploy_stack(
+    let deploy_result = post_within_request(
         &agent,
-        serde_json::json!({
+        "/apps/compose/deploy",
+        Some(serde_json::json!({
             "yaml": body.yaml,
             "stack_id": id.to_string(),
             "domain": domain,
             "ssl_email": tls.deploy_email(),
             "tls_mode": tls.mode,
             "tls_certificate": tls.alias,
-        }),
+        })),
     )
     .await;
 
@@ -1346,16 +1350,17 @@ async fn restore_previous(
             }
         }
     }
-    match deploy_stack(
+    match post_within_request(
         agent,
-        serde_json::json!({
+        "/apps/compose/deploy",
+        Some(serde_json::json!({
             "yaml": yaml,
             "stack_id": id.to_string(),
             "domain": domain,
             "ssl_email": if tls_mode == "acme" { ssl_email } else { None },
             "tls_mode": tls_mode,
             "tls_certificate": tls_certificate,
-        }),
+        })),
     )
     .await
     .unwrap_or_else(|| Err(crate::services::agent::AgentError::Request(
