@@ -108,12 +108,51 @@ async fn mount_jail(domain: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Is `path` a mount point in the HOST's mount namespace? Read through the
+/// unsandboxed door, because the mount was made by PID 1 and the agent's own
+/// namespace may not show it. An unreadable table is an error, never "no".
+async fn content_dir_is_mounted(path: &str) -> Result<bool, String> {
+    let out = safe_command_unsandboxed("cat", &[])
+        .args(["/proc/self/mountinfo"])
+        .output()
+        .await
+        .map_err(|e| format!("Could not read the mount table: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Could not read the mount table: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(is_mount_point(&String::from_utf8_lossy(&out.stdout), path))
+}
+
+/// Pure half of [`content_dir_is_mounted`]: field 5 of a mountinfo line is the
+/// mount point, with space, tab, newline and backslash written as octal escapes.
+fn is_mount_point(mountinfo: &str, path: &str) -> bool {
+    mountinfo.lines().filter_map(|l| l.split(' ').nth(4)).any(|mp| {
+        mp.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\") == path
+    })
+}
+
 /// Stop and remove the jail's mount unit. An error means the mount may still be
 /// there, so nothing under the jail may be removed.
 async fn unmount_jail(domain: &str) -> Result<(), String> {
     let unit_name = mount_unit_name(&jail_content_dir(domain)).await?;
     let unit_path = format!("/etc/systemd/system/{unit_name}");
     if !std::path::Path::new(&unit_path).exists() {
+        // No unit does not mean no mount: a unit file removed by hand (or by an
+        // earlier half-finished teardown) leaves the bind mount standing, and the
+        // caller's `rm -rf` of the jail then deletes the SITE's files through it.
+        // Measured: `rm -rf` on a directory holding a bind mount empties the
+        // mounted tree, `--one-file-system` or not (same st_dev).
+        let content_dir = jail_content_dir(domain);
+        if content_dir_is_mounted(&content_dir).await? {
+            let out = safe_command_unsandboxed("umount", &[]).args([&content_dir]).output().await
+                .map_err(|e| format!("umount failed to run: {e}"))?;
+            if !out.status.success() || content_dir_is_mounted(&content_dir).await? {
+                return Err(format!(
+                    "{content_dir} is still mounted and has no unit to stop it: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
         return Ok(());
     }
     let out = safe_command("systemctl")
@@ -812,6 +851,16 @@ async fn reload_sshd_validated() -> Result<(), String> {
 mod tests {
     use super::*;
     use sha_crypt::PasswordVerifier;
+
+    #[test]
+    fn a_standing_bind_mount_is_seen_without_its_unit() {
+        let table = "36 25 0:32 / /var/dockpanel-sftp/a.com/content rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                     37 25 0:33 / /var/dockpanel-sftp/my\\040site.com/content rw - ext4 /dev/sda1 rw\n";
+        assert!(is_mount_point(table, "/var/dockpanel-sftp/a.com/content"));
+        assert!(is_mount_point(table, "/var/dockpanel-sftp/my site.com/content"));
+        assert!(!is_mount_point(table, "/var/dockpanel-sftp/b.com/content"));
+        assert!(!is_mount_point(table, "/var/dockpanel-sftp/a.com"));
+    }
 
     #[test]
     fn only_an_unambiguous_renamed_site_is_followed() {

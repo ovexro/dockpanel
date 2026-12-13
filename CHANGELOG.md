@@ -18,6 +18,10 @@ Docker reports "executable file not found" for `docker exec -i` on stdout, not s
 
 The import ran `psql` without `ON_ERROR_STOP`, so a failed statement left a half-imported database and exit code 0, and any failure whose stderr lacked the capital word "ERROR" (a client that could not start, psql's own "psql: error: ...") was answered "Imported". Any failure now fails the import, PostgreSQL imports run in one transaction that rolls back, and the database password goes to the client through an env file instead of the command line.
 
+### Fixed — disabling SFTP could delete the site's files when the jail's mount unit was gone
+
+The jail holds a bind mount of the site, kept by a systemd mount unit. Teardown stopped that unit, but when the unit file was already missing it went straight on to `rm -rf` of the jail, and `rm -rf` through a standing bind mount empties the mounted site (`--one-file-system` does not help: same device). Teardown now reads the host's mount table when the unit is missing, unmounts a standing mount itself, and refuses to remove the jail if it cannot get rid of it.
+
 ## [2.259.0]
 
 ### Fixed — a failed "enable SFTP" left a half-made account behind
