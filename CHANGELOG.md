@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.261.0]
+
+### Fixed — a failed Git deploy left GitHub showing "pending" and told nobody
+
+Only a failed container swap cleared the GitHub commit status and raised a notification. A failure in the clone, the compose step, stack detection, the build or a refusal left the status pending forever and sent nothing. Every failed deploy, manual or scheduled, now clears the pending status (on the repository's HEAD when there is no commit) and raises a panel and channel notification.
+
+### Fixed — a webhook ping or tag push deployed the configured branch
+
+GitHub's `ping` event, a tag push and any other non-push event were treated like a push and deployed the branch. They are now ignored.
+
+### Fixed — rolling back to an entry with no image marked a healthy deploy as failed
+
+Rollback now refuses a history entry that has no image (a failed or compose entry) and leaves the running deploy alone. Removing a Git deploy no longer treats a failed preview read as "no previews".
+
+### Fixed — preview deploys read a failed lookup as "free"
+
+A failed port read, predecessor-row read or domain-occupancy check on a preview deploy was read as "nothing there". They now refuse the deploy, or drop the domain, instead of reusing a port or a domain that is in use.
+
+### Fixed — removing a stack deleted the record although the server never confirmed the teardown
+
+If the agent did not confirm the teardown, the stack's record is now kept so the remove can be retried (HTTP 409).
+
+### Fixed — a compose deploy failed after 60 s and deleted its record while the agent kept pulling
+
+Creating or updating a stack, restoring its previous version, and deploying a compose app waited 60 s for the agent, but the agent allows up to 300 s per image pull. On a slow pull the panel gave up, deleted the new stack's row and left the containers running. The wait is now 270 s, and on a timeout the panel answers 504 "still deploying", keeps the row and does not restore the previous version.
+
 ## [2.260.0]
 
 ### Fixed — renaming a Node/Python site left its app on the old name
