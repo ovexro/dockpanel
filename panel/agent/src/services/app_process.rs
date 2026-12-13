@@ -161,12 +161,25 @@ fn with_domain(unit: &str, old: &str, new: &str) -> String {
     out
 }
 
+/// Is `domain`'s own app unit running now? Read it BEFORE anything that can kill
+/// the app: moving an SFTP account kills every process of the account.
+pub fn app_service_running(domain: &str) -> bool {
+    let Some(svc) = owned_service_name(domain) else { return false };
+    safe_command_sync("systemctl")
+        .args(["is-active", "--quiet", &svc])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Move the app unit of a renamed site to its new name: the unit is named after
 /// the domain and points at `/var/www/{domain}`, which the rename has just moved,
 /// so left alone it crash-loops on a directory that is gone. Writes the new unit,
-/// removes the old one and starts the new one only if the old one was running
-/// (a disabled site stays stopped). `Ok(false)` when `old` has no unit of its own.
-pub fn rename_app_service(old: &str, new: &str) -> Result<bool, String> {
+/// removes the old one and starts the new one only when `start` (the old one was
+/// running when the rename began; a disabled site stays stopped). The old unit is
+/// always stopped first: `Restart=always` may have brought it back after the
+/// account move killed it. `Ok(false)` when `old` has no unit of its own.
+pub fn rename_app_service(old: &str, new: &str, start: bool) -> Result<bool, String> {
     let Some(old_svc) = owned_service_name(old) else { return Ok(false) };
     let new_svc = service_name(new);
     let old_path = format!("/etc/systemd/system/{old_svc}.service");
@@ -186,10 +199,7 @@ pub fn rename_app_service(old: &str, new: &str) -> Result<bool, String> {
             .output()
             .map_err(|e| format!("systemctl {args:?}: {e}"))
     };
-    let was_running = systemctl(&["is-active", "--quiet", &old_svc])?.status.success();
-    if was_running {
-        systemctl(&["stop", &old_svc])?;
-    }
+    systemctl(&["stop", &old_svc])?;
     std::fs::write(&new_path, with_domain(&unit, old, new))
         .map_err(|e| format!("{new_path}: {e}"))?;
     if new_svc != old_svc {
@@ -200,10 +210,10 @@ pub fn rename_app_service(old: &str, new: &str) -> Result<bool, String> {
     if !out.status.success() {
         return Err(format!("daemon-reload: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let start: &[&str] = if was_running { &["enable", "--now", &new_svc] } else { &["enable", &new_svc] };
-    let out = systemctl(start)?;
+    let start_args: &[&str] = if start { &["enable", "--now", &new_svc] } else { &["enable", &new_svc] };
+    let out = systemctl(start_args)?;
     if !out.status.success() {
-        return Err(format!("systemctl {start:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("systemctl {start_args:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     tracing::info!("App service {old_svc} moved to {new_svc}");
     Ok(true)

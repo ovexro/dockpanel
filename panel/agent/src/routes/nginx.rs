@@ -1136,6 +1136,9 @@ async fn rename_site(
             // here is reported rather than returned as one.
             let mut message = format!("Domain renamed from {old_domain} to {new_domain}");
             let mut warnings: Vec<String> = Vec::new();
+            // Read before the account moves: that kills every process of the account,
+            // the app included, and a unit that looks stopped would stay stopped.
+            let app_was_running = services::app_process::app_service_running(&old_domain);
             if let Some(uid) = sftp_uid {
                 if let Err(e) = services::sftp_accounts::move_account(&old_domain, new_domain, uid).await {
                     tracing::error!("SFTP did not follow {old_domain} to {new_domain}: {e}");
@@ -1146,7 +1149,7 @@ async fn rename_site(
             }
             // After the account moved, so a failure here never leaves the unit
             // pointing at a user that is gone.
-            if let Err(e) = services::app_process::rename_app_service(&old_domain, new_domain) {
+            if let Err(e) = services::app_process::rename_app_service(&old_domain, new_domain, app_was_running) {
                 tracing::error!("App service did not follow {old_domain} to {new_domain}: {e}");
                 warnings.push(format!(
                     "The app process did not follow the new name ({e})."
