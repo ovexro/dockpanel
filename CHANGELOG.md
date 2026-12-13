@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — renaming a Node/Python site left its app on the old name
+
+The app's systemd unit is named after the domain and points at `/var/www/{domain}`. A domain rename moved the directory and the vhost but not the unit, so the app kept running (or, after a restart, crash-looped) against a path that no longer existed, and SFTP enable/disable could no longer find it. The rename now writes the unit under the new name with its paths, description and journal identifier updated, removes the old one and starts the new one only if the old one was running. If that step fails the rename still succeeds and says so.
+
 ## [2.259.0]
 
 ### Fixed — a failed "enable SFTP" left a half-made account behind

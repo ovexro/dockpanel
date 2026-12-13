@@ -127,6 +127,88 @@ pub fn set_run_user(domain: &str, user: &str, group: &str) -> Result<bool, Strin
     Ok(true)
 }
 
+/// A unit's text with every place it names `old`'s site spelled for `new`: the
+/// paths under `/var/www`, the description and the journal identifier. A path is
+/// only taken when `old` ends there, so renaming `a.com` leaves `/var/www/a.com.au`
+/// alone.
+fn with_domain(unit: &str, old: &str, new: &str) -> String {
+    let (old_path, new_path) = (format!("/var/www/{old}"), format!("/var/www/{new}"));
+    let (old_svc, new_svc) = (service_name(old), service_name(new));
+    let mut out = String::with_capacity(unit.len() + 16);
+    for line in unit.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n');
+        let eol = &line[bare.len()..];
+        if bare == format!("Description=DockPanel App: {old}") {
+            out.push_str(&format!("Description=DockPanel App: {new}{eol}"));
+        } else if bare == format!("SyslogIdentifier={old_svc}") {
+            out.push_str(&format!("SyslogIdentifier={new_svc}{eol}"));
+        } else {
+            let mut rest = bare;
+            while let Some(at) = rest.find(&old_path) {
+                let after = &rest[at + old_path.len()..];
+                out.push_str(&rest[..at]);
+                if after.is_empty() || after.starts_with(|c: char| c == '/' || c.is_whitespace()) {
+                    out.push_str(&new_path);
+                } else {
+                    out.push_str(&old_path);
+                }
+                rest = after;
+            }
+            out.push_str(rest);
+            out.push_str(eol);
+        }
+    }
+    out
+}
+
+/// Move the app unit of a renamed site to its new name: the unit is named after
+/// the domain and points at `/var/www/{domain}`, which the rename has just moved,
+/// so left alone it crash-loops on a directory that is gone. Writes the new unit,
+/// removes the old one and starts the new one only if the old one was running
+/// (a disabled site stays stopped). `Ok(false)` when `old` has no unit of its own.
+pub fn rename_app_service(old: &str, new: &str) -> Result<bool, String> {
+    let Some(old_svc) = owned_service_name(old) else { return Ok(false) };
+    let new_svc = service_name(new);
+    let old_path = format!("/etc/systemd/system/{old_svc}.service");
+    let new_path = format!("/etc/systemd/system/{new_svc}.service");
+    // `a.b.com` and `a-b.com` share one unit name, and that is no collision when
+    // it is this site's own unit being rewritten in place.
+    if new_svc != old_svc
+        && std::path::Path::new(&new_path).exists()
+        && crate::services::ownership::systemd_unit(&new_path, new).may_delete() == false
+    {
+        return Err(format!("{new_path} already runs another domain"));
+    }
+    let unit = std::fs::read_to_string(&old_path).map_err(|e| format!("{old_path}: {e}"))?;
+    let systemctl = |args: &[&str]| -> Result<std::process::Output, String> {
+        safe_command_sync("systemctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("systemctl {args:?}: {e}"))
+    };
+    let was_running = systemctl(&["is-active", "--quiet", &old_svc])?.status.success();
+    if was_running {
+        systemctl(&["stop", &old_svc])?;
+    }
+    std::fs::write(&new_path, with_domain(&unit, old, new))
+        .map_err(|e| format!("{new_path}: {e}"))?;
+    if new_svc != old_svc {
+        systemctl(&["disable", &old_svc])?;
+        std::fs::remove_file(&old_path).map_err(|e| format!("{old_path}: {e}"))?;
+    }
+    let out = systemctl(&["daemon-reload"])?;
+    if !out.status.success() {
+        return Err(format!("daemon-reload: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let start: &[&str] = if was_running { &["enable", "--now", &new_svc] } else { &["enable", &new_svc] };
+    let out = systemctl(start)?;
+    if !out.status.success() {
+        return Err(format!("systemctl {start:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    tracing::info!("App service {old_svc} moved to {new_svc}");
+    Ok(true)
+}
+
 /// Rewrite app units made by earlier versions, and restart the running ones:
 /// a process started the old way still holds whatever PID1 loaded into it.
 pub fn migrate_env_file_units() -> Result<usize, String> {
@@ -421,5 +503,30 @@ mod run_user_tests {
     #[test]
     fn a_unit_without_user_lines_is_left_alone() {
         assert_eq!(with_run_user("[Service]\nExecStart=x\n", "a", "b"), None);
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::with_domain;
+
+    const UNIT: &str = "[Unit]\nDescription=DockPanel App: a.com\n[Service]\nUser=sftp1\nWorkingDirectory=/var/www/a.com\nExecStart=/usr/local/bin/dockpanel-agent --env /var/www/a.com/.env -- node /var/www/a.com/server.js\nReadWritePaths=/var/www/a.com\nSyslogIdentifier=dockpanel-app-a-com\n";
+
+    #[test]
+    fn every_place_a_unit_names_its_site_follows_the_rename() {
+        let out = with_domain(UNIT, "a.com", "b.org");
+        assert!(out.contains("Description=DockPanel App: b.org\n"));
+        assert!(out.contains("WorkingDirectory=/var/www/b.org\n"));
+        assert!(out.contains("--env /var/www/b.org/.env -- node /var/www/b.org/server.js\n"));
+        assert!(out.contains("ReadWritePaths=/var/www/b.org\n"));
+        assert!(out.contains("SyslogIdentifier=dockpanel-app-b-org\n"));
+        assert!(!out.contains("a.com") && !out.contains("a-com"));
+        assert!(out.contains("User=sftp1\n"));
+    }
+
+    #[test]
+    fn a_longer_domain_sharing_the_prefix_is_left_alone() {
+        let unit = "ExecStart=x /var/www/a.com.au/f /var/www/a.com\n";
+        assert_eq!(with_domain(unit, "a.com", "b.org"), "ExecStart=x /var/www/a.com.au/f /var/www/b.org\n");
     }
 }

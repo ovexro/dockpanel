@@ -1144,6 +1144,14 @@ async fn rename_site(
                     ));
                 }
             }
+            // After the account moved, so a failure here never leaves the unit
+            // pointing at a user that is gone.
+            if let Err(e) = services::app_process::rename_app_service(&old_domain, new_domain) {
+                tracing::error!("App service did not follow {old_domain} to {new_domain}: {e}");
+                warnings.push(format!(
+                    "The app process did not follow the new name ({e})."
+                ));
+            }
             if let Err(e) = services::wordpress::rename_auto_update_line(&old_domain, new_domain).await {
                 tracing::error!("Auto-update cron did not follow {old_domain}: {e}");
                 warnings.push(format!("The WordPress auto-update schedule was not moved ({e})."));
