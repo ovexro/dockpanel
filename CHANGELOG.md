@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.260.0]
+
 ### Fixed — renaming a Node/Python site left its app on the old name
 
 The app's systemd unit is named after the domain and points at `/var/www/{domain}`. A domain rename moved the directory and the vhost but not the unit, so the app kept running (or, after a restart, crash-looped) against a path that no longer existed, and SFTP enable/disable could no longer find it. The rename now writes the unit under the new name with its paths, description and journal identifier updated, removes the old one and starts the new one only if the old one was running. If that step fails the rename still succeeds and says so. On an SFTP site the account move kills the account's processes, so whether the app was running is read before it.
@@ -20,7 +22,7 @@ The import ran `psql` without `ON_ERROR_STOP`, so a failed statement left a half
 
 ### Fixed — disabling SFTP could delete the site's files when the jail's mount unit was gone
 
-The jail holds a bind mount of the site, kept by a systemd mount unit. Teardown stopped that unit, but when the unit file was already missing it went straight on to `rm -rf` of the jail, and `rm -rf` through a standing bind mount empties the mounted site (`--one-file-system` does not help: same device). Teardown now reads the host's mount table when the unit is missing, unmounts a standing mount itself, and refuses to remove the jail if it cannot get rid of it.
+The jail holds a bind mount of the site, kept by a systemd mount unit. Teardown stopped that unit, but when the unit file was already missing it went straight on to `rm -rf` of the jail, and `rm -rf` through a standing bind mount empties the mounted site (`--one-file-system` does not help: same device). Teardown now reads the host's mount table when the unit is missing, unmounts a standing mount itself, and refuses to remove the jail if it cannot get rid of it. Proven on a Debian 13 VPS: with the unit file moved away and the mount standing, disabling SFTP unmounted it and the site kept its files.
 
 ## [2.259.0]
 
