@@ -1053,8 +1053,8 @@ export default function GitDeploys() {
                           <span className="text-xs text-dark-200 font-mono">{(entry.duration_ms / 1000).toFixed(1)}s</span>
                         )}
                         <span className="text-xs text-dark-300">{new Date(entry.created_at).toLocaleString()}</span>
-                        {/* Rollback button — not on the first (latest) entry if it's running */}
-                        {!(idx === 0 && (entry.status === "deploying" || entry.status === "running")) && (
+                        {/* Rollback: only a successful image build is a target (see rollback_refusal) */}
+                        {entry.status === "success" && entry.image_tag.startsWith("dockpanel-git-") && (
                           <button
                             onClick={(e) => { e.stopPropagation(); handleRollback(entry.id); }}
                             className="px-2 py-0.5 bg-warn-500/10 text-warn-400 rounded text-xs font-medium hover:bg-warn-500/20 transition-colors"

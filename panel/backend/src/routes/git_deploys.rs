@@ -1848,6 +1848,17 @@ pub async fn rollback(
     .map_err(|e| internal_error("rollback", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "History entry not found"))?;
 
+    // Refused before anything is touched. The history lists every attempt, and
+    // the UI offered Rollback on all of them: a failed build has no image
+    // (`image_tag` is '') and a compose deploy records the literal 'compose'.
+    // The agent rejects both tags, but only AFTER the lock below had flipped the
+    // row to 'building' — so pressing Rollback on a failed entry ended with a
+    // healthy, running deployment marked 'failed', a failed history row and a
+    // critical notification for a container that never stopped.
+    if let Some(why) = rollback_refusal(&hist.status, &hist.image_tag) {
+        return Err(err(StatusCode::BAD_REQUEST, why));
+    }
+
     // The host comes from the row, not from the caller's server switcher — see
     // `remove()`. Rollback carries its own edge: `hist.image_tag` names an image
     // built on THIS deployment's server and present in that daemon's local store,
@@ -2074,6 +2085,19 @@ pub async fn rollback(
         "deploy_id": deploy_id,
         "message": "Rollback started",
     }))))
+}
+
+/// Why a history entry cannot be rolled back to, or `None` when it can. Only a
+/// successful build that left an image of its own behind is a target: the agent
+/// accepts nothing but `dockpanel-git-*` tags.
+fn rollback_refusal(status: &str, image_tag: &str) -> Option<&'static str> {
+    if status != "success" {
+        return Some("Only a successful deployment can be rolled back to");
+    }
+    if !image_tag.starts_with("dockpanel-git-") || image_tag.contains('/') {
+        return Some("This deployment has no image to roll back to (Docker Compose deployments are redeployed, not rolled back)");
+    }
+    None
 }
 
 /// POST /api/git-deploys/{id}/keygen — Generate SSH deploy key.
@@ -5061,7 +5085,7 @@ pub async fn reject_deploy(
 mod tests {
     use super::{
         compose_deploy_body, compose_teardown_body, is_no_stack_containers, DeployBody, blank_to_none, build_deploy_body, env_object, is_valid_cron,
-        mask_repo_credentials, preview_cleanup_target, strip_container_prefix,
+        mask_repo_credentials, preview_cleanup_target, rollback_refusal, strip_container_prefix,
     };
 
     #[test]
@@ -5386,6 +5410,15 @@ mod tests {
     fn a_non_object_env_column_yields_an_empty_map() {
         assert_eq!(env_object(&serde_json::Value::Null), serde_json::json!({}));
         assert_eq!(env_object(&serde_json::json!("oops")), serde_json::json!({}));
+    }
+
+    #[test]
+    fn only_a_successful_image_build_is_a_rollback_target() {
+        assert_eq!(rollback_refusal("success", "dockpanel-git-app:abc1234"), None);
+        assert!(rollback_refusal("failed", "dockpanel-git-app:abc1234").is_some());
+        assert!(rollback_refusal("success", "compose").is_some());
+        assert!(rollback_refusal("success", "").is_some());
+        assert!(rollback_refusal("success", "dockpanel-git-a/b").is_some());
     }
 
     #[test]
