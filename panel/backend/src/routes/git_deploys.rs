@@ -2321,6 +2321,28 @@ pub async fn container_logs(
     Ok(Json(result))
 }
 
+/// Why a webhook delivery is not a branch push and must not deploy, or `None`.
+fn webhook_not_a_branch_push(headers: &HeaderMap, payload: &serde_json::Value) -> Option<String> {
+    for (header, push_values) in [
+        ("x-github-event", &["push"][..]),
+        ("x-gitea-event", &["push"][..]),
+        ("x-gogs-event", &["push"][..]),
+        ("x-gitlab-event", &["Push Hook"][..]),
+    ] {
+        if let Some(ev) = headers.get(header).and_then(|v| v.to_str().ok()) {
+            if !push_values.contains(&ev) {
+                return Some(format!("Ignored: a '{ev}' event is not a branch push"));
+            }
+        }
+    }
+    match payload.get("ref").and_then(|r| r.as_str()) {
+        Some(r) if !r.starts_with("refs/heads/") => {
+            Some(format!("Ignored: '{r}' is not a branch"))
+        }
+        _ => None,
+    }
+}
+
 /// POST /api/webhooks/git/{id}/{secret} — Webhook endpoint (no auth).
 pub async fn webhook(
     State(state): State<AppState>,
@@ -2413,6 +2435,16 @@ pub async fn webhook(
         .and_then(|r| r.as_str())
         .and_then(|r| r.strip_prefix("refs/heads/"))
         .unwrap_or("");
+
+    // Not every delivery is a branch push. GitHub sends a `ping` the moment a
+    // webhook is created, a tag push arrives as `ref: refs/tags/..`, and a hook
+    // set to "send me everything" delivers issues, releases and the rest. None
+    // carries `refs/heads/..`, so `push_branch` came out empty and all of them fell
+    // through to a production deploy of the configured branch. A bare POST with no
+    // event header and no `ref` (a curl from a CI script) still deploys.
+    if let Some(why) = webhook_not_a_branch_push(&headers, &payload) {
+        return Ok(Json(serde_json::json!({ "ok": false, "message": why })));
+    }
 
     // Resolve the agent for the server this deployment lives on.
     //
@@ -5085,7 +5117,7 @@ pub async fn reject_deploy(
 mod tests {
     use super::{
         compose_deploy_body, compose_teardown_body, is_no_stack_containers, DeployBody, blank_to_none, build_deploy_body, env_object, is_valid_cron,
-        mask_repo_credentials, preview_cleanup_target, rollback_refusal, strip_container_prefix,
+        mask_repo_credentials, preview_cleanup_target, rollback_refusal, strip_container_prefix, webhook_not_a_branch_push,
     };
 
     #[test]
@@ -5410,6 +5442,25 @@ mod tests {
     fn a_non_object_env_column_yields_an_empty_map() {
         assert_eq!(env_object(&serde_json::Value::Null), serde_json::json!({}));
         assert_eq!(env_object(&serde_json::json!("oops")), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_ping_or_a_tag_push_never_deploys_but_a_bare_post_does() {
+        use axum::http::HeaderMap;
+        let hdr = |k: &'static str, v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(k, v.parse().unwrap());
+            h
+        };
+        let none = HeaderMap::new();
+        let branch = serde_json::json!({ "ref": "refs/heads/main" });
+        assert!(webhook_not_a_branch_push(&hdr("x-github-event", "push"), &branch).is_none());
+        assert!(webhook_not_a_branch_push(&hdr("x-gitlab-event", "Push Hook"), &branch).is_none());
+        assert!(webhook_not_a_branch_push(&none, &branch).is_none());
+        assert!(webhook_not_a_branch_push(&none, &serde_json::json!({})).is_none());
+        assert!(webhook_not_a_branch_push(&hdr("x-github-event", "ping"), &serde_json::json!({ "zen": "x" })).is_some());
+        assert!(webhook_not_a_branch_push(&hdr("x-gitlab-event", "Tag Push Hook"), &branch).is_some());
+        assert!(webhook_not_a_branch_push(&none, &serde_json::json!({ "ref": "refs/tags/v1" })).is_some());
     }
 
     #[test]
