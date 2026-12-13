@@ -3519,7 +3519,7 @@ fn compose_teardown_body(id: Uuid, domain: Option<&str>) -> serde_json::Value {
 /// The agent's answer when no container carries the stack id: a deploy that never
 /// ran (or never was) compose. Matched on the agent's own wording AND the 404, so
 /// an agent too old to have the route (also a 404) still counts as a failure.
-fn is_no_stack_containers(e: &crate::services::agent::AgentError) -> bool {
+pub(crate) fn is_no_stack_containers(e: &crate::services::agent::AgentError) -> bool {
     matches!(e, crate::services::agent::AgentError::Status(404, m) if m.contains("No containers found for this stack"))
 }
 

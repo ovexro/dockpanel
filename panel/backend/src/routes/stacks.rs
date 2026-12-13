@@ -773,7 +773,9 @@ pub async fn remove(
             .bind(id)
             .fetch_all(&state.db)
             .await
-            .unwrap_or_default();
+            // Not `unwrap_or_default`: a failed read is not "no databases", and the
+            // cascade below deletes the only rows that name those containers.
+            .map_err(|e| internal_error("remove stacks databases", e))?;
     for (container_id,) in owned_dbs {
         if let Some(cid) = container_id.filter(|c| !c.is_empty())
             && let Err(e) = agent.delete(&format!("/databases/{cid}")).await
@@ -794,6 +796,26 @@ pub async fn remove(
             })),
         )
         .await;
+
+    // A teardown the server never answered is not a removal. Deleting the row
+    // anyway left every container running and holding its ports, with nothing in the
+    // panel able to find them again, and reported `ok`. The agent already answers
+    // "no containers" for a stack that is gone, which is the one failure that must
+    // not block the delete; anything else keeps the row so Delete can be retried.
+    // (Git deploys refuse the same way — see `git_deploys::remove`.)
+    if let Err(e) = result.as_ref() {
+        if !crate::routes::git_deploys::is_no_stack_containers(e) {
+            tracing::warn!("Failed to tear down stack {name}: {e}");
+            return Err(err(
+                StatusCode::CONFLICT,
+                &format!(
+                    "The server did not confirm the removal of stack {name}. Nothing was \
+                     deleted: the record is the only thing that can still find its \
+                     containers. Retry once the server answers."
+                ),
+            ));
+        }
+    }
 
     // Forget the expectation for every container the agent reports gone.
     //
