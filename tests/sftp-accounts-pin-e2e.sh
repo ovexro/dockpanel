@@ -265,15 +265,21 @@ else
 fi
 
 echo
-echo "── I3: userdel/groupdel failures are logged, not silently swallowed ──"
+echo "── I3: a userdel/groupdel failure is an error, so a still-standing account never reads as disabled ──"
 case "$SVC_FLAT" in
-  *'let_=safe_command_unsandboxed("userdel"'*) bad "deprovision() still discards the userdel result with let _ = ... — a future ordering regression would fail silently again" ;;
+  *'let_=safe_command_unsandboxed("userdel"'*) bad "deprovision() still discards the userdel result with let _ = ..." ;;
   *) ok "deprovision() does not silently discard the userdel result" ;;
 esac
-must_contain "$SVC_FLAT" 'match safe_command_unsandboxed("userdel",&[]).args([&username]).output().await{' \
-  "userdel's result is matched and a failure is logged"
-must_contain "$SVC_FLAT" 'match safe_command_unsandboxed("groupdel",&[]).args([&groupname]).output().await{' \
-  "groupdel's result is matched and a failure is logged"
+must_contain "$SVC_FLAT" 'account_removal_verdict("userdel",&username,&out)?;' \
+  "userdel's verdict is propagated (an error keeps sftp_enabled set, so the disable can be retried)"
+must_contain "$SVC_FLAT" 'account_removal_verdict("groupdel",&groupname,&out)?;' \
+  "groupdel's verdict is propagated"
+must_contain "$SVC_FLAT" 'out.status.code()==Some(6)' \
+  "an already-absent account (exit 6) still counts as removed, so a retried teardown succeeds"
+case "$SVC_FLAT" in
+  *'account_removal_verdict("groupdel"'*'remove_file(owner_marker_path(uid))'*) ok "the owner marker and state dirs go only after both removals succeeded" ;;
+  *) bad "the owner marker is removed before the account removal is proven" ;;
+esac
 
 echo
 echo "── I4: deprovision() stops this domain's PHP-FPM pool itself — never trusts caller ordering ──"

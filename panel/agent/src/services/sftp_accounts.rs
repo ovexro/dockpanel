@@ -633,6 +633,19 @@ pub async fn deprovision(domain: &str, uid: i32, gid: i32, last_sftp_site: bool)
     teardown(domain, uid, gid, last_sftp_site, true).await
 }
 
+/// `userdel`/`groupdel` exit 6 when the name is already gone: that is the goal,
+/// so a retried teardown succeeds. Any other failure means the account (or its
+/// group) is still on the box.
+fn account_removal_verdict(tool: &str, name: &str, out: &std::process::Output) -> Result<(), String> {
+    if out.status.success() || out.status.code() == Some(6) {
+        return Ok(());
+    }
+    Err(format!(
+        "{tool} {name} failed (the account may still exist): {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
 /// The body of [`deprovision`] without its ownership check, so `provision` can
 /// undo an account it has just created and not yet marked. `revert_owner` is
 /// false when the site folder was never handed to the account.
@@ -724,25 +737,17 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
     let _ = safe_command_unsandboxed("pkill", &[]).args(["-9", "-u", &uid.to_string()]).output().await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    // Best-effort (matching every other cleanup step above), but LOGGED — a
-    // swallowed failure here previously meant "disabled"/"deleted" could
-    // report success while the OS account and its group were still present.
-    match safe_command_unsandboxed("userdel", &[]).args([&username]).output().await {
-        Ok(o) if !o.status.success() => tracing::warn!(
-            "userdel {username} failed (account may still exist): {}",
-            String::from_utf8_lossy(&o.stderr)
-        ),
-        Err(e) => tracing::warn!("userdel {username} failed to run: {e}"),
-        Ok(_) => {}
-    }
-    match safe_command_unsandboxed("groupdel", &[]).args([&groupname]).output().await {
-        Ok(o) if !o.status.success() => tracing::warn!(
-            "groupdel {groupname} failed (group may still exist): {}",
-            String::from_utf8_lossy(&o.stderr)
-        ),
-        Err(e) => tracing::warn!("groupdel {groupname} failed to run: {e}"),
-        Ok(_) => {}
-    }
+    // An account that is still there must not read as "disabled": the backend
+    // clears `sftp_enabled` on Ok, and a later enable then fails on the stale
+    // group/user. An error leaves the flag set, so the disable can be retried
+    // (every step above is idempotent). `userdel` goes first: the group is the
+    // user's primary one and cannot go while the user stands.
+    let out = safe_command_unsandboxed("userdel", &[]).args([&username]).output().await
+        .map_err(|e| format!("userdel {username} failed to run: {e}"))?;
+    account_removal_verdict("userdel", &username, &out)?;
+    let out = safe_command_unsandboxed("groupdel", &[]).args([&groupname]).output().await
+        .map_err(|e| format!("groupdel {groupname} failed to run: {e}"))?;
+    account_removal_verdict("groupdel", &groupname, &out)?;
     let _ = std::fs::remove_file(owner_marker_path(uid));
     fpm_pools::remove_state_dirs(&username).await;
 
@@ -851,6 +856,23 @@ async fn reload_sshd_validated() -> Result<(), String> {
 mod tests {
     use super::*;
     use sha_crypt::PasswordVerifier;
+
+    #[test]
+    fn a_failed_account_removal_is_an_error_but_an_absent_account_is_not() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, err: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: vec![],
+            stderr: err.as_bytes().to_vec(),
+        };
+        assert!(account_removal_verdict("userdel", "u", &out(0, "")).is_ok());
+        // exit 6: the name does not exist, so a retried teardown is done.
+        assert!(account_removal_verdict("userdel", "u", &out(6, "no such user")).is_ok());
+        // exit 8: the user is logged in / has a process: still on the box.
+        let e = account_removal_verdict("userdel", "u", &out(8, "user u is currently used by process 42")).unwrap_err();
+        assert!(e.contains("still exist") && e.contains("process 42"), "{e}");
+        assert!(account_removal_verdict("groupdel", "g", &out(8, "cannot remove the primary group")).is_err());
+    }
 
     #[test]
     fn a_standing_bind_mount_is_seen_without_its_unit() {

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — turning SFTP off could report success with the account still on the server
+
+When the operating system refused to remove the site's SFTP user or group (a process still running as it, for example), the agent only logged a warning and answered success. The panel then cleared the SFTP flag, and the next enable failed on the leftover group. A failed removal is now an error, the flag stays set, and turning SFTP off again retries it. An account that is already gone still counts as removed.
+
 ### Fixed — a backup verification that errored out raised no alert
 
 The scheduled verifier raised an alert only when a check failed. A run that errored (the agent timed out, was unreachable or refused the restore) was recorded as failed and logged, and because the verifier skips any backup that already has a verification row, it was never retried and nobody was told. It now raises the same "Backup verification failed" alert, with the error, as a failed check.
