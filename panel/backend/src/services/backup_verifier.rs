@@ -158,6 +158,19 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
     Ok(())
 }
 
+async fn notify_verification_failed(db: &PgPool, name: &str, message: &str) {
+    if let Ok(Some((user_id,))) = sqlx::query_as::<_, (Uuid,)>(
+        "SELECT id FROM users WHERE role = 'admin' LIMIT 1"
+    ).fetch_optional(db).await {
+        notifications::fire_alert(
+            db, user_id, None, None,
+            "backup_verification_failed", "", "warning",
+            &format!("Backup verification failed: {name}"),
+            message,
+        ).await;
+    }
+}
+
 async fn verify_one(
     db: &PgPool,
     agents: &AgentRegistry,
@@ -237,17 +250,10 @@ async fn verify_one(
             .execute(db).await;
 
             if !passed {
-                // Fire alert for failed verification
-                if let Ok(Some((user_id,))) = sqlx::query_as::<_, (Uuid,)>(
-                    "SELECT id FROM users WHERE role = 'admin' LIMIT 1"
-                ).fetch_optional(db).await {
-                    notifications::fire_alert(
-                        db, user_id, None, None,
-                        "backup_verification_failed", "", "warning",
-                        &format!("Backup verification failed: {name}"),
-                        &format!("The {backup_type} backup '{filename}' for {name} failed verification ({checks_passed}/{checks_run} checks passed)."),
-                    ).await;
-                }
+                notify_verification_failed(
+                    db, name,
+                    &format!("The {backup_type} backup '{filename}' for {name} failed verification ({checks_passed}/{checks_run} checks passed)."),
+                ).await;
             }
 
             tracing::info!("Verification {status}: {backup_type} backup {filename} for {name}");
@@ -259,6 +265,12 @@ async fn verify_one(
             ).bind(verif_id).bind(&err_msg).execute(db).await;
 
             tracing::error!("Verification failed for {backup_type} {filename}: {err_msg}");
+            // An errored run (agent timeout, restore refused) is recorded 'failed' and the
+            // backup is never re-picked, so it needs the same alert as a failed check.
+            notify_verification_failed(
+                db, name,
+                &format!("The {backup_type} backup '{filename}' for {name} could not be verified: {err_msg}"),
+            ).await;
         }
     }
 }

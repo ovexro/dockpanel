@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a backup verification that errored out raised no alert
+
+The scheduled verifier raised an alert only when a check failed. A run that errored (the agent timed out, was unreachable or refused the restore) was recorded as failed and logged, and because the verifier skips any backup that already has a verification row, it was never retried and nobody was told. It now raises the same "Backup verification failed" alert, with the error, as a failed check.
+
 ## [2.261.0]
 
 ### Fixed — a failed Git deploy left GitHub showing "pending" and told nobody
