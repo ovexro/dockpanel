@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed — a failed "enable SFTP" left a half-made account behind
 
 - When enabling per-site SFTP failed after the system account was created (the jail folder, the bind mount, the ownership change or the owner marker), the account, its group, the jail and the new owner of the site folder stayed, while the panel kept SFTP switched off. The next try took a new account number, so nothing ever cleaned the first one up, and the site's files belonged to an account its web server did not run as. The agent now undoes everything it made in that attempt and says so in the error. Proven on a Debian 13 VPS: the old agent left the account, group, jail and a re-owned folder; the new one left nothing, and a retry, then a disable, worked.
+- The panel side had the same gap: if saving the site row failed after the agent made the account, the account stayed with SFTP shown as off; if the web-server pool rebuild failed, SFTP was shown as on over a pool that could not write the files, and a retry only said "already enabled". The panel now undoes the account (and the pool, the row) in both cases and returns the original error. Checked by source pins only; the failure itself was not provoked on a live box.
 
 ### Fixed — a cron job the server would not schedule was saved and shown as enabled
 

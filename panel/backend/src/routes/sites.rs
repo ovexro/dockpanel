@@ -3903,6 +3903,51 @@ pub async fn purge_redis_cache(
     })))
 }
 
+/// Undo a half-finished `enable_sftp`: the agent already created the account
+/// and re-owned the folder, so a later failure must not leave an enabled OS
+/// account behind a site the panel calls "not enabled" (or a site whose files
+/// belong to an account its PHP pool does not run as). Best effort and in the
+/// same order as `disable_sftp`: pool back to the web user first (only when
+/// the rebuild was attempted), then the agent teardown, then the DB row.
+/// Failures are logged; the original error is what the caller returns.
+async fn undo_sftp_enable(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+    uid: i32,
+    gid: i32,
+    pool_touched: bool,
+) {
+    if pool_touched
+        && let Err(e) = agent.put(
+            &format!("/nginx/sites/{}", site.domain),
+            build_nginx_body(site),
+        ).await
+    {
+        tracing::warn!("SFTP enable undo: pool revert for {} failed: {e}", site.domain);
+    }
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+    )
+    .bind(site.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
+    if let Err(e) = agent.post(
+        &format!("/sftp/sites/{}/disable", site.domain),
+        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": others == 0 })),
+    ).await {
+        tracing::warn!("SFTP enable undo: agent teardown for {} failed: {e}", site.domain);
+    }
+    if let Err(e) = sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
+        .bind(site.id)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!("SFTP enable undo: db reset for {} failed: {e}", site.domain);
+    }
+}
+
 /// POST /api/sites/{id}/sftp/enable — Provision a per-site SFTP account.
 ///
 /// The one explicit, operator-triggered step that re-owns an existing site's
@@ -3949,13 +3994,16 @@ pub async fn enable_sftp(
         Some(serde_json::json!({ "uid": uid, "gid": gid })),
     ).await.map_err(|e| agent_error("SFTP enable", e))?;
 
-    sqlx::query("UPDATE sites SET sftp_enabled = true, sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3")
+    if let Err(e) = sqlx::query("UPDATE sites SET sftp_enabled = true, sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3")
         .bind(uid)
         .bind(gid)
         .bind(id)
         .execute(&state.db)
         .await
-        .map_err(|e| internal_error("enable sftp", e))?;
+    {
+        undo_sftp_enable(&state, &agent, &site, uid, gid, false).await;
+        return Err(internal_error("enable sftp", e));
+    }
 
     // Rebuild the vhost so the PHP-FPM pool picks up the new owner — mirrors
     // the redis toggle's own "rebuild the FULL vhost" step, for the same
@@ -3964,10 +4012,13 @@ pub async fn enable_sftp(
     updated_site.sftp_enabled = true;
     updated_site.sftp_uid = Some(uid);
     updated_site.sftp_gid = Some(gid);
-    agent.put(
+    if let Err(e) = agent.put(
         &format!("/nginx/sites/{}", site.domain),
         build_nginx_body(&updated_site),
-    ).await.map_err(|e| agent_error("SFTP nginx/pool rebuild", e))?;
+    ).await {
+        undo_sftp_enable(&state, &agent, &site, uid, gid, true).await;
+        return Err(agent_error("SFTP nginx/pool rebuild", e));
+    }
     resync_site_crons(&state.db, &agent, id, &site.domain).await;
 
     let ip = crate::routes::client_ip(&headers);

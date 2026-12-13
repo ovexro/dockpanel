@@ -378,6 +378,18 @@ case "$SVC_FLAT" in
 esac
 
 echo
+echo "── Y: a failed enable on the backend side undoes the agent's account ──"
+# The agent had already created the account when a later step failed: a failed
+# `UPDATE sites` left an enabled OS account behind sftp_enabled = false; a
+# failed pool rebuild left sftp_enabled = true over files its pool cannot write.
+must_contain "$BACKEND_FLAT" 'undo_sftp_enable(&state,&agent,&site,uid,gid,false).await' \
+  "a failed UPDATE sites after the agent enabled the account tears the account down"
+must_contain "$BACKEND_FLAT" 'undo_sftp_enable(&state,&agent,&site,uid,gid,true).await' \
+  "a failed pool rebuild reverts the pool, the account and the DB row"
+must_contain "$BACKEND_FLAT" 'fnundo_sftp_enable' \
+  "the shared undo helper exists"
+
+echo
 if [ "$FAIL" -eq 0 ]; then
   printf '\033[0;32mPASS %d  FAIL 0\033[0m\n' "$PASS"
 else
