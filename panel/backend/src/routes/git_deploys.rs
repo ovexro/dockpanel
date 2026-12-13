@@ -2729,6 +2729,7 @@ fn spawn_deploy_task(
                 }
 
                 tracing::error!("Git deploy clone failed: {deploy_name}: {e}");
+                report_deploy_failure(&db, &config, user_id, "unknown", effective_mode, &format!("Clone failed: {e}")).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -2763,6 +2764,7 @@ fn spawn_deploy_task(
                     Some(reason.clone()),
                 );
                 tracing::warn!("Git deploy {deploy_name}: compose refused: {reason}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &reason).await;
                 record_failed_history(
                     &db,
                     git_deploy_id,
@@ -2827,6 +2829,7 @@ fn spawn_deploy_task(
                 }
                 Err(e) => {
                     emit("compose", "Docker Compose deploy failed", "error", Some(format!("{e}")));
+                    report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Compose failed: {e}")).await;
                     emit("complete", "Deploy failed", "error", None);
                     let duration_ms = started.elapsed().as_millis() as i32;
                     if let Err(db_err) = sqlx::query("INSERT INTO git_deploy_history (git_deploy_id, commit_hash, commit_message, image_tag, status, output, triggered_by, duration_ms) VALUES ($1, $2, $3, '', 'failed', $4, $5, $6)")
@@ -2877,6 +2880,7 @@ fn spawn_deploy_task(
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
                 tracing::error!("Git deploy refused: {deploy_name}: {msg}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -2943,6 +2947,7 @@ fn spawn_deploy_task(
                     }
                     Err(e) => {
                         emit("detect", "No Dockerfile and auto-detect failed", "error", Some(format!("{e}")));
+                        report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Auto-detect failed: {e}")).await;
                         emit("complete", "Deploy failed", "error", None);
                         let duration_ms = started.elapsed().as_millis() as i32;
                         if let Err(db_err) = sqlx::query("INSERT INTO git_deploy_history (git_deploy_id, commit_hash, commit_message, image_tag, status, output, triggered_by, duration_ms) VALUES ($1, $2, $3, '', 'failed', $4, $5, $6)")
@@ -3016,6 +3021,7 @@ fn spawn_deploy_task(
                 }
 
                 tracing::error!("Git deploy build failed: {deploy_name}: {e}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Build failed: {e}")).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -3051,6 +3057,7 @@ fn spawn_deploy_task(
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
                 tracing::error!("Git deploy refused: {deploy_name}: {msg}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&deploy_id);
                 return;
@@ -3423,51 +3430,7 @@ fn spawn_deploy_task(
                     Some("git_deploy"), Some(&deploy_name), Some(&commit_hash), Some("failed"), None,
                 ).await;
 
-                // Panel notification
-                notifications::notify_panel(&db, Some(user_id), &format!("Deploy failed: {}", deploy_name), &format!("{e}"), "critical", "deploy", Some("/git-deploys")).await;
-
-                // GitHub commit status — failure
-                if let Some(ref gh_token) = config.github_token {
-                    if !gh_token.is_empty() && commit_hash != "unknown" {
-                        let token = gh_token.clone();
-                        let repo_url = config.repo_url.clone();
-                        let sha = commit_hash.clone();
-                        let target = config
-                            .domain
-                            .as_deref()
-                            .map(|d| deploy_url(d, effective_mode));
-                        tokio::spawn(async move {
-                            set_github_status(&token, &repo_url, &sha, "failure", target).await;
-                        });
-                    }
-                }
-
-                // Deploy failure notification
-                {
-                    let notify_db = db.clone();
-                    let notify_name = deploy_name.clone();
-                    let notify_commit = commit_hash.clone();
-                    let notify_user = user_id;
-                    let notify_err = format!("{e}");
-                    tokio::spawn(async move {
-                        if let Some(channels) = crate::services::notifications::get_user_channels(&notify_db, notify_user, None).await {
-                            let subject = format!("Deploy FAILED: {notify_name}");
-                            let message = format!("Git deploy '{notify_name}' failed (commit: {notify_commit}): {notify_err}");
-                            let html = format!(
-                                "<div style=\"font-family:sans-serif\"><h2 style=\"color:#ef4444\">Deploy Failed</h2>\
-                                 <p><strong>{notify_name}</strong> deployment failed.</p>\
-                                 <p>Commit: <code>{notify_commit}</code></p>\
-                                 <p>Error: {notify_err}</p>\
-                                 <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
-                                chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
-                                notify_name = crate::helpers::html_escape(&notify_name),
-                                notify_commit = crate::helpers::html_escape(&notify_commit),
-                                notify_err = crate::helpers::html_escape(&notify_err),
-                            );
-                            crate::services::notifications::send_notification(&notify_db, &channels, &subject, &message, &html, None).await;
-                        }
-                    });
-                }
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("{e}")).await;
             }
         }
 
@@ -3935,6 +3898,7 @@ pub async fn trigger_deploy_task(
         ),
         Err(e) => {
             tracing::error!("Scheduled deploy clone failed: {}: {e}", config.name);
+            report_deploy_failure(&db, &config, user_id, "unknown", effective_mode, &format!("Clone failed: {e}")).await;
             record_failed_history(&db, git_deploy_id, "unknown", "", &format!("Clone failed: {e}"), &triggered_by).await;
             if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                 .bind(git_deploy_id).execute(&db).await
@@ -3956,6 +3920,7 @@ pub async fn trigger_deploy_task(
                 compose_deploy_refusal(&db, &agent, config.server_id, config.user_id, yaml).await
             {
                 tracing::warn!("Git deploy {git_deploy_id}: compose refused: {reason}");
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &reason).await;
                 record_failed_history(
                     &db,
                     git_deploy_id,
@@ -4011,6 +3976,7 @@ pub async fn trigger_deploy_task(
                 }
                 Err(e) => {
                     tracing::error!("Compose deploy failed ({}): {}: {e}", triggered_by, config.name);
+                    report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Compose failed: {e}")).await;
                     record_failed_history(&db, git_deploy_id, &commit_hash, &commit_message, &format!("Compose failed: {e}"), &triggered_by).await;
                     if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                         .bind(git_deploy_id).execute(&db).await
@@ -4042,6 +4008,7 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
             tracing::error!("Scheduled deploy refused ({}): {}: {msg}", triggered_by, config.name);
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
             return;
         }
     }
@@ -4077,6 +4044,7 @@ pub async fn trigger_deploy_task(
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("Auto-detect failed ({}): {}: {e}", triggered_by, config.name);
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Auto-detect failed: {e}")).await;
                 record_failed_history(&db, git_deploy_id, &commit_hash, &commit_message, &format!("Auto-detect failed: {e}"), &triggered_by).await;
                 if let Err(db_err) = sqlx::query("UPDATE git_deploys SET status = 'failed', updated_at = NOW() WHERE id = $1")
                     .bind(git_deploy_id).execute(&db).await
@@ -4123,12 +4091,7 @@ pub async fn trigger_deploy_task(
                 {
                     tracing::warn!("Failed to update git deploy status: {db_err}");
                 }
-                if let Some(ref gh_token) = config.github_token {
-                    if !gh_token.is_empty() && commit_hash != "unknown" {
-                        set_github_status(gh_token, &config.repo_url, &commit_hash, "failure",
-                            config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
-                    }
-                }
+                report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Build failed: {e}")).await;
                 return;
             }
         }
@@ -4149,6 +4112,7 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
             tracing::error!("Scheduled deploy refused ({}): {}: {msg}", triggered_by, config.name);
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &msg).await;
             return;
         }
     }
@@ -4278,15 +4242,57 @@ pub async fn trigger_deploy_task(
                 tracing::warn!("Failed to update git deploy status: {db_err}");
             }
 
-            if let Some(ref gh_token) = config.github_token {
-                if !gh_token.is_empty() && commit_hash != "unknown" {
-                    set_github_status(gh_token, &config.repo_url, &commit_hash, "failure",
-                            config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
-                }
-            }
+            report_deploy_failure(&db, &config, user_id, &commit_hash, effective_mode, &format!("Deploy failed: {e}")).await;
 
             tracing::error!("Deploy failed ({}): {}: {e}", triggered_by, config.name);
         }
+    }
+}
+
+/// Everything a failed deploy owes the outside world, in one place.
+///
+/// Both deploy tasks post a GitHub `pending` status on `HEAD` when they start, but
+/// only the very last step (the container swap) ever cleared it, and only the manual
+/// path told the operator: a clone, compose, auto-detect or BUILD failure left the
+/// commit on "Deploying..." forever and raised no notification at all, on the one
+/// failure a push-to-deploy user sees most. Every failure path now ends here.
+/// When the clone itself failed there is no commit, so `HEAD` (where `pending` went)
+/// is the ref that gets cleared.
+async fn report_deploy_failure(
+    db: &sqlx::PgPool,
+    config: &GitDeploy,
+    user_id: Uuid,
+    commit_hash: &str,
+    effective_mode: &str,
+    err: &str,
+) {
+    if let Some(ref gh_token) = config.github_token {
+        if !gh_token.is_empty() {
+            let sha = if commit_hash.is_empty() || commit_hash == "unknown" { "HEAD" } else { commit_hash };
+            set_github_status(gh_token, &config.repo_url, sha, "failure",
+                config.domain.as_deref().map(|d| deploy_url(d, effective_mode))).await;
+        }
+    }
+
+    notifications::notify_panel(db, Some(user_id), &format!("Deploy failed: {}", config.name), err,
+        "critical", "deploy", Some("/git-deploys")).await;
+
+    if let Some(channels) = notifications::get_user_channels(db, user_id, None).await {
+        let name = &config.name;
+        let subject = format!("Deploy FAILED: {name}");
+        let message = format!("Git deploy '{name}' failed (commit: {commit_hash}): {err}");
+        let html = format!(
+            "<div style=\"font-family:sans-serif\"><h2 style=\"color:#ef4444\">Deploy Failed</h2>\
+             <p><strong>{}</strong> deployment failed.</p>\
+             <p>Commit: <code>{}</code></p>\
+             <p>Error: {}</p>\
+             <p style=\"color:#6b7280;font-size:14px\">Time: {}</p></div>",
+            crate::helpers::html_escape(name),
+            crate::helpers::html_escape(commit_hash),
+            crate::helpers::html_escape(err),
+            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+        );
+        notifications::send_notification(db, &channels, &subject, &message, &html, None).await;
     }
 }
 
