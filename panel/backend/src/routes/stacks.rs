@@ -550,20 +550,28 @@ pub async fn create(
     })?;
 
     // Deploy with stack_id label
-    let deploy_result = agent
-        .post(
-            "/apps/compose/deploy",
-            Some(serde_json::json!({
-                "yaml": body.yaml,
-                "stack_id": stack.id.to_string(),
-                "domain": domain,
-                "ssl_email": tls.deploy_email(),
-                "tls_mode": tls.mode,
-                "tls_certificate": tls.alias,
-            })),
-        )
-        .await
-        .map_err(|e| {
+    let deploy_result = match deploy_stack(
+        &agent,
+        serde_json::json!({
+            "yaml": body.yaml,
+            "stack_id": stack.id.to_string(),
+            "domain": domain,
+            "ssl_email": tls.deploy_email(),
+            "tls_mode": tls.mode,
+            "tls_certificate": tls.alias,
+        }),
+    )
+    .await
+    {
+        Some(Ok(r)) => r,
+        // The row STAYS. The agent pulls and starts the services in sequence and is
+        // still at it, so deleting the record now is what leaves its containers
+        // running with a stack label and nothing in the panel to manage them.
+        None => {
+            tracing::warn!("Stack {}: the deploy outlasted the panel's request timeout", stack.name);
+            return Err(stack_still_deploying());
+        }
+        Some(Err(e)) => {
             // Rollback DB record on deploy failure
             let db = state.db.clone();
             let stack_id = stack.id;
@@ -573,8 +581,9 @@ pub async fn create(
                     .execute(&db)
                     .await;
             });
-            agent_error("Stack deploy", e)
-        })?;
+            return Err(agent_error("Stack deploy", e));
+        }
+    };
 
     // A stack where nothing came up is not a stack. Leaving the row behind gave
     // the operator a Compose Stacks entry with no containers and a second one
@@ -638,6 +647,40 @@ pub async fn create(
             "deploy_result": deploy_result,
         })),
     ))
+}
+
+/// `POST /apps/compose/deploy`, waiting as long as a request-bound handler can.
+///
+/// The plain `post` gives up after 60s, but the agent pulls each service's image with
+/// up to 300s apiece, one after the other, so a first deploy of a real stack outlasts
+/// that routinely. The panel then answered "failed" (and `create` deleted the row)
+/// while the agent went on and brought the containers up. The wait is
+/// `DB_RESTORE_TIMEOUT_SECS`, the longest a handler awaiting the agent can stay under
+/// the server's own 300s `TimeoutLayer`; the inner budget is larger so the outer clock
+/// is the one that fires, which makes `None` unambiguous: we stopped watching, the
+/// agent did NOT report a failure.
+pub(crate) async fn deploy_stack(
+    agent: &AgentHandle,
+    body: serde_json::Value,
+) -> Option<Result<serde_json::Value, crate::services::agent::AgentError>> {
+    let budget = crate::services::agent::DB_RESTORE_TIMEOUT_SECS;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(budget),
+        agent.post_long("/apps/compose/deploy", Some(body), budget + 60),
+    )
+    .await
+    .ok()
+}
+
+/// The answer for a stack deploy the panel stopped waiting for. Not a failure, and
+/// worded so the operator does not run it again on top of a deploy still in flight.
+pub(crate) fn stack_still_deploying() -> ApiError {
+    err(
+        StatusCode::GATEWAY_TIMEOUT,
+        "The stack is still being deployed on the server (pulling images can take several \
+         minutes). It was NOT cancelled and nothing was rolled back: do not deploy it \
+         again. Check the stack in a few minutes.",
+    )
 }
 
 /// POST /api/stacks/{id}/start — Start all services in a stack.
@@ -1106,23 +1149,29 @@ pub async fn update(
     }
 
     // Deploy new containers with same stack_id
-    let deploy_result = agent
-        .post(
-            "/apps/compose/deploy",
-            Some(serde_json::json!({
-                "yaml": body.yaml,
-                "stack_id": id.to_string(),
-                "domain": domain,
-                "ssl_email": tls.deploy_email(),
-                "tls_mode": tls.mode,
-                "tls_certificate": tls.alias,
-            })),
-        )
-        .await;
+    let deploy_result = deploy_stack(
+        &agent,
+        serde_json::json!({
+            "yaml": body.yaml,
+            "stack_id": id.to_string(),
+            "domain": domain,
+            "ssl_email": tls.deploy_email(),
+            "tls_mode": tls.mode,
+            "tls_certificate": tls.alias,
+        }),
+    )
+    .await;
 
     let deploy_result = match deploy_result {
-        Ok(r) => r,
-        Err(e) => {
+        Some(Ok(r)) => r,
+        // No `restore_previous` here: it would redeploy the old definition on top of
+        // a deploy that is still running. The saved YAML is untouched, so a look at
+        // the stack in a few minutes shows which definition won.
+        None => {
+            tracing::warn!("Stack {id}: the redeploy outlasted the panel's request timeout");
+            return Err(stack_still_deploying());
+        }
+        Some(Err(e)) => {
             restore_previous(
                 &state.db,
                 stack_server_id,
@@ -1297,19 +1346,21 @@ async fn restore_previous(
             }
         }
     }
-    match agent
-        .post(
-            "/apps/compose/deploy",
-            Some(serde_json::json!({
-                "yaml": yaml,
-                "stack_id": id.to_string(),
-                "domain": domain,
-                "ssl_email": if tls_mode == "acme" { ssl_email } else { None },
-                "tls_mode": tls_mode,
-                "tls_certificate": tls_certificate,
-            })),
-        )
-        .await
+    match deploy_stack(
+        agent,
+        serde_json::json!({
+            "yaml": yaml,
+            "stack_id": id.to_string(),
+            "domain": domain,
+            "ssl_email": if tls_mode == "acme" { ssl_email } else { None },
+            "tls_mode": tls_mode,
+            "tls_certificate": tls_certificate,
+        }),
+    )
+    .await
+    .unwrap_or_else(|| Err(crate::services::agent::AgentError::Request(
+        "the redeploy outlasted the panel's wait; the agent may still be finishing it".into(),
+    )))
     {
         Ok(_) => tracing::info!("Stack {id}: restored the previous definition after a failed update"),
         Err(e) => tracing::error!(

@@ -2161,10 +2161,12 @@ pub async fn compose_deploy(
             .await?;
     }
 
-    let result = agent
-        .post("/apps/compose/deploy", Some(serde_json::json!({ "yaml": yaml })))
-        .await
-        .map_err(|e| agent_error("Docker deploy", e))?;
+    // Same wait as a stack's deploy: the agent pulls image after image (300s each) and
+    // the plain 60s `post` reported a failure for a deploy that went on to succeed.
+    let result = match super::stacks::deploy_stack(&agent, serde_json::json!({ "yaml": yaml })).await {
+        Some(r) => r.map_err(|e| agent_error("Docker deploy", e))?,
+        None => return Err(super::stacks::stack_still_deploying()),
+    };
 
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "app.compose_deploy",
