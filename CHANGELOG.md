@@ -18,6 +18,10 @@ Static and PHP sites are served from `public/`. The non-atomic deploy already sa
 
 Removing a redirect rewrote its rule file, ran `nginx -t` and, when the test failed, said nothing: the panel showed the redirect as gone while nginx kept serving it (it never reloaded), and the rejected file stayed on disk for every later test. The rule file is now put back and the removal is an error that says the redirect was kept, as removing a password protection already does.
 
+### Fixed — the WebP and AVIF buttons could never install a missing encoder
+
+On a server without `cwebp` or `avifenc` the Site page's image optimisation tried `apt-get install` from inside the agent's sandbox (read-only system directories), which failed every time with "Read-only file system" and answered "not available. Install 'webp' package". It now installs through the same package helper every other installer uses (outside the sandbox, under the package lock, with the RHEL names `libwebp-tools` and `libavif-tools`), and a failed install says why. The RHEL package names are not checked on a real RHEL box yet.
+
 ## [2.265.1]
 
 ### Fixed — password protection of the whole site (path `/`) broke the nginx configuration

@@ -2904,24 +2904,21 @@ async fn optimize_images(
     ).await.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false);
 
     if !has_tool {
-        // Try to install
+        // The agent runs under ProtectSystem=strict, so `apt-get` from here dies
+        // with "Read-only file system" on /var/cache/apt. `pkg::install` is the
+        // one path that leaves the sandbox, takes the package lock and knows the
+        // RHEL names (`libwebp-tools`, `libavif-tools`).
         let pkg = match format {
             "avif" => "libavif-bin",
             _ => "webp",
         };
-        let install = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            safe_command("sh")
-                .args(["-c", &format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}")])
-                .output()
-        ).await;
-
-        if install.ok().and_then(|r| r.ok()).map(|o| o.status.success()).unwrap_or(false) {
-            tracing::info!("Installed {pkg} for image optimization");
-        } else {
-            return Err((StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({
-                "error": format!("{tool} not available. Install '{pkg}' package.")
-            }))));
+        match crate::services::pkg::install(&[pkg]).await {
+            Ok(()) => tracing::info!("Installed {pkg} for image optimization"),
+            Err(e) => {
+                return Err((StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({
+                    "error": format!("{tool} not available and installing '{pkg}' failed: {e}")
+                }))));
+            }
         }
     }
 

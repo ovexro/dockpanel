@@ -149,6 +149,9 @@ fn rpm_name(debian: &str) -> &str {
         "dovecot-imapd" | "dovecot-pop3d" | "dovecot-lmtpd" => "dovecot",
         // Debian's periodic-upgrade package; dnf's equivalent timer service.
         "unattended-upgrades" => "dnf-automatic",
+        // The WebP / AVIF encoders (`cwebp`, `avifenc`) used by image optimisation.
+        "webp" => "libwebp-tools",
+        "libavif-bin" => "libavif-tools",
         // The nginx ModSecurity connector, not the bare library. Debian splits
         // the library from the nginx module and needs both; the RHEL family
         // ships one package that pulls the library in as a dependency, so all
@@ -1514,6 +1517,8 @@ mod tests {
         assert_eq!(rpm_name("dovecot-lmtpd"), "dovecot");
         assert_eq!(rpm_name("unattended-upgrades"), "dnf-automatic");
         assert_eq!(rpm_name("libmodsecurity3t64"), "nginx-mod-modsecurity");
+        assert_eq!(rpm_name("webp"), "libwebp-tools");
+        assert_eq!(rpm_name("libavif-bin"), "libavif-tools");
     }
 
     #[test]
