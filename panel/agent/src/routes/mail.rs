@@ -285,7 +285,13 @@ async fn mail_install() -> Result<Json<serde_json::Value>, ApiErr> {
             &format!("Failed to create {VMAIL_DIR} — mail cannot be stored"),
         ));
     }
-    let _ = safe_command_unsandboxed("chown", &[]).args(["-R", "vmail:vmail", VMAIL_DIR]).output().await;
+    let chown_vmail = safe_command_unsandboxed("chown", &[]).args(["-R", "vmail:vmail", VMAIL_DIR]).output().await;
+    if !chown_vmail.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to hand {VMAIL_DIR} to the vmail account — mail cannot be stored"),
+        ));
+    }
     label_vmail_for_selinux().await;
 
     // 3. Create config directories
@@ -550,8 +556,8 @@ service auth {{
         write_dovecot_users("").await
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write dovecot users: {e}")))?;
     }
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_MAILBOX).output().await;
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_ALIAS).output().await;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_ALIAS]).await?;
 
     // 7a. Arm sender-identity enforcement, so a box is protected from its first
     // mailbox rather than from its first mailbox CHANGE. Deliberately not part
@@ -1253,8 +1259,8 @@ async fn sync_config(
     ensure_sender_login_enforcement(&build_sender_login_map(&body)).await;
 
     // 6. Run postmap to rebuild hash tables
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_MAILBOX).output().await;
-    let _ = safe_command("postmap").arg(POSTFIX_VIRTUAL_ALIAS).output().await;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?;
+    run_checked("postmap", &[POSTFIX_VIRTUAL_ALIAS]).await?;
 
     // 7. Reload Postfix and Dovecot
     for service in &["postfix", "dovecot"] {
@@ -1276,7 +1282,7 @@ async fn sync_config(
             if let Err(e) = tokio::fs::create_dir_all(&maildir).await {
                 tracing::warn!("Failed to create maildir {maildir}: {e}");
             }
-            let _ = safe_command("chown").args(["-R", "vmail:vmail", &maildir]).output().await;
+            run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?;
         }
     }
 
@@ -2234,7 +2240,13 @@ async fn mailbox_backup(Json(body): Json<MailboxBackupRequest>) -> Result<Json<s
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&backup_file, std::fs::Permissions::from_mode(0o600)).await;
+        if let Err(e) = tokio::fs::set_permissions(&backup_file, std::fs::Permissions::from_mode(0o600)).await {
+            let _ = tokio::fs::remove_file(&backup_file).await;
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Backup failed: could not restrict the archive to 0600: {e}"),
+            ));
+        }
     }
 
     // Get file size
@@ -2285,7 +2297,7 @@ async fn mailbox_restore(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     }
 
     // Fix permissions
-    let _ = safe_command("chown").args(["-R", "vmail:vmail", &format!("{maildir}/{user}")]).output().await;
+    run_checked("chown", &["-R", "vmail:vmail", &format!("{maildir}/{user}")]).await?;
 
     tracing::info!("Mailbox restored: {email} from {backup_file}");
     Ok(ok(&format!("Mailbox {email} restored")))
@@ -2662,7 +2674,17 @@ async fn write_dovecot_users(content: &str) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    let _ = safe_command("chown").args(["root:dovecot", &tmp_path]).output().await;
+    let chown = safe_command("chown").args(["root:dovecot", &tmp_path]).output().await;
+    match chown {
+        Ok(o) if o.status.success() => {}
+        other => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(match other {
+                Ok(o) => format!("chown root:dovecot failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => format!("chown could not run: {e}"),
+            });
+        }
+    }
     tokio::fs::rename(&tmp_path, DOVECOT_USERS).await.map_err(|e| e.to_string())?;
     Ok(())
 }

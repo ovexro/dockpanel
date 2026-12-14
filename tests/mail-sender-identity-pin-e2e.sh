@@ -253,19 +253,15 @@ else
   bad "the postmap result is not checked — the restriction can be armed against a map Postfix cannot open"
 fi
 
-# The four pre-existing postmap calls deliberately discard their status; the new
-# one must not be allowed to join them. Count the discarding form so a future
-# edit that relaxes this arm's subject is visible.
-# FOUR legacy call sites discard their status — install x2 (the two virtual
-# maps) and sync x2 (the same pair); the relay's sasl_passwd now checks it. The sender-login
-# map must never join them, so pin the number rather than the absence: a sixth
-# discarding call is either this map losing its check or a new map arriving
-# without one, and both deserve a red.
+# Every postmap call now checks its status: install x2 and sync x2 (the two
+# virtual maps), the relay's sasl_passwd, and the sender-login map. Pin ZERO
+# status-discarding calls, so a new map cannot arrive without a check, and the
+# sender-login map cannot lose its own.
 discarded=$(occurrences "$AGENT_PROD" 'let _ = safe_command("postmap")')
-if [ "$discarded" -eq 4 ]; then
-  ok "exactly the four legacy postmap calls discard their status ($discarded)"
+if [ "$discarded" -eq 0 ]; then
+  ok "no postmap call discards its status"
 else
-  bad "expected 4 status-discarding postmap calls, found $discarded — the sender-login map may have become one of them"
+  bad "found $discarded status-discarding postmap call(s): a map change can be reported as done while Postfix cannot read it"
 fi
 
 # The early return is the fail-safe. Without it a failed hash still arms the key.

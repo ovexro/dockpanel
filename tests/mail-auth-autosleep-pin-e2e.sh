@@ -55,8 +55,7 @@ has  "the group is handed to dovecot" \
 # Ownership is set on the temp file, so the real path is never momentarily
 # published with permissions that lock auth out.
 if awk '/async fn write_dovecot_users/,/^}/' "$MAIL" \
-   | grep -n 'root:dovecot\|rename' | head -2 | paste -sd' ' - \
-   | grep -c 'root:dovecot.*rename' >/dev/null; then
+   | awk '/safe_command\("chown"\)/ && !c {c=NR} /tokio::fs::rename/ && !r {r=NR} END {exit !(c && r && c<r)}'; then
   ok "ownership is set BEFORE the atomic rename"
 else
   bad "ownership is set BEFORE the atomic rename"

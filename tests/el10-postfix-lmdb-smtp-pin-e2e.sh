@@ -336,6 +336,15 @@ else
   bad "DKIM key / maildir ownership failures are discarded again"
 fi
 
+if has "$MAIL_CODE" 'run_checked("postmap", &[POSTFIX_VIRTUAL_MAILBOX]).await?' \
+   && has "$MAIL_CODE" 'run_checked("chown", &["-R", "vmail:vmail", &format!("{maildir}/{user}")]).await?' \
+   && has "$MAIL_CODE" 'chown root:dovecot failed' \
+   && has "$MAIL_CODE" 'could not restrict the archive to 0600'; then
+  ok "virtual-map postmap, restore ownership, dovecot users and the 0600 backup archive fail the request when they fail"
+else
+  bad "a virtual-map postmap / restore chown / dovecot users chown / backup chmod failure is discarded again"
+fi
+
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
