@@ -22,9 +22,10 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31m✗\033[0m %s\n' "$1"; }
 MAIN=panel/agent/src/main.rs
 TRA=panel/agent/src/services/traefik.rs
 SSL=panel/agent/src/services/ssl.rs
-for f in "$MAIN" "$TRA" "$SSL"; do [ -f "$f" ] || { bad "MISSING SUBJECT FILE: $f"; printf 'PASS %d  FAIL %d\n' "$PASS" "$FAIL"; exit 1; }; done
+DBB=panel/agent/src/services/database_backup.rs
+for f in "$MAIN" "$TRA" "$SSL" "$DBB"; do [ -f "$f" ] || { bad "MISSING SUBJECT FILE: $f"; printf 'PASS %d  FAIL %d\n' "$PASS" "$FAIL"; exit 1; }; done
 flat() { sed 's://.*$::' "$1" | tr -d ' \t\n'; }
-MF=$(flat "$MAIN"); TF=$(flat "$TRA"); SF=$(flat "$SSL")
+MF=$(flat "$MAIN"); TF=$(flat "$TRA"); SF=$(flat "$SSL"); DF=$(flat "$DBB")
 
 chk() { # <flat> <needle> <want: has|hasnt> <label>
   case "$1" in
@@ -54,6 +55,14 @@ chk "$SF" 'Failedtorestrictkeyfiletoowner' has "a key file that cannot be made o
 chk "$SF" 'tokio::fs::write(&config_path,&fallback).await.ok()' hasnt "the rollback write result is not discarded"
 chk "$SF" 'nginx::reload().await.ok()' hasnt "the rollback reload result is not discarded"
 chk "$SF" 'theinvalidSSLconfigisstillondisk' has "a rollback that could not be written says the invalid config is still live"
+
+echo
+echo "§4 database_backup.rs (dump files)"
+chk "$DF" 'fncreate_dump_dir' has "one helper creates the dump directory"
+chk "$DF" 'Cannotrestrictthebackupdirectorytoroot' has "a dump directory that cannot be made root-only means no dump is taken"
+chk "$DF" 'std::fs::create_dir_all(&dest_dir)' hasnt "no dump directory is created without the chmod"
+chk "$DF" '.mode(0o600)' has "dump files are created 0600, not readable at the umask"
+chk "$DF" 'File::create(&filepath' hasnt "no dump file is opened with plain File::create"
 
 echo
 printf 'PASS %d  FAIL %d\n' "$PASS" "$FAIL"

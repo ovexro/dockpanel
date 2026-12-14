@@ -6,6 +6,26 @@ use super::backups::{BackupInfo, compute_file_sha256};
 
 const BACKUP_DIR: &str = "/var/backups/dockpanel/databases";
 
+/// Create a database's dump directory root-only. A dump is the whole database, and
+/// the directory was created at the umask with no chmod, so its protection rested on
+/// a parent directory that only `setup.sh` locks down. A chmod that fails is an
+/// error: no dump is taken into a directory that stays open.
+fn create_dump_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Cannot restrict the backup directory to root: {e}"))
+}
+
+/// Open a dump file owner-only FROM CREATION, so the data is never readable at the
+/// umask while it streams in.
+fn dump_open_options() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true).mode(0o600);
+    o
+}
+
 /// Validate backup filename (prevent path traversal).
 fn is_safe_filename(name: &str) -> bool {
     !name.is_empty()
@@ -178,8 +198,7 @@ pub async fn dump_mysql(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.sql.gz");
@@ -225,7 +244,7 @@ pub async fn dump_mysql(
     let write_handle = tokio::spawn(async move {
         
         let mut reader = gzip_stdout;
-        let mut file = tokio::fs::File::create(&filepath_clone).await?;
+        let mut file = tokio::fs::OpenOptions::from(dump_open_options()).open(&filepath_clone).await?;
         tokio::io::copy(&mut reader, &mut file).await?;
         file.flush().await?;
         Ok::<_, std::io::Error>(())
@@ -298,8 +317,7 @@ pub async fn dump_postgres(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.sql.gz");
@@ -344,7 +362,7 @@ pub async fn dump_postgres(
     let filepath_clone = filepath.clone();
     let write_handle = tokio::spawn(async move {
         let mut reader = gzip_stdout;
-        let mut file = tokio::fs::File::create(&filepath_clone).await?;
+        let mut file = tokio::fs::OpenOptions::from(dump_open_options()).open(&filepath_clone).await?;
         tokio::io::copy(&mut reader, &mut file).await?;
         file.flush().await?;
         Ok::<_, std::io::Error>(())
@@ -412,8 +430,7 @@ pub async fn dump_mongo(
     }
 
     let dest_dir = backup_dir(db_name);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    create_dump_dir(&dest_dir)?;
 
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("{db_name}-{timestamp}.archive.gz");
@@ -428,7 +445,7 @@ pub async fn dump_mongo(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         async {
-            let file = std::fs::File::create(&filepath)
+            let file = dump_open_options().open(&filepath)
                 .map_err(|e| format!("Failed to create dump file: {e}"))?;
             let child = safe_command("docker")
                 .args([
