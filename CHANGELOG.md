@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — password protection of the whole site (path `/`) broke the nginx configuration
+
+Protecting `/`, which is what the Site page does by default, wrote a second `location /` next to the one the site already has. nginx rejected it ("duplicate location"), the request failed with "Nginx config test failed", and the rejected rule stayed on disk, so every later nginx test and reload on the server failed with it. The whole-site rule is now written at server level, leaves the Let's Encrypt challenge path open so certificate issuance and renewal keep working, and keeps the site's own denies for `.env` and `.php` in force. A rule nginx rejects is now reverted, and removing a protection answers with an error, and keeps the rule, when nginx rejects the result instead of answering ok. Found by running the release on a real server.
+
 ## [2.265.0]
 
 ### Fixed — the agent token could be readable at first start, and a failed permission change went unreported

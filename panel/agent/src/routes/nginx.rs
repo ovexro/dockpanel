@@ -1419,6 +1419,52 @@ struct PasswordProtectRequest {
 }
 
 /// POST /nginx/password-protect — Enable basic auth on a path.
+/// Marker line that opens the whole-site (`/`) password rule in an auth file.
+const ROOT_AUTH_MARKER: &str = "# dockpanel-root-auth";
+
+/// The rule that protects the whole site. It is written at SERVER level, not as
+/// `location / {}`: the vhost already has a `location /`, so a second one makes
+/// `nginx -t` fail with a duplicate-location error, and a `location ^~ /` would
+/// win over the vhost's own regex denies (`.env`, `.php`) and publish them after
+/// login. `auth_basic` at server level is inherited by every location. The ACME
+/// challenge path stays open, or certificate issuance and renewal would get a 401:
+/// `auth_basic` takes a variable, and the value `off` cancels it for that URI.
+fn root_auth_block(htpasswd_file: &str) -> String {
+    format!(
+        "{ROOT_AUTH_MARKER}\nset $dp_auth_realm \"Restricted\";\n\
+         if ($uri ~ ^/\\.well-known/acme-challenge/) {{ set $dp_auth_realm off; }}\n\
+         auth_basic $dp_auth_realm;\nauth_basic_user_file {htpasswd_file};\n"
+    )
+}
+
+/// Drop the whole-site rule from an auth file, keeping every `location` rule.
+fn strip_root_auth(content: &str) -> String {
+    let mut out = String::new();
+    let mut in_rule = false;
+    for line in content.lines() {
+        if line.trim() == ROOT_AUTH_MARKER {
+            in_rule = true;
+            continue;
+        }
+        if in_rule {
+            if line.starts_with("set $dp_auth_realm")
+                || line.starts_with("if ($uri ~ ^/")
+                || line.starts_with("auth_basic ")
+            {
+                continue;
+            }
+            if line.starts_with("auth_basic_user_file ") {
+                in_rule = false;
+                continue;
+            }
+            in_rule = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 async fn password_protect(
     Json(body): Json<PasswordProtectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
@@ -1468,14 +1514,24 @@ async fn password_protect(
     if !path.starts_with('/') || path.contains(|c: char| c.is_whitespace() || c == ';' || c == '{' || c == '}' || c == '\n' || c == '\r') {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid path format"));
     }
-    let auth_block = format!(
-        "location {} {{\n    auth_basic \"Restricted\";\n    auth_basic_user_file {};\n    try_files $uri $uri/ =404;\n}}\n",
-        path, htpasswd_file
-    );
+    let root = path == "/";
+    let auth_block = if root {
+        root_auth_block(&htpasswd_file)
+    } else {
+        format!(
+            "location {} {{\n    auth_basic \"Restricted\";\n    auth_basic_user_file {};\n    try_files $uri $uri/ =404;\n}}\n",
+            path, htpasswd_file
+        )
+    };
 
     // Check if auth block for this path already exists
     let existing_auth = std::fs::read_to_string(&auth_file).unwrap_or_default();
-    if !existing_auth.contains(&format!("location {} ", path)) {
+    let already = if root {
+        existing_auth.contains(ROOT_AUTH_MARKER)
+    } else {
+        existing_auth.contains(&format!("location {} ", path))
+    };
+    if !already {
         // Password protection that was not written is a site left open: say so.
         std::fs::write(&auth_file, format!("{existing_auth}{auth_block}")).map_err(|e| {
             api_err(
@@ -1519,9 +1575,18 @@ async fn password_protect(
             }
         }
         _ => {
+            // Rollback: a rule nginx rejects must not stay on disk, or every later
+            // test and reload on this box fails with it.
+            if let Err(e) = std::fs::write(&auth_file, &existing_auth) {
+                tracing::error!("Could not restore {auth_file} after a rejected config: {e}");
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Nginx config test failed and the rule could not be reverted ({e}); nginx will keep failing until {auth_file} is fixed"),
+                ));
+            }
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
-                "Nginx config test failed",
+                "Nginx config test failed — password protection reverted",
             ));
         }
     }
@@ -1545,17 +1610,22 @@ async fn list_protected(Path(domain): Path<String>) -> Result<Json<serde_json::V
     let htpasswd_file = format!("/etc/nginx/htpasswd/{domain}");
     let users_content = std::fs::read_to_string(&htpasswd_file).unwrap_or_default();
 
-    let paths: Vec<String> = content
-        .lines()
-        .filter(|l| l.contains("location "))
-        .filter_map(|l| {
-            l.split("location ")
-                .nth(1)?
-                .split(' ')
-                .next()
-                .map(|s| s.to_string())
-        })
-        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    if content.contains(ROOT_AUTH_MARKER) {
+        paths.push("/".to_string());
+    }
+    paths.extend(
+        content
+            .lines()
+            .filter(|l| l.contains("location "))
+            .filter_map(|l| {
+                l.split("location ")
+                    .nth(1)?
+                    .split(' ')
+                    .next()
+                    .map(|s| s.to_string())
+            }),
+    );
 
     let users: Vec<String> = users_content
         .lines()
@@ -1581,12 +1651,13 @@ async fn remove_protection(
     let auth_file = format!("/etc/nginx/auth/{domain}.conf");
     let content = std::fs::read_to_string(&auth_file).unwrap_or_default();
 
-    // Remove the location block for this path
+    // Remove the rule for this path
+    let source = if path == "/" { strip_root_auth(&content) } else { content.clone() };
     let mut cleaned = String::new();
     let mut skip = false;
     let mut brace_count: i32 = 0;
-    for line in content.lines() {
-        if line.contains(&format!("location {} ", path)) || line.contains(&format!("location {path} ")) {
+    for line in source.lines() {
+        if path != "/" && (line.contains(&format!("location {} ", path)) || line.contains(&format!("location {path} "))) {
             skip = true;
             brace_count = 0;
         }
@@ -1618,7 +1689,17 @@ async fn remove_protection(
                 ));
             }
         }
-        _ => {}
+        _ => {
+            // Answering ok here would tell the user the site is open while nginx
+            // still enforces the old rule (it never reloaded). Put the rule back.
+            if let Err(e) = std::fs::write(&auth_file, &content) {
+                tracing::error!("Could not restore {auth_file} after a rejected config: {e}");
+            }
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Nginx config test failed — the password protection was kept",
+            ));
+        }
     }
 
     tracing::info!("Password protection removed from {domain} path {path}");
@@ -3220,5 +3301,35 @@ mod alias_tests {
                     "~x.example.com", ".example.com", "b.example.com;", "a b.example.com"] {
             assert!(!ok(bad), "accepted {bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod root_auth_tests {
+    use super::{root_auth_block, strip_root_auth, ROOT_AUTH_MARKER};
+
+    #[test]
+    fn the_whole_site_rule_is_server_level_not_a_second_location() {
+        let b = root_auth_block("/etc/nginx/htpasswd/a.example");
+        assert!(b.starts_with(ROOT_AUTH_MARKER));
+        assert!(b.contains("auth_basic $dp_auth_realm;"));
+        assert!(b.contains("auth_basic_user_file /etc/nginx/htpasswd/a.example;"));
+        // The vhost owns `location /`; a second one is a duplicate-location error.
+        assert!(!b.contains("location"), "{b}");
+    }
+
+    #[test]
+    fn the_acme_challenge_stays_open() {
+        let b = root_auth_block("/x");
+        assert!(b.contains(r"if ($uri ~ ^/\.well-known/acme-challenge/) { set $dp_auth_realm off; }"), "{b}");
+    }
+
+    #[test]
+    fn stripping_the_whole_site_rule_keeps_location_rules() {
+        let loc = "location /admin {\n    auth_basic \"Restricted\";\n    auth_basic_user_file /x;\n}\n";
+        let content = format!("{}{}", root_auth_block("/x"), loc);
+        assert_eq!(strip_root_auth(&content), loc);
+        assert_eq!(strip_root_auth(&root_auth_block("/x")), "");
+        assert_eq!(strip_root_auth(loc), loc);
     }
 }
