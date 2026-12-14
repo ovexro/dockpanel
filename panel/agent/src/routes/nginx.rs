@@ -1399,7 +1399,18 @@ async fn remove_redirect(
                 ));
             }
         }
-        _ => {}
+        _ => {
+            // Answering ok here would tell the user the redirect is gone while
+            // nginx still serves it (it never reloaded), and the rejected file
+            // would break every later test. Put the rule back.
+            if let Err(e) = std::fs::write(&redirects_file, &content) {
+                tracing::error!("Could not restore {redirects_file} after a rejected config: {e}");
+            }
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Nginx config test failed — the redirect was kept",
+            ));
+        }
     }
 
     tracing::info!("Redirect removed: {source} from {domain}");

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — removing a redirect that nginx rejected answered ok
+
+Removing a redirect rewrote its rule file, ran `nginx -t` and, when the test failed, said nothing: the panel showed the redirect as gone while nginx kept serving it (it never reloaded), and the rejected file stayed on disk for every later test. The rule file is now put back and the removal is an error that says the redirect was kept, as removing a password protection already does.
+
 ## [2.265.1]
 
 ### Fixed — password protection of the whole site (path `/`) broke the nginx configuration
