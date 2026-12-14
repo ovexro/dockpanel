@@ -313,5 +313,22 @@ else
 fi
 
 echo
+echo "── relay_configure keeps its promise ──"
+# The relay password was written 0644 and chmod'ed afterwards with the result
+# discarded; postmap and the reload were discarded too, so a relay Postfix could
+# not authenticate against was reported as configured.
+if has "$MAIL_CODE" 'write_secret_file_atomic("/etc/postfix/sasl_passwd"' \
+   && has "$MAIL_CODE" '.mode(0o600)'; then
+  ok "sasl_passwd is created 0600 from the start, never world-readable"
+else
+  bad "sasl_passwd is not written through the 0600 helper"
+fi
+if has "$MAIL_CODE" 'postmap sasl_passwd failed' && has "$MAIL_CODE" 'postfix did not reload'; then
+  ok "relay_configure fails when postmap or the postfix reload fails"
+else
+  bad "relay_configure ignores a failed postmap or reload"
+fi
+
+echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

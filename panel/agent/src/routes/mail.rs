@@ -1928,12 +1928,23 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
 
     // Write SASL password file
     let sasl_content = format!("[{}]:{} {}:{}\n", body.host, body.port, body.username, body.password);
-    write_file_atomic("/etc/postfix/sasl_passwd", &sasl_content).await
+    write_secret_file_atomic("/etc/postfix/sasl_passwd", &sasl_content).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write sasl_passwd: {e}")))?;
 
-    // Set permissions
-    let _ = safe_command("chmod").args(["600", "/etc/postfix/sasl_passwd"]).output().await;
-    let _ = safe_command("postmap").arg("/etc/postfix/sasl_passwd").output().await;
+    // Postfix reads the hashed map, not the text file: without it every relayed
+    // message fails to authenticate while the panel says the relay is set up.
+    match safe_command("postmap").arg("/etc/postfix/sasl_passwd").output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("postmap sasl_passwd failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        Err(e) => {
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("postmap could not run: {e}")));
+        }
+    }
 
     // Update Postfix main.cf
     let main_cf = tokio::fs::read_to_string("/etc/postfix/main.cf").await.unwrap_or_default();
@@ -1953,7 +1964,18 @@ async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_jso
     write_file_atomic("/etc/postfix/main.cf", &format!("{cleaned}{relay_config}")).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Config write failed: {e}")))?;
 
-    let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
+    match safe_command("systemctl").args(["reload", "postfix"]).output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Relay written but postfix did not reload: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        Err(e) => {
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Relay written but postfix reload could not run: {e}")));
+        }
+    }
 
     tracing::info!("SMTP relay configured: [{}]:{}", body.host, body.port);
     Ok(ok("SMTP relay configured"))
@@ -2562,6 +2584,28 @@ async fn tls_enforce(Json(body): Json<serde_json::Value>) -> Result<Json<serde_j
 }
 
 // ── Helper ──────────────────────────────────────────────────────────────
+
+/// Like [`write_file_atomic`] for a file that holds a secret: the temporary file
+/// is created 0600, so the content is never readable by anyone else, not even
+/// for the moment between a plain write and a later chmod.
+async fn write_secret_file_atomic(path: &str, content: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::AsyncWriteExt;
+    let tmp_path = format!("{path}.tmp");
+    let _ = tokio::fs::remove_file(&tmp_path).await; // a stale file keeps its old mode
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).await.map_err(|e| e.to_string())?;
+    f.flush().await.map_err(|e| e.to_string())?;
+    drop(f);
+    tokio::fs::rename(&tmp_path, path).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 async fn write_file_atomic(path: &str, content: &str) -> Result<(), String> {
     let tmp_path = format!("{path}.tmp");

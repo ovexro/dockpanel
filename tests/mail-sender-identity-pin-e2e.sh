@@ -256,16 +256,16 @@ fi
 # The four pre-existing postmap calls deliberately discard their status; the new
 # one must not be allowed to join them. Count the discarding form so a future
 # edit that relaxes this arm's subject is visible.
-# FIVE legacy call sites discard their status — install x2 (the two virtual
-# maps), sync x2 (the same pair), and the relay's sasl_passwd. The sender-login
+# FOUR legacy call sites discard their status — install x2 (the two virtual
+# maps) and sync x2 (the same pair); the relay's sasl_passwd now checks it. The sender-login
 # map must never join them, so pin the number rather than the absence: a sixth
 # discarding call is either this map losing its check or a new map arriving
 # without one, and both deserve a red.
 discarded=$(occurrences "$AGENT_PROD" 'let _ = safe_command("postmap")')
-if [ "$discarded" -eq 5 ]; then
-  ok "exactly the five legacy postmap calls discard their status ($discarded)"
+if [ "$discarded" -eq 4 ]; then
+  ok "exactly the four legacy postmap calls discard their status ($discarded)"
 else
-  bad "expected 5 status-discarding postmap calls, found $discarded — the sender-login map may have become one of them"
+  bad "expected 4 status-discarding postmap calls, found $discarded — the sender-login map may have become one of them"
 fi
 
 # The early return is the fail-safe. Without it a failed hash still arms the key.
