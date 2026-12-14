@@ -425,8 +425,19 @@ pub fn hand_tree_except_git(dir: &str) {
     }
     if has_git {
         let git = dir.join(".git").to_string_lossy().into_owned();
-        let _ = crate::safe_cmd::safe_command_sync("chown").args(["-R", "root:root", &git]).output();
-        let _ = crate::safe_cmd::safe_command_sync("chmod").args(["-R", "go-rwx", &git]).output();
+        // The function returns (), so a failure here cannot reach the caller;
+        // it must at least be visible: a `.git` still owned by the web user lets
+        // that user plant hooks that root's git would run.
+        for (cmd, args) in [("chown", ["-R", "root:root"]), ("chmod", ["-R", "go-rwx"])] {
+            match crate::safe_cmd::safe_command_sync(cmd).args(args).arg(&git).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => tracing::warn!(
+                    "{cmd} on {git} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => tracing::warn!("Could not run {cmd} on {git}: {e}"),
+            }
+        }
     }
 }
 

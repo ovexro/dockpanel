@@ -345,6 +345,15 @@ else
   bad "a virtual-map postmap / restore chown / dovecot users chown / backup chmod failure is discarded again"
 fi
 
+NGINX_RS=panel/agent/src/routes/nginx.rs
+if [ "$(grep -c 'chown_cache_dir(&cache_dir)' "$NGINX_RS")" -eq 2 ] \
+   && ! grep -q 'let _ = safe_command_sync("chown")' "$NGINX_RS" \
+   && grep -q 'fn chown_cache_dir' "$NGINX_RS"; then
+  ok "a FastCGI cache directory nginx cannot write fails the request (apply and purge) instead of reporting a working cache"
+else
+  bad "the FastCGI cache directory chown is discarded again"
+fi
+
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

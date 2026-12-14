@@ -292,11 +292,12 @@ async fn put_site(
             ));
         }
         // Ensure nginx can write to it
-        let (u, g) = crate::services::host_env::nginx_owner();
-        let owner = format!("{u}:{g}");
-        let _ = safe_command_sync("chown")
-            .args([&owner, &cache_dir])
-            .output();
+        if let Err(msg) = chown_cache_dir(&cache_dir) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(NginxResponse { success: false, message: msg }),
+            ));
+        }
     }
 
     // Render nginx config from template
@@ -2319,11 +2320,12 @@ async fn purge_cache(
         Ok(_) => {
             // Recreate the empty directory
             std::fs::create_dir_all(&cache_dir).ok();
-            let (u, g) = crate::services::host_env::nginx_owner();
-            let owner = format!("{u}:{g}");
-            let _ = safe_command_sync("chown")
-                .args([&owner, &cache_dir])
-                .output();
+            if let Err(msg) = chown_cache_dir(&cache_dir) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(NginxResponse { success: false, message: msg }),
+                ));
+            }
             tracing::info!("FastCGI cache purged for {domain}");
             Ok(Json(NginxResponse {
                 success: true,
@@ -2894,6 +2896,22 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/clone-site", post(clone_site))
         // Environment Variables
         .route("/nginx/env/{domain}", get(get_env).put(set_env))
+}
+
+/// Hand a FastCGI cache directory to the nginx worker account. A directory nginx
+/// cannot write silently turns the cache off (every request is a MISS), so a
+/// failed chown is the caller's error, not a success message over a dead cache.
+fn chown_cache_dir(cache_dir: &str) -> Result<(), String> {
+    let (u, g) = crate::services::host_env::nginx_owner();
+    let owner = format!("{u}:{g}");
+    match safe_command_sync("chown").args([&owner, cache_dir]).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "Could not hand the cache directory {cache_dir} to {owner}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("chown could not run for {cache_dir}: {e}")),
+    }
 }
 
 #[cfg(test)]
