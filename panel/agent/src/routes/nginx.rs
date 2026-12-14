@@ -945,8 +945,8 @@ async fn rename_site(
             if let Err(e) = copy_dir_shallow(&old_ssl, &new_ssl) {
                 tracing::warn!("Could not copy {old_ssl} to {new_ssl}: {e}");
             }
-        } else {
-            std::fs::rename(&old_ssl, &new_ssl).ok();
+        } else if let Err(e) = std::fs::rename(&old_ssl, &new_ssl) {
+            tracing::warn!("Could not move {old_ssl} to {new_ssl}: {e}");
         }
     }
 
@@ -1009,8 +1009,17 @@ async fn rename_site(
             let updated = jail_content
                 .replace(&old_jail, &new_jail)
                 .replace(&old_domain, new_domain);
-            std::fs::write(&new_jail_path, updated).ok();
-            std::fs::remove_file(&old_jail_path).ok();
+            // Remove the old jail only once the new one is on disk: a write that
+            // failed followed by a delete leaves the domain with no jail at all.
+            match std::fs::write(&new_jail_path, updated) {
+                Ok(()) => {
+                    std::fs::remove_file(&old_jail_path).ok();
+                }
+                Err(e) => tracing::warn!(
+                    "Could not write fail2ban jail {new_jail_path}: {e}. {old_jail_path} is left \
+                     in place so the domain stays protected."
+                ),
+            }
             let _ = safe_command_sync("systemctl")
                 .args(["reload", "fail2ban"])
                 .output();
@@ -1021,14 +1030,22 @@ async fn rename_site(
     for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd"] {
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
-        if std::path::Path::new(&old_file).exists() {
-            std::fs::rename(&old_file, &new_file).ok();
+        if std::path::Path::new(&old_file).exists()
+            && let Err(e) = std::fs::rename(&old_file, &new_file)
+        {
+            tracing::warn!("Could not move {old_file} to {new_file}: {e}");
         }
         // Also handle files without .conf extension (htpasswd)
         let old_plain = format!("{dir}/{old_domain}");
         let new_plain = format!("{dir}/{new_domain}");
-        if std::path::Path::new(&old_plain).exists() && !old_plain.ends_with(".conf") {
-            std::fs::rename(&old_plain, &new_plain).ok();
+        if std::path::Path::new(&old_plain).exists()
+            && !old_plain.ends_with(".conf")
+            && let Err(e) = std::fs::rename(&old_plain, &new_plain)
+        {
+            tracing::warn!(
+                "Could not move {old_plain} to {new_plain}: {e}. Password protection on the \
+                 renamed site may not work until it is moved by hand."
+            );
         }
     }
 
@@ -1270,7 +1287,15 @@ async fn add_redirect(
                 include_line,
                 &site_content[pos..]
             );
-            std::fs::write(&site_conf, new_content).ok();
+            // The rule file is useless until the site includes it: a write that
+            // fails here would otherwise report a redirect that nginx never reads.
+            if let Err(e) = std::fs::write(&site_conf, new_content) {
+                std::fs::write(&redirects_file, &existing).ok();
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not include the redirect in the site config: {e}"),
+                ));
+            }
         }
     }
 
@@ -1358,7 +1383,12 @@ async fn remove_redirect(
         .filter(|l| !l.contains(&format!("location = {source} ")))
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&redirects_file, format!("{cleaned}\n")).ok();
+    std::fs::write(&redirects_file, format!("{cleaned}\n")).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Could not remove the redirect: {e}"),
+        )
+    })?;
 
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
@@ -1446,7 +1476,13 @@ async fn password_protect(
     // Check if auth block for this path already exists
     let existing_auth = std::fs::read_to_string(&auth_file).unwrap_or_default();
     if !existing_auth.contains(&format!("location {} ", path)) {
-        std::fs::write(&auth_file, format!("{existing_auth}{auth_block}")).ok();
+        // Password protection that was not written is a site left open: say so.
+        std::fs::write(&auth_file, format!("{existing_auth}{auth_block}")).map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Could not write the password-protection rule: {e}"),
+            )
+        })?;
     }
 
     // Include in site config if not already
@@ -1464,7 +1500,12 @@ async fn password_protect(
                 include_line,
                 &site_content[pos..]
             );
-            std::fs::write(&site_conf, new_content).ok();
+            std::fs::write(&site_conf, new_content).map_err(|e| {
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not include the password-protection rule in the site config: {e}"),
+                )
+            })?;
         }
     }
 
@@ -1562,7 +1603,12 @@ async fn remove_protection(
         cleaned.push('\n');
     }
 
-    std::fs::write(&auth_file, cleaned).ok();
+    std::fs::write(&auth_file, cleaned).map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Could not remove the password-protection rule: {e}"),
+        )
+    })?;
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
             if let Err(e) = services::nginx::reload().await {
