@@ -111,6 +111,12 @@ case "$SVC_FLAT" in
   *) bad "seed_volume_from_image is not called on the fresh-deploy path" ;;
 esac
 
+case "$SVC_FLAT" in
+  *'super::docker_apps::chown_to(&resolved_str,owner){returnErr(format!("Couldnothandvolume{resolved_str}'*)
+    ok "a volume chown that fails fails the git deploy instead of only logging a warning" ;;
+  *) bad "the git-deploy volume chown failure is logged and swallowed again" ;;
+esac
+
 echo
 echo "§2 blue-green is refused for ANY deploy with a declared volume"
 

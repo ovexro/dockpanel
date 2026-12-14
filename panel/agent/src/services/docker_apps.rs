@@ -4134,12 +4134,15 @@ pub async fn deploy_app(
                     owner.gid.map_or("unchanged".to_string(), |g| g.to_string()),
                     owner.spec
                 ),
-                Err(e) => tracing::warn!(
-                    "Could not chown volume {resolved_str} to {}: {e}. The app runs as \
-                     {:?} and may be unable to write its data directory.",
-                    owner.uid,
-                    owner.spec
-                ),
+                // A deploy that reports success while the app cannot write its own
+                // data directory is a crash loop with a green button. Fail it.
+                Err(e) => {
+                    return Err(format!(
+                        "Could not hand volume {resolved_str} to uid {} ({:?}): {e}. \
+                         The app would be unable to write its data directory.",
+                        owner.uid, owner.spec
+                    ));
+                }
             }
         }
         binds.push(crate::services::host_env::format_docker_bind(&resolved_str, vol));

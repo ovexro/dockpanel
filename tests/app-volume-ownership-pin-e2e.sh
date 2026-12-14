@@ -215,6 +215,14 @@ case "$FLAT" in
   *) bad "deploy_app no longer uses the non-recursive chown" ;;
 esac
 
+# A chown that cannot land must fail the deploy: reporting success while the
+# app cannot write its own data directory is a crash loop behind a green button.
+case "$FLAT" in
+  *'matchchown_to(&resolved_str,owner){'*'Err(e)=>{returnErr(format!("Couldnothandvolume{resolved_str}'*)
+    ok "a chown that fails fails the deploy instead of only logging a warning" ;;
+  *) bad "the deploy_app volume chown failure is logged and swallowed again" ;;
+esac
+
 if grep -qE 'chown-R' <<<"$FLAT"; then
   bad "a shell 'chown -R' appears; recursion must be the walk that refuses to follow symlinks"
 else

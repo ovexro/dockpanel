@@ -970,10 +970,10 @@ async fn build_fresh_volume_binds(
         if let Some(owner) = &owner
             && let Err(e) = super::docker_apps::chown_to(&resolved_str, owner)
         {
-            tracing::warn!(
-                "Could not chown volume {resolved_str} for {name}: {e}. The app may be \
-                 unable to write its data directory."
-            );
+            return Err(format!(
+                "Could not hand volume {resolved_str} for {name} to its image user: {e}. \
+                 The app would be unable to write its data directory."
+            ));
         }
         binds.push(crate::services::host_env::format_docker_bind(&resolved_str, vol));
     }
