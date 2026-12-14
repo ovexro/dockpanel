@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.264.0]
+
+### Fixed — an app or Git deploy could finish green with a data directory the app cannot write
+
+A volume directory is handed to the image's own user before the container starts. A failed `chown` was only logged, so the deploy succeeded and the app then crash-looped on a directory it could not write. Both the one-click app deploy and the Git deploy now fail with the reason.
+
+### Fixed — a backup could keep plaintext dumps or archives readable by others
+
+The staging directory (and its shared parent), the finished archive and the SQLite snapshot copy each had a failed `chmod` discarded. A staging directory or archive that cannot be restricted to root now fails the backup, and the archive is deleted.
+
+### Fixed — password protection or a redirect could be reported as saved without being written
+
+Adding or removing a redirect and enabling or removing password protection discarded a failed write to the site's nginx config or the rule file, so the panel answered "ok" over a site that was still open or still redirecting. A failed write is now an error. A domain rename also no longer deletes the old fail2ban jail when the new one could not be written, and logs a file (certificate, password file, redirect) that did not move.
+
+### Fixed — an atomic Git deploy could activate a release with empty shared data or a broken document root
+
+Copying the previous release's shared content into the shared directory, moving the old `public/` aside, pointing `public` at the new release and restricting the deploy key to its owner each discarded their failure. Any of them now fails the deploy before it reports success.
+
+### Fixed — installers and security tools could report success over nothing
+
+A tunnel token file whose `chmod` to 0600 failed, a Fail2Ban install whose jail config was never written, a certbot install whose renewal timer was never written, and a database dump taken into a directory that could not be restricted to root now fail with the reason. The forensic snapshot lists only the files it actually wrote.
+
 ## [2.263.0]
 
 ### Fixed — enabling SFTP could report success over an account that cannot log in
