@@ -44,7 +44,6 @@ skip() { SKIP=$((SKIP+1)); printf '  \033[33m-\033[0m SKIP %s\n' "$1"; }
 OWN=panel/agent/src/services/ownership.rs
 APPS_ROUTE=panel/agent/src/routes/docker_apps.rs
 APPS_SVC=panel/agent/src/services/docker_apps.rs
-TRAEFIK=panel/agent/src/services/traefik.rs
 GIT_BUILD=panel/agent/src/services/git_build.rs
 APP_PROC=panel/agent/src/services/app_process.rs
 NGINX_ROUTE=panel/agent/src/routes/nginx.rs
@@ -62,7 +61,7 @@ GIT_ROUTE=panel/agent/src/routes/git_build.rs
 SITES_BE=panel/backend/src/routes/sites.rs
 WP=panel/agent/src/services/wordpress.rs
 
-for f in "$APPS_ROUTE" "$APPS_SVC" "$TRAEFIK" "$GIT_BUILD" "$APP_PROC" \
+for f in "$APPS_ROUTE" "$APPS_SVC" "$GIT_BUILD" "$APP_PROC" \
          "$NGINX_ROUTE" "$SSL_ROUTE" "$CRONS_AGENT" "$CRONS_BE" "$SITES_BE" "$WP" \
          "$GIT_BE" "$GIT_ROUTE"; do
   [ -f "$f" ] || bad "MISSING SUBJECT FILE: $f"
@@ -140,7 +139,7 @@ echo
 
 # ── stripper self-check ────────────────────────────────────────────────
 echo "§0 the harness measures its own preprocessing"
-stripper_self_check "$APPS_ROUTE" "$APPS_SVC" "$TRAEFIK" "$GIT_BUILD" "$APP_PROC" \
+stripper_self_check "$APPS_ROUTE" "$APPS_SVC" "$GIT_BUILD" "$APP_PROC" \
                     "$NGINX_ROUTE" "$SSL_ROUTE" "$CRONS_AGENT" "$SITES_BE" "$WP"
 
 # ── §A the shared answer, and that it fails closed ─────────────────────
@@ -180,11 +179,11 @@ else
     fi
 
     MISSING=""
-    for probe in systemd_unit fail2ban_jail traefik_route app_vhost cert_dir_in_use_elsewhere; do
+    for probe in systemd_unit fail2ban_jail app_vhost cert_dir_in_use_elsewhere; do
       has "$O" "fn +$probe\b" || MISSING="$MISSING $probe"
     done
     if [ -z "$MISSING" ]; then
-      ok "A4 all five ownership probes exist"
+      ok "A4 all four ownership probes exist"
     else
       bad "A4 missing ownership probe(s):$MISSING"
     fi
@@ -220,18 +219,6 @@ fi
 # ── §B every destructive path asks ─────────────────────────────────────
 echo
 echo "§B EVERY destructive path asks before it destroys"
-
-# B1 — the regression v2.52.0 shipped. `route_key` doubles a literal '-', so for
-# any domain without one it AGREES with the pre-fix mangle: legacy("a-b.com") is
-# route_key("a.b.com"), the live file of a different app. Fires on a fresh
-# install and never expires.
-T=$(subj "$TRAEFIK") || T=""
-RRC=$(fnbody "$T" "remove_route_config")
-if derives "$RRC" 'ownership::traefik_route'; then
-  ok "B1 traefik legacy-name cleanup checks the file's own Host rule first"
-else
-  bad "B1 remove_route_config deletes the legacy name unguarded — that name is another live domain's file"
-fi
 
 # B2/B3 — app removal.
 AR=$(subj "$APPS_ROUTE") || AR=""

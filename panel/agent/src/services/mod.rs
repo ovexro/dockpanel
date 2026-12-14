@@ -40,7 +40,6 @@ pub mod smtp;
 pub mod ssl;
 pub mod ssrf_guard;
 pub mod staging;
-pub mod traefik;
 pub mod volume_backup;
 pub mod waf_rules;
 pub mod wordpress;

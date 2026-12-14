@@ -389,13 +389,6 @@ pub async fn deploy(
     let deploy_cpu = body.cpu_percent;
     let deploy_gpu_enabled = body.gpu_enabled;
 
-    // Read reverse proxy preference (nginx or traefik)
-    let reverse_proxy: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM settings WHERE key = 'reverse_proxy'"
-    ).fetch_optional(&state.db).await
-        .map_err(|e| internal_error("docker app reverse proxy setting", e))?;
-    let use_traefik = reverse_proxy.map(|(v,)| v == "traefik").unwrap_or(false);
-
     // The mode is decided once, before any provisioning task starts — mirroring
     // stacks::create, whose `requested_tls_mode`/`plan_tls` this reuses so a
     // template app gets the SAME `provided`-mode validation (alias grammar,
@@ -451,9 +444,6 @@ pub async fn deploy(
     }
     if let Some(cpu) = deploy_cpu {
         agent_body["cpu_percent"] = serde_json::json!(cpu);
-    }
-    if use_traefik {
-        agent_body["use_traefik"] = serde_json::json!(true);
     }
 
     // Spawn background deploy task

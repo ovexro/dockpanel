@@ -116,13 +116,8 @@ pub fn parked_dir() -> &'static str {
 ///
 /// The answer is not a guess. The agent wrote the vhost, and its own template
 /// emits a `listen …443 ssl` line only when a certificate is in place, so the
-/// file on disk is the record of what is being served. Traefik keeps the same
-/// record in its dynamic route config, and is asked first because when it is
-/// the proxy for a domain there is no nginx vhost to read.
+/// file on disk is the record of what is being served.
 pub fn domain_is_https(domain: &str) -> bool {
-    if let Some(tls) = crate::services::traefik::route_is_tls(domain) {
-        return tls;
-    }
     let config_path = format!("{}/{domain}.conf", sites_dir());
     let Ok(config) = std::fs::read_to_string(&config_path) else {
         return false;

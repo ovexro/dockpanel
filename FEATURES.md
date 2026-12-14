@@ -67,7 +67,6 @@
 | **Alerts** | CPU/mem/disk thresholds, SSL expiry, service health, per-type muting for external channels | `routes/alerts.rs` | — | (in Settings) | `alert_engine.rs` |
 | **Auto-Healing** | Restart crashed services, clean logs, renew SSL | — | — | (in Settings) | `auto_healer.rs` |
 | **Diagnostics** | 6 check categories, one-click fixes | `routes/system.rs` | `diagnostics.rs` | (in Security) | — |
-| **Traefik** | Alternative reverse proxy, auto-SSL, Docker discovery | `routes/system.rs` | `traefik.rs` | (in Settings) | — |
 | **Service Installers** | PHP, Certbot, UFW, Fail2Ban, PowerDNS — one-click | `routes/system.rs` | `service_installer.rs` | (in Settings) | — |
 | **Service Uninstall** | Uninstall routes for all 10 services (PHP, Certbot, UFW, Fail2Ban, PowerDNS, Redis, Node.js, Composer, mail server, PHP versions) | `routes/system.rs` | `service_installer.rs` | (in Settings) | — |
 | **SSL Renew/Delete** | Force-renew and delete SSL certificates via instant_acme (RFC 9773 `replaces` hint on renew) | `routes/ssl.rs` | `ssl.rs` | `Certificates.tsx` | — |
@@ -243,10 +242,10 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
-| HTTP routes | 843 (546 backend + 297 agent) | derived | every commit |
-| Regression-pin assertions | 5294 (201 suites) | derived | every commit |
+| HTTP routes | 836 (543 backend + 293 agent) | derived | every commit |
+| Regression-pin assertions | 5269 (200 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 146 | derived | every commit |
+| DB migrations | 147 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of

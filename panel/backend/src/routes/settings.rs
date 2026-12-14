@@ -42,7 +42,6 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "oauth_github_client_id", "oauth_github_client_secret",
     "oauth_gitlab_client_id", "oauth_gitlab_client_secret",
     "oauth_auto_create", "hide_branding",
-    "reverse_proxy",
     // Gap #70: Customizable notification templates
     "notif_template_email", "notif_template_slack",
     "notif_template_discord", "notif_template_webhook",

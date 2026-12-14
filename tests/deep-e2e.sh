@@ -534,18 +534,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "11. TRAEFIK ENDPOINTS"
-# ═══════════════════════════════════════════════════════════════════════
-
-TRAEFIK_STATUS=$(api_get_status "/settings/traefik/status")
-if [ "$TRAEFIK_STATUS" = "200" ] || [ "$TRAEFIK_STATUS" = "404" ]; then
-    ok "Traefik status endpoint responds (HTTP $TRAEFIK_STATUS)"
-else
-    fail "Traefik status returned HTTP $TRAEFIK_STATUS"
-fi
-
-# ═══════════════════════════════════════════════════════════════════════
-section "12. TERMINAL"
+section "11. TERMINAL"
 # ═══════════════════════════════════════════════════════════════════════
 
 # Get terminal token (GET, not POST)
@@ -563,7 +552,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "13. EXTENSIONS API"
+section "12. EXTENSIONS API"
 # ═══════════════════════════════════════════════════════════════════════
 
 # Create extension
@@ -593,7 +582,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "14. CONCURRENT OPERATIONS"
+section "13. CONCURRENT OPERATIONS"
 # ═══════════════════════════════════════════════════════════════════════
 
 # Create 3 sites simultaneously
@@ -612,7 +601,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "15. SETTINGS & SYSTEM DEEP"
+section "14. SETTINGS & SYSTEM DEEP"
 # ═══════════════════════════════════════════════════════════════════════
 
 # Export IaC
@@ -657,7 +646,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "16. API KEYS"
+section "15. API KEYS"
 # ═══════════════════════════════════════════════════════════════════════
 
 APIKEY_RESP=$(api_post "/api-keys" '{"name":"e2e-key"}')
@@ -684,7 +673,7 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════
-section "17. TEAMS"
+section "16. TEAMS"
 # ═══════════════════════════════════════════════════════════════════════
 
 TEAM_RESP=$(api_post "/teams" '{"name":"E2E Team"}')

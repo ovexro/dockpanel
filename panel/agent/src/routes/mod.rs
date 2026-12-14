@@ -31,7 +31,6 @@ pub mod smtp;
 pub mod staging;
 pub mod ssl;
 pub mod ssl_registry;
-pub mod traefik;
 pub mod system;
 pub mod terminal;
 pub mod updates;

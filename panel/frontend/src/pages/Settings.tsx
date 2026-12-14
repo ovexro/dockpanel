@@ -230,10 +230,6 @@ export default function Settings() {
   // Auto-healing
   const [autoHealEnabled, setAutoHealEnabled] = useState(false);
   const [autoHealReclaim, setAutoHealReclaim] = useState(false);
-  const [reverseProxy, setReverseProxy] = useState("nginx");
-  const [traefikInstalling, setTraefikInstalling] = useState(false);
-  const [showTraefikEmail, setShowTraefikEmail] = useState(false);
-  const [traefikEmail, setTraefikEmail] = useState("admin@example.com");
 
   // PowerDNS
   const [pdnsApiUrl, setPdnsApiUrl] = useState("");
@@ -384,7 +380,6 @@ export default function Settings() {
       setSmtpEncryption(data.smtp_encryption || "starttls");
       setAutoHealEnabled(data.auto_heal_enabled === "true");
       setAutoHealReclaim(data.auto_heal_docker_reclaim === "true");
-      setReverseProxy(data.reverse_proxy || "nginx");
       setPdnsApiUrl(data.pdns_api_url || "");
       setPdnsApiKey(data.pdns_api_key || "");
       setOauthCreds(Object.fromEntries(OAUTH_PROVIDERS.map(p => [p.id, {
@@ -423,14 +418,6 @@ export default function Settings() {
     setPendingConfirm(null);
     try {
       switch (type) {
-        case "traefik_uninstall": {
-          setTraefikInstalling(true);
-          await api.post("/traefik/uninstall");
-          setReverseProxy("nginx");
-          setMessage({ text: "Switched to nginx", type: "success" });
-          setTraefikInstalling(false);
-          break;
-        }
         case "import_config": {
           if (!data) break;
           await api.post("/settings/import", data.config);
@@ -447,7 +434,6 @@ export default function Settings() {
       }
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Action failed", type: "error" });
-      if (type === "traefik_uninstall") setTraefikInstalling(false);
     }
   };
 
@@ -708,9 +694,9 @@ export default function Settings() {
       )}
 
       {/* Issue #120: this used to be an inline bar rendered here, at the top of
-          the page. The Reverse Proxy control that arms it sits near the bottom,
-          so switching back to nginx looked like it did nothing at all. It is a
-          portalled dialog now — see components/ConfirmDialog. */}
+          the page, while the control that armed it sat near the bottom, so a
+          confirmation looked like it did nothing at all. It is a portalled
+          dialog now — see components/ConfirmDialog. */}
       {pendingConfirm && (
         <ConfirmDialog
           label={pendingConfirm.label}
@@ -839,92 +825,6 @@ export default function Settings() {
                   </button>
                 </div>
               </>
-            )}
-          </div>
-        </div>
-
-        {/* Reverse Proxy — Traefik option */}
-        <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
-          <div className="px-5 py-3 border-b border-dark-600">
-            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Reverse Proxy</h3>
-            <p className="text-xs text-dark-200 mt-0.5">Choose nginx or Traefik for Docker app routing</p>
-          </div>
-          <div className="p-5 space-y-4">
-            <div className="flex items-center gap-4">
-              <button
-                onClick={async () => {
-                  if (reverseProxy === "traefik") {
-                    setPendingConfirm({ type: "traefik_uninstall", label: "Switch back to nginx? Existing Docker apps with domains will need redeployment." });
-                  }
-                }}
-                className={`flex-1 px-4 py-3 rounded-lg border text-sm font-mono text-center transition-colors ${reverseProxy === "nginx" ? "border-rust-500 bg-rust-500/10 text-rust-400" : "border-dark-600 bg-dark-900 text-dark-300 hover:border-dark-400 cursor-pointer"}`}
-              >
-                <div className="font-bold">nginx</div>
-                <div className="text-xs text-dark-400 mt-1">Default, serves PHP/static + proxy</div>
-              </button>
-              <button
-                onClick={() => {
-                  if (reverseProxy === "nginx") {
-                    setShowTraefikEmail(true);
-                    setTraefikEmail("admin@example.com");
-                  }
-                }}
-                disabled={traefikInstalling || showTraefikEmail}
-                className={`flex-1 px-4 py-3 rounded-lg border text-sm font-mono text-center transition-colors ${reverseProxy === "traefik" ? "border-rust-500 bg-rust-500/10 text-rust-400" : "border-dark-600 bg-dark-900 text-dark-300 hover:border-dark-400 cursor-pointer"} disabled:opacity-50`}
-              >
-                <div className="font-bold">{traefikInstalling ? "Installing..." : "Traefik"}</div>
-                <div className="text-xs text-dark-400 mt-1">Docker-native, auto-SSL, dashboard</div>
-              </button>
-            </div>
-            {showTraefikEmail && (
-              <div className="flex items-center gap-2 mt-3 px-1">
-                <label className="text-xs text-dark-300">ACME email for Let's Encrypt:</label>
-                <input
-                  type="email"
-                  value={traefikEmail}
-                  onChange={(e) => setTraefikEmail(e.target.value)}
-                  onKeyDown={async (e) => {
-                    if (e.key === "Enter") {
-                      if (!traefikEmail.includes("@") || !traefikEmail.includes(".")) { setMessage({ text: "Invalid email address", type: "error" }); return; }
-                      setShowTraefikEmail(false);
-                      setTraefikInstalling(true);
-                      try {
-                        await api.post("/traefik/install", { acme_email: traefikEmail });
-                        setReverseProxy("traefik");
-                        setMessage({ text: "Traefik installed and active", type: "success" });
-                      } catch (err) { setMessage({ text: err instanceof Error ? err.message : "Failed", type: "error" }); }
-                      finally { setTraefikInstalling(false); }
-                    }
-                    if (e.key === "Escape") setShowTraefikEmail(false);
-                  }}
-                  autoFocus
-                  className="flex-1 px-3 py-1.5 bg-dark-900 border border-dark-500 rounded text-sm text-dark-100"
-                  placeholder="you@example.com"
-                />
-                <button
-                  onClick={async () => {
-                    if (!traefikEmail.includes("@") || !traefikEmail.includes(".")) { setMessage({ text: "Invalid email address", type: "error" }); return; }
-                    setShowTraefikEmail(false);
-                    setTraefikInstalling(true);
-                    try {
-                      await api.post("/traefik/install", { acme_email: traefikEmail });
-                      setReverseProxy("traefik");
-                      setMessage({ text: "Traefik installed and active", type: "success" });
-                    } catch (err) { setMessage({ text: err instanceof Error ? err.message : "Failed", type: "error" }); }
-                    finally { setTraefikInstalling(false); }
-                  }}
-                  className="px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium"
-                >Install</button>
-                <button onClick={() => setShowTraefikEmail(false)} className="px-3 py-1.5 bg-dark-600 text-dark-200 rounded text-xs font-medium">Cancel</button>
-              </div>
-            )}
-            {reverseProxy === "traefik" && (
-              <div className="text-xs text-dark-300 space-y-1 pl-4 border-l-2 border-rust-500/30">
-                <p>Traefik handles Docker app routing via container labels</p>
-                <p>Auto-SSL via Let's Encrypt (no manual cert provisioning)</p>
-                <p>Dashboard: <a href="http://127.0.0.1:8080" target="_blank" rel="noreferrer" className="text-rust-400 hover:text-rust-300">http://127.0.0.1:8080</a></p>
-                <p>Sites (PHP/static) still use nginx</p>
-              </div>
             )}
           </div>
         </div>

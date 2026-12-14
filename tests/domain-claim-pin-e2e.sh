@@ -13,8 +13,6 @@
 #   §C  the vhost write is NON-DESTRUCTIVE. Three writers replaced
 #       /etc/nginx/sites-enabled/{domain}.conf and, when the whole-server
 #       `nginx -t` failed, DELETED it — under a comment promising a restore.
-#   §D  the Traefik route key is INJECTIVE. `.`→`-` mapped a.b.com and a-b.com
-#       onto one file and one router name.
 #
 # Pure source analysis: no box, no network, no build.
 #
@@ -44,10 +42,9 @@ NGINX_ROUTE=panel/agent/src/routes/nginx.rs
 NGINX_SVC=panel/agent/src/services/nginx.rs
 APPS_ROUTE=panel/agent/src/routes/docker_apps.rs
 GIT_BUILD=panel/agent/src/services/git_build.rs
-TRAEFIK=panel/agent/src/services/traefik.rs
 
 for f in "$CLAIM" "$SITES" "$STAGING" "$MIG" "$GITDEP" "$APPS_BE" \
-         "$NGINX_ROUTE" "$NGINX_SVC" "$APPS_ROUTE" "$GIT_BUILD" "$TRAEFIK"; do
+         "$NGINX_ROUTE" "$NGINX_SVC" "$APPS_ROUTE" "$GIT_BUILD"; do
   [ -f "$f" ] || bad "MISSING SUBJECT FILE: $f"
 done
 
@@ -445,42 +442,6 @@ if S=$(subj "$NGINX_ROUTE"); then
     bad "the 'remove it and restore' comment is back over code that only removes"
   else
     ok "no comment promises a restore that the code does not perform"
-  fi
-fi
-
-echo
-echo "== §D  the Traefik route key is injective =="
-
-if S=$(subj "$TRAEFIK"); then
-  K=$(fnbody "$S" route_key)
-  if [ -z "$K" ]; then
-    bad "route_key is gone — the route filename mangling is unowned again"
-  else
-    # Escaping the literal '-' BEFORE mapping '.' is what makes it injective.
-    if derives "$K" "'-' => out.push_str\(\"--\"\)"; then
-      ok "a literal hyphen is escaped, so a lone hyphen can only be a dot"
-    else
-      bad "route_key no longer escapes literal hyphens — a.b.com and a-b.com collide again"
-    fi
-  fi
-  # Only the deliberately-kept legacy path may use the ambiguous mangling.
-  n=$(count "$S" "replace\('\.', \"-\"\)")
-  if [ "$n" -le 1 ]; then
-    ok "the ambiguous mangling survives only in the legacy-cleanup path"
-  else
-    bad "$n live uses of the ambiguous dot-to-hyphen mangling"
-  fi
-  W=$(fnbody "$S" write_route_config)
-  if derives "$W" 'route_key\(domain\)'; then
-    ok "the writer uses the injective key"
-  else
-    bad "the writer no longer uses the injective key"
-  fi
-  P=$(fnbody "$S" route_config_path)
-  if derives "$P" 'route_key\(domain\)'; then
-    ok "the reader derives the same key as the writer"
-  else
-    bad "reader and writer can disagree about where a route file lives"
   fi
 fi
 

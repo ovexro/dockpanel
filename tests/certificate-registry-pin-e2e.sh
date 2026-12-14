@@ -230,11 +230,6 @@ eq "F1 both deploy requests carry the alias, defaulted for an older panel" "$(oc
 FRQ=$(body "$D" from_request 20); FFRQ=$(flat "$FRQ")
 has "F2 an older panel's request keeps today's presence rule byte-for-byte" "$FFRQ" 'None=>Ok(matchssl_email{Some(email)=>TlsIntent::Acme{email},None=>TlsIntent::None,}),'
 has "F2 a provided intent needs a well-formed alias" "$FFRQ" 'Some(alias)ifssl::is_valid_cert_alias(alias)=>Ok(TlsIntent::Provided{alias}),'
-# s414: a provided intent is ALSO refused up front when the deploy is
-# Traefik-routed — Traefik's file provider has no per-route certificate form,
-# so the front door now says so before any container exists, matching every
-# other unhonourable combination this function already refuses at this point.
-has "F2 a provided intent is refused through Traefik before any container exists" "$FFRQ" 'Some(alias)ifuse_traefik=>Err(format!('
 EXP=$(body "$D" expose_domain 150); FEXP=$(flat "$EXP")
 before "F3 the provided arm runs BEFORE the HTTP-first write" "$FEXP" 'ssl::registry_paths(alias)' 'letsite_config=proxy_site_config(port);'
 eq "F4 the per-domain enabler is called once — by the ACME arm" "$(occ "$FEXP" 'enable_ssl_for_site_locked(')" "1"
@@ -245,7 +240,7 @@ before "F6 a missing certificate refuses before anything is written" "$FEXP" '"t
 PROV=${FEXP#*ssl::registry_paths(alias)}; PROV=${PROV%%letsite_config=proxy_site_config(port);*}
 eq "F7-control the provided slice is non-empty" "$([ "${#PROV}" -gt 800 ] && echo big || echo "${#PROV}")" "big"
 eq "F7 three refusals inside the arm: missing, unfit, not reloaded" "$(occ "$PROV" '"tls_refused"]=serde_json::json!(true)')" "3"
-eq "F7 the flag is a boolean everywhere the agent sets it" "$(occ "$FD" '"tls_refused"]=serde_json::json!(true)')" "4"
+eq "F7 the flag is a boolean everywhere the agent sets it" "$(occ "$FD" '"tls_refused"]=serde_json::json!(true)')" "3"
 eq "F7 …and never the sentence" "$(occ "$FD" '"tls_refused"]=serde_json::json!(format')" "0"
 # The parked branch binds the certificate before the reload ever runs, so the
 # order is asked of the LIVE branch: from the reload onward, the refusal flag

@@ -401,14 +401,14 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-one suites, **5294 assertions**, all green at the current commit:
+survivable. Two-hundred suites, **5269 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
 | `sftp-accounts-pin-e2e.sh` | 75 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
-| `resource-mutation-audit-log-pin-e2e.sh` | 47 |
+| `resource-mutation-audit-log-pin-e2e.sh` | 45 |
 | `carry-sweep-pin-e2e.sh` | 89 |
 | `ssl-controls-pin-e2e.sh` | 145 |
 | `db-import-pin-e2e.sh` | 53 |
@@ -443,12 +443,12 @@ survivable. Two-hundred-one suites, **5294 assertions**, all green at the curren
 | `php-install-from-picker-pin-e2e.sh` | 43 |
 | `provision-log-ownership-pin-e2e.sh` | 41 |
 | `backup-truth-pin-e2e.sh` | 54 |
-| `scheme-and-import-pin-e2e.sh` | 35 |
-| `domain-claim-pin-e2e.sh` | 60 |
+| `scheme-and-import-pin-e2e.sh` | 33 |
+| `domain-claim-pin-e2e.sh` | 56 |
 | `mail-authorisation-pin-e2e.sh` | 30 |
 | `mail-client-view-pin-e2e.sh` | 23 |
 | `mail-sender-identity-pin-e2e.sh` | 38 |
-| `ownership-delete-pin-e2e.sh` | 44 |
+| `ownership-delete-pin-e2e.sh` | 43 |
 | `compose-stack-pin-e2e.sh` | 56 |
 | `container-identity-pin-e2e.sh` | 45 |
 | `unattended-host-scope-pin-e2e.sh` | 118 |
@@ -510,7 +510,7 @@ survivable. Two-hundred-one suites, **5294 assertions**, all green at the curren
 | `upload-refusal-pin-e2e.sh` | 23 |
 | `rename-carries-backups-pin-e2e.sh` | 42 |
 | `monitors-honest-reads-pin-e2e.sh` | 33 |
-| `certificate-registry-pin-e2e.sh` | 127 |
+| `certificate-registry-pin-e2e.sh` | 126 |
 | `oauth-csrf-pin-e2e.sh` | 17 |
 | `rhel-site-creation-pin-e2e.sh` | 27 |
 | `graceful-shutdown-timeout-pin-e2e.sh` | 7 |
@@ -599,10 +599,9 @@ survivable. Two-hundred-one suites, **5294 assertions**, all green at the curren
 | `website-routes-pin-e2e.sh` | 4 |
 | `nginx-write-fails-closed-pin-e2e.sh` | 14 |
 | `installer-security-fails-closed-pin-e2e.sh` | 11 |
-| `agent-token-traefik-ssl-fails-closed-pin-e2e.sh` | 19 |
+| `agent-token-ssl-fails-closed-pin-e2e.sh` | 15 |
 | `password-protect-root-pin-e2e.sh` | 11 |
 | `redirect-remove-rollback-pin-e2e.sh` | 4 |
-| `traefik-port-preflight-pin-e2e.sh` | 11 |
 | `atomic-deploy-no-public-note-pin-e2e.sh` | 5 |
 | `image-tool-install-pin-e2e.sh` | 7 |
 | `geo-ip-lookup-pin-e2e.sh` | 12 |

@@ -37,14 +37,13 @@ APPS_BE=panel/backend/src/routes/docker_apps.rs
 APPS_SVC=panel/agent/src/services/docker_apps.rs
 NGINX_SVC=panel/agent/src/services/nginx.rs
 NGINX_ROUTE=panel/agent/src/routes/nginx.rs
-TRAEFIK=panel/agent/src/services/traefik.rs
 GITDEP=panel/backend/src/routes/git_deploys.rs
 SITES=panel/backend/src/routes/sites.rs
 MIG_SVC=panel/agent/src/services/migration.rs
 MIG_ROUTE=panel/agent/src/routes/migration.rs
 MIG_BE=panel/backend/src/routes/migration.rs
 
-for f in "$APPS_UI" "$APPS_BE" "$APPS_SVC" "$NGINX_SVC" "$NGINX_ROUTE" "$TRAEFIK" \
+for f in "$APPS_UI" "$APPS_BE" "$APPS_SVC" "$NGINX_SVC" "$NGINX_ROUTE" \
          "$GITDEP" "$SITES" "$MIG_SVC" "$MIG_ROUTE" "$MIG_BE"; do
   [ -f "$f" ] || bad "MISSING SUBJECT FILE: $f"
 done
@@ -167,30 +166,12 @@ if S=$(subj "$APPS_SVC"); then
 fi
 
 if S=$(subj "$NGINX_SVC"); then
-  # The nginx answer must come from the vhost, and Traefik must be consulted
-  # first — when Traefik owns a domain there is no nginx vhost to read, and
-  # "no file" would otherwise be reported as "no TLS".
+  # The answer must come from the vhost's own listen line.
   W=$(win "$S" 'pub fn domain_is_https' 26)
-  if derives "$W" 'route_is_tls' && derives "$W" 'lines\(\)\.any' && derives "$W" '443'; then
-    ok "domain_is_https reads Traefik first, then the nginx vhost's listen line"
+  if derives "$W" 'lines\(\)\.any' && derives "$W" '443'; then
+    ok "domain_is_https reads the nginx vhost's listen line"
   else
     bad "domain_is_https no longer derives from the served configuration"
-  fi
-fi
-
-if S=$(subj "$TRAEFIK"); then
-  # One path builder, used by the writer's siblings and both readers, so a
-  # rename of the mangling cannot desynchronise them.
-  if has "$S" 'fn route_config_path' && has "$S" 'pub fn route_is_tls'; then
-    ok "the Traefik route path has one builder and a TLS reader"
-  else
-    bad "the Traefik route path builder or its TLS reader is gone"
-  fi
-  # None means "not proxied by Traefik" and must stay distinguishable from false.
-  if has "$S" 'pub fn route_is_tls\(domain: &str\) -> Option<bool>'; then
-    ok "route_is_tls keeps 'not mine' distinct from 'no TLS'"
-  else
-    bad "route_is_tls collapsed 'not proxied here' into 'no TLS'"
   fi
 fi
 

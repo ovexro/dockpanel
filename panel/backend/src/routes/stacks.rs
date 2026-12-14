@@ -1665,8 +1665,8 @@ mod tests {
             Some("no such alias".to_string())
         );
         assert_eq!(
-            provided_tls_refusal(&serde_json::json!({ "proxy_warning": "Traefik" })),
-            Some("Traefik".to_string())
+            provided_tls_refusal(&serde_json::json!({ "proxy_warning": "refused" })),
+            Some("refused".to_string())
         );
         assert!(provided_tls_refusal(&serde_json::json!({})).is_some());
     }

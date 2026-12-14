@@ -5,8 +5,8 @@ import { createPortal } from "react-dom";
  * The panel's confirmation prompt.
  *
  * ── Why this exists ─────────────────────────────────────────────────────────
- * Issue #120: clicking "nginx" to switch the reverse proxy back "appears to do
- * nothing at all". It did arm a confirmation — the bar just rendered at the top
+ * Issue #120: clicking "nginx" to switch the reverse proxy back (a control that
+ * no longer exists) "appears to do nothing at all". It did arm a confirmation — the bar just rendered at the top
  * of Settings while the control that armed it sits near the bottom, so on any
  * normal viewport the operator was looking at an unchanged screen. He concluded
  * the panel was refusing the switch, and found the Confirm button by reading our
@@ -39,7 +39,7 @@ import { createPortal } from "react-dom";
  *
  * ── Two deliberate details ──────────────────────────────────────────────────
  *  - Focus goes to CANCEL, never to Confirm. Auto-focusing the confirm button
- *    would leave a destructive action — uninstall Traefik, revoke every session,
+ *    would leave a destructive action — revoke every session,
  *    purge an entire Cloudflare zone — one Enter keypress away from an operator
  *    who has not read the sentence yet.
  *  - `role="alertdialog"` with `aria-modal`, because this genuinely is modal:

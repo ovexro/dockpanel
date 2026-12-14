@@ -17,16 +17,15 @@
 //!
 //! **It is not injective.** `domain.replace('.', "-")` maps `a.b.com` and
 //! `a-b.com` onto one name, and `-` is legal inside a domain label, so both are
-//! separately claimable and separately deletable by different owners. That is
-//! the bug `traefik::route_key` was written to fix — and the fix is only half
-//! applied while `remove_route_config` still deletes the pre-fix name, which is
-//! the *current* name of a different live domain.
+//! separately claimable and separately deletable by different owners. Anything
+//! named after a domain this way (a systemd unit, a Fail2Ban jail) has the same
+//! hazard.
 //!
 //! The remedy in both cases is the same and needs no rename, no migration and no
 //! new database column: **every one of these resources already records its own
 //! owner**, because the panel wrote it there. A systemd unit carries the
 //! `WorkingDirectory` of the site it runs. A Fail2Ban jail carries the `logpath`
-//! it watches. A Traefik route carries its `Host()` rule. An app's vhost carries
+//! it watches. An app's vhost carries
 //! the `proxy_pass` port of the container behind it. So do not trust the
 //! filename — open the file and ask who it says it belongs to.
 //!
@@ -288,14 +287,6 @@ pub fn sftp_user(uid: i32, domain: &str) -> Owner {
     )
 }
 
-/// Does the Traefik dynamic route file at `path` route `domain`?
-///
-/// Both the plain and the TLS router emit the same `rule:` line, so one marker
-/// covers both shapes `write_route_config` produces.
-pub fn traefik_route(path: &str, domain: &str) -> Owner {
-    owner_by_lines(path, &[format!("rule: \"Host(`{domain}`)\"")])
-}
-
 /// Is the nginx vhost at `path` the one serving the container published on
 /// `host_port`?
 ///
@@ -534,23 +525,6 @@ mod tests {
         );
         assert_eq!(fail2ban_jail(&p, "a.b.com"), Owner::Ours);
         assert_eq!(fail2ban_jail(&p, "a-b.com"), Owner::Theirs);
-    }
-
-    #[test]
-    fn the_traefik_legacy_name_names_a_different_live_domain() {
-        // `legacy_route_config_path("a-b.com")` is `a-b-com.yml`, which is
-        // `route_key("a.b.com")` — the file below. Deleting it on behalf of
-        // `a-b.com` is what this refuses.
-        let (_d, p) = tmpfile(concat!(
-            "http:\n",
-            "  routers:\n",
-            "    a-b-com:\n",
-            "      rule: \"Host(`a.b.com`)\"\n",
-            "      entryPoints:\n",
-            "        - web\n",
-        ));
-        assert_eq!(traefik_route(&p, "a.b.com"), Owner::Ours);
-        assert_eq!(traefik_route(&p, "a-b.com"), Owner::Theirs);
     }
 
     #[test]

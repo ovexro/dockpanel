@@ -413,15 +413,11 @@ async fn deploy_container(
     // Decide the TLS shape BEFORE anything runs — mirrors
     // `docker_apps::TlsIntent::from_request`'s own front-door discipline: a
     // request naming a mode it cannot honour is refused with nothing done,
-    // not a running container and a warning. `use_traefik` is always false
-    // here: a git deploy has exactly one reverse-proxy path (nginx), unlike
-    // Docker Apps, so the Traefik+provided refusal `from_request` can raise
-    // never fires for this caller.
+    // not a running container and a warning.
     let tls = super::docker_apps::TlsIntent::from_request(
         body.tls_mode.as_deref(),
         body.ssl_email.as_deref(),
         body.tls_certificate.as_deref(),
-        false,
     )
     .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 

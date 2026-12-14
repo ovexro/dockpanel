@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Removed — the Traefik reverse-proxy mode, which never routed a domain end to end
+
+Switching Docker app routing to Traefik wrote a route file and no nginx vhost, while the managed Traefik container published only `127.0.0.1:8880`, `8443` and `8080`, so nothing on the public ports 80 or 443 answered for the domain. The route file also pointed Traefik at `http://127.0.0.1:<port>`, which inside its own container is itself, so even a request sent to it directly got a 502, and Traefik v3.3's Docker provider is refused by current Docker (API 1.24 too old). On a panel installed without a domain it could not even start, because 8443 is the panel's own port. Checked on a fresh Debian 13 server running v2.265.2.
+
+The Reverse Proxy control in Settings, `/api/traefik/install`, `/api/traefik/uninstall`, `/api/traefik/status`, the agent's Traefik routes and the stored `reverse_proxy` setting are gone; Docker apps with a domain always get an nginx vhost. The Traefik entry in the app catalogue is unaffected. A server where Traefik was installed from the panel keeps its `dockpanel-traefik` container running on loopback until you remove it with `docker rm -f dockpanel-traefik`; its leftover route files in `/etc/dockpanel/traefik` can be deleted too.
+
 ## [2.265.2]
 
 ### Fixed — installing Traefik on a panel without a domain failed with a reference id and left a container that never ran

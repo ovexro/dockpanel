@@ -116,9 +116,8 @@ FE_TEMPLATES=$(grep -ohE '`[a-z0-9_]+\$\{[^}]*\}[a-z0-9_]*`' "$FE_SRC" \
                | sed -E 's/^`([a-z0-9_]+)\$\{[^}]*\}([a-z0-9_]*)`$/\1 \2/' | sort -u)
 
 # Keys a purpose-built backend route sets on the operator's behalf, so the panel
-# offers a control that never PUTs to /api/settings. `reverse_proxy` is the live
-# example: the nginx/Traefik selector calls /traefik/install, and routes/system.rs
-# writes the key. Discovered rather than exempted — an exemption list is the
+# offers a control that never PUTs to /api/settings (the retired `reverse_proxy`
+# selector was the example). Discovered rather than exempted — an exemption list is the
 # checklist this suite's header refuses to grow.
 BE_WRITTEN=$(grep -rhoE "INSERT INTO settings \(key[^)]*\) VALUES \('[a-z0-9_]+'" --include=*.rs "$BE" \
              | grep -oE "'[a-z0-9_]+'" | tr -d "'" | sort -u)

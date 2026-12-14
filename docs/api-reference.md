@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 843 REST endpoints (546 backend + 297 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 836 REST endpoints (543 backend + 293 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -760,9 +760,6 @@ leaves the stored value unchanged — there is no way to clear one through this 
 | DELETE | `/api/ssh-keys/{fingerprint}` | Remove SSH key |
 | GET/POST/POST | `/api/auto-updates/*` | Auto-update management |
 | GET/POST | `/api/backup-destinations` | Remote backup targets |
-| POST | `/api/traefik/install` | Install Traefik |
-| GET | `/api/traefik/status` | Traefik status |
-| POST | `/api/traefik/uninstall` | Remove Traefik |
 | GET | `/api/ws/metrics` | WebSocket live metrics |
 | GET | `/api/activity` | Activity audit log |
 | GET | `/api/system-logs` | System event log |
