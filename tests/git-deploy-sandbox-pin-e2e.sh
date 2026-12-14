@@ -339,6 +339,32 @@ else
   bad "reset.status is never read — a failed reset still reports a successful deploy"
 fi
 
+# An atomic deploy that cannot carry the previous release's shared content, or
+# cannot point public/ at the new release, or cannot restrict the deploy key,
+# fails instead of activating a release that serves empty data or a broken
+# document root.
+FLATSHIP=$(tr -d ' \t\n' <<< "$SHIPPED")
+for want in \
+  'asyncfncopy_from_previous(' \
+  ')->Result<(),String>{letSome(previous)' \
+  'copy_from_previous(&site,&releases,&shared_root,shared_dirs).await?;' \
+  'Couldnotmovetheexistingpublic/aside' \
+  'Couldnotlinkpublictothenewrelease' \
+  'Failedtorestrictthedeploykeytoitsowner'; do
+  case "$FLATSHIP" in
+    *"$want"*) ok "deploy.rs fails closed: $want" ;;
+    *) bad "deploy.rs lost its fail-closed step: $want" ;;
+  esac
+done
+for gone in 'let_=std::fs::rename(&public_link,&backup_dir)' \
+            'std::os::unix::fs::symlink(&public_target,&public_link).ok()' \
+            'set_permissions(&key_path,std::fs::Permissions::from_mode(0o600)).ok()'; do
+  case "$FLATSHIP" in
+    *"$gone"*) bad "a swallowed filesystem result is back in deploy.rs: $gone" ;;
+    *) ok "no swallowed result: $gone" ;;
+  esac
+done
+
 echo
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -600,15 +600,34 @@ fn link_shared(
     Ok(())
 }
 
+/// Run one `cp` of [`copy_from_previous`], failing with its own stderr.
+async fn cp_step(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let out = safe_command("cp")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("cp could not run: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not carry the previous release's shared content: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
 /// Move real content the active release holds at a shared path into an empty
-/// shared copy. Best-effort. The release belongs to the web user, so both ends
-/// are held open and `cp -a` copies any link inside as a link.
+/// shared copy. The release belongs to the web user, so both ends are held open
+/// and `cp -a` copies any link inside as a link. A copy that fails fails the
+/// deploy, before anything is activated: the release would otherwise link an
+/// empty shared directory over content the previous release still holds.
 async fn copy_from_previous(
     site: &PinnedDir,
     releases: &PinnedDir,
     shared_root: &PinnedDir,
     shared_dirs: &[&str],
-) {
+) -> Result<(), String> {
     let Some(previous) = site
         .entry("current")
         .ok()
@@ -617,7 +636,7 @@ async fn copy_from_previous(
         .filter(|id| is_release_id(id))
         .and_then(|id| releases.child(id, false).ok())
     else {
-        return;
+        return Ok(());
     };
 
     for shared in shared_dirs {
@@ -636,25 +655,24 @@ async fn copy_from_previous(
             };
             let empty = std::fs::read_dir(to.proc_path()).is_ok_and(|mut d| d.next().is_none());
             if empty {
-                let _ = safe_command("cp")
-                    .arg("-a")
-                    .arg(from.proc_path().join("."))
-                    .arg(to.proc_path().join("."))
-                    .output()
-                    .await;
+                let src = from.proc_path().join(".");
+                let dst = to.proc_path().join(".");
+                cp_step(&["-a".as_ref(), src.as_os_str(), dst.as_os_str()]).await?;
             }
         } else if meta.is_file() {
             let Ok(new) = to.entry(&to_name) else { continue };
             if std::fs::symlink_metadata(&new).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                let _ = safe_command("cp")
-                    .args(["-a", "--remove-destination"])
-                    .arg(&old)
-                    .arg(&new)
-                    .output()
-                    .await;
+                cp_step(&[
+                    "-a".as_ref(),
+                    "--remove-destination".as_ref(),
+                    old.as_os_str(),
+                    new.as_os_str(),
+                ])
+                .await?;
             }
         }
     }
+    Ok(())
 }
 
 /// Point `current` at `release_dir`.
@@ -817,7 +835,7 @@ pub async fn atomic_deploy(
     output_buf.push_str(&format!("==> Linked {} shared paths\n", shared_dirs.len()));
 
     // Copy shared items from previous release if this is the first deploy
-    copy_from_previous(&site, &releases, &shared_root, shared_dirs).await;
+    copy_from_previous(&site, &releases, &shared_root, shared_dirs).await?;
 
     // Run deploy script inside the release directory
     if let Some(script) = deploy_script {
@@ -900,14 +918,21 @@ pub async fn atomic_deploy(
         if needs_update {
             if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
                 // First atomic deploy: existing public/ is a real directory — move to shared as backup
-                if let Ok(backup_dir) = shared_root.entry("_pre_atomic_public_backup") {
-                    let _ = std::fs::rename(&public_link, &backup_dir);
-                }
+                let backup_dir = shared_root
+                    .entry("_pre_atomic_public_backup")
+                    .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
+                std::fs::rename(&public_link, &backup_dir)
+                    .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
                 output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
             } else {
-                let _ = std::fs::remove_file(&public_link);
+                if let Err(e) = std::fs::remove_file(&public_link)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("Could not replace the public link: {e}"));
+                }
             }
-            std::os::unix::fs::symlink(&public_target, &public_link).ok();
+            std::os::unix::fs::symlink(&public_target, &public_link)
+                .map_err(|e| format!("Could not link public to the new release: {e}"))?;
             output_buf.push_str("==> Created public → current/public symlink\n");
         }
     }
@@ -1042,7 +1067,8 @@ pub fn generate_deploy_key(domain: &str) -> Result<(String, String), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).ok();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to restrict the deploy key to its owner: {e}"))?;
     }
 
     let public_key = std::fs::read_to_string(&pub_path)
@@ -1555,7 +1581,8 @@ mod atomic_tree_tests {
             &pin(top.join("shared")),
             &["data", "wp-content/uploads"],
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(top.join("shared/data/f")).unwrap(), "kept");
         assert!(!top.join("shared/wp-content/uploads/keep").exists());
         std::fs::remove_dir_all(&top).ok();
