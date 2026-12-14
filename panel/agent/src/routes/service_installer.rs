@@ -346,8 +346,14 @@ async fn install_certbot() -> Result<Json<serde_json::Value>, ApiErr> {
         // Create systemd timer for auto-renewal
         let timer_unit = "[Unit]\nDescription=Certbot renewal timer\n\n[Timer]\nOnCalendar=*-*-* 00,12:00:00\nRandomizedDelaySec=3600\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
         let service_unit = "[Unit]\nDescription=Certbot renewal\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/certbot renew --quiet --deploy-hook \"systemctl reload nginx\"\n";
-        std::fs::write("/etc/systemd/system/certbot.timer", timer_unit).ok();
-        std::fs::write("/etc/systemd/system/certbot.service", service_unit).ok();
+        for (path, unit) in [
+            ("/etc/systemd/system/certbot.timer", timer_unit),
+            ("/etc/systemd/system/certbot.service", service_unit),
+        ] {
+            std::fs::write(path, unit).map_err(|e| {
+                err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Certbot installed but the renewal unit {path} could not be written: {e}"))
+            })?;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["daemon-reload"]).output()).await;
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["enable", "certbot.timer"]).output()).await;
         let _ = tokio::time::timeout(Duration::from_secs(30), safe_command("systemctl").args(["start", "certbot.timer"]).output()).await;
@@ -448,7 +454,9 @@ enabled = true
 enabled = true
 "#;
 
-    let _ = tokio::fs::write("/etc/fail2ban/jail.local", jail_config).await;
+    tokio::fs::write("/etc/fail2ban/jail.local", jail_config)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Fail2Ban installed but its jail config could not be written: {e}")))?;
 
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["enable", "fail2ban"]).output()).await;
     let _ = tokio::time::timeout(Duration::from_secs(120), safe_command("systemctl").args(["restart", "fail2ban"]).output()).await;
@@ -1831,7 +1839,8 @@ async fn configure_cloudflared(
     // Harden perms even if the file already existed with a looser mode.
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(token_env_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(token_env_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Restrict token file: {e}")))?;
     }
 
     // Write systemd service. The token is supplied via the 0600 EnvironmentFile

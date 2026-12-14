@@ -253,35 +253,45 @@ async fn forensic_snapshot() -> Result<Json<serde_json::Value>, ApiErr> {
 
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let dir = format!("/var/lib/dockpanel/forensics/snapshot-{ts}");
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot create the snapshot directory: {e}")))?;
+    // Names of the files that really landed: the response lists these, so a
+    // snapshot that lost a file does not claim to hold it.
+    let mut written: Vec<&str> = Vec::new();
+    let mut snap = |name: &'static str, content: &[u8]| {
+        match std::fs::write(format!("{dir}/{name}"), content) {
+            Ok(()) => written.push(name),
+            Err(e) => tracing::warn!("Forensic snapshot: could not write {name}: {e}"),
+        }
+    };
 
     // Capture running processes
     let ps = tokio::time::timeout(Duration::from_secs(15), safe_command("ps").args(["auxf"]).output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/processes.txt"), &ps);
+    snap("processes.txt", ps.as_bytes());
 
     // Capture network connections
     let ss = tokio::time::timeout(Duration::from_secs(15), safe_command("ss").args(["-tulnp"]).output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/network.txt"), &ss);
+    snap("network.txt", ss.as_bytes());
 
     // Capture established connections
     let ss_est = tokio::time::timeout(Duration::from_secs(15), safe_command("ss").args(["-tnp"]).output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/connections.txt"), &ss_est);
+    snap("connections.txt", ss_est.as_bytes());
 
     // Capture open files
     let lsof = tokio::time::timeout(Duration::from_secs(15), safe_command("lsof").args(["-nP", "+L1"]).output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/open_files.txt"), &lsof);
+    snap("open_files.txt", lsof.as_bytes());
 
     // Capture recent journal
     let journal = tokio::time::timeout(Duration::from_secs(15),
@@ -292,38 +302,38 @@ async fn forensic_snapshot() -> Result<Json<serde_json::Value>, ApiErr> {
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/journal.txt"), &journal);
+    snap("journal.txt", journal.as_bytes());
 
     // Capture who is logged in
     let who = tokio::time::timeout(Duration::from_secs(15), safe_command("who").output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/who.txt"), &who);
+    snap("who.txt", who.as_bytes());
 
     // Capture last logins
     let last = tokio::time::timeout(Duration::from_secs(15), safe_command("last").args(["-20"]).output()).await
         .ok().and_then(|r| r.ok())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/last.txt"), &last);
+    snap("last.txt", last.as_bytes());
 
     // Capture /etc/passwd current state
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/etc_passwd.txt"), &passwd);
+    snap("etc_passwd.txt", passwd.as_bytes());
 
     // Capture active terminal recordings
     let recordings = std::fs::read_dir("/var/lib/dockpanel/recordings")
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())
         .unwrap_or_default();
-    let _ = std::fs::write(format!("{dir}/active_recordings.txt"), recordings.join("\n"));
+    snap("active_recordings.txt", recordings.join("\n").as_bytes());
 
     tracing::info!("Forensic snapshot captured at {dir}");
 
     Ok(Json(serde_json::json!({
         "snapshot_dir": dir,
         "timestamp": chrono::Utc::now().to_rfc3339(),
-        "files": ["processes.txt", "network.txt", "connections.txt", "open_files.txt", "journal.txt", "who.txt", "last.txt", "etc_passwd.txt", "active_recordings.txt"],
+        "files": written,
     })))
 }
 
@@ -332,11 +342,14 @@ async fn db_backup() -> Result<Json<serde_json::Value>, ApiErr> {
     use crate::safe_cmd::safe_command;
 
     let backup_dir = "/var/backups/dockpanel";
-    let _ = std::fs::create_dir_all(backup_dir);
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot create the backup directory: {e}")))?;
     // This dump is the panel's entire database — users, sessions, api_keys and
     // `servers.agent_token` in cleartext. It must not be readable by anything
-    // but root; `create_dir_all` leaves 0755 behind.
-    let _ = std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o700));
+    // but root; `create_dir_all` leaves 0755 behind. A directory that cannot be
+    // closed means no dump is taken.
+    std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot restrict the backup directory to root: {e}")))?;
 
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let filename = format!("{backup_dir}/dockpanel-db-{ts}.sql.gz");
