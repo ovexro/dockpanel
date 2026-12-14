@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.265.0]
+
+### Fixed — the agent token could be readable at first start, and a failed permission change went unreported
+
+The agent token file was written with the process's default permissions and only then restricted, so it was briefly readable by other users, and the result of the restriction was discarded. It is now created owner-only, and a restriction that fails is logged as an error. A Traefik install now fails when its config directory cannot be created or made root-only, and a TLS key file that already existed with looser permissions is reported as failed when it cannot be restricted.
+
+### Fixed — a failed nginx SSL rollback was reported as only "config invalid"
+
+When a new SSL configuration failed `nginx -t`, the agent restored the non-SSL configuration and reloaded nginx, discarding both results. If the restore could not be written or nginx did not reload, the error now says so, including that the invalid configuration is still on disk.
+
+### Fixed — database dumps were created readable by other users
+
+A dump directory was created without restricting it, and the dump files were created with the default permissions, so their protection rested on a parent directory that only the installer locks down. Dump directories are now root-only and dump files are created owner-only. A directory that cannot be restricted fails the dump.
+
 ## [2.264.0]
 
 ### Fixed — an app or Git deploy could finish green with a data directory the app cannot write
