@@ -740,7 +740,7 @@ fn v6_is_internal(v6: std::net::Ipv6Addr) -> bool {
 
 /// True if an IP is one an SSRF guard must reject (loopback / private / link-local /
 /// ULA / CGNAT / IPv4-mapped-internal / unspecified).
-fn ip_is_internal(ip: std::net::IpAddr) -> bool {
+pub fn ip_is_internal(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4_is_internal(v4),
         std::net::IpAddr::V6(v6) => v6_is_internal(v6),

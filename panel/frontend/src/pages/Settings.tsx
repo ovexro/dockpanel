@@ -1628,6 +1628,24 @@ export default function Settings() {
                 <div className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-transform ${settings.security_geo_alert_enabled !== "false" ? "translate-x-5.5 left-0.5" : "left-0.5"}`} />
               </button>
             </div>
+            {/* Geo-IP lookup */}
+            <div className="px-5 py-3 flex items-center justify-between">
+              <div>
+                <p className="text-sm text-dark-100">Geo-IP Lookup</p>
+                <p className="text-xs text-dark-400">Look up the country and provider of sign-in addresses at ip-api.com. The address is sent over plain HTTP. Off: alerts for new addresses still fire, without a location</p>
+              </div>
+              <button onClick={async () => {
+                const current = settings.security_geo_lookup_enabled !== "false";
+                const newVal = !current;
+                try {
+                  await api.put("/settings", { security_geo_lookup_enabled: newVal ? "true" : "false" });
+                  setSettings(prev => ({ ...prev, security_geo_lookup_enabled: newVal ? "true" : "false" }));
+                  setMessage({ text: `Geo-IP lookup ${newVal ? "enabled" : "disabled"}`, type: "success" });
+                } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
+              }} className={`relative w-11 h-6 rounded-full transition-colors ${settings.security_geo_lookup_enabled !== "false" ? "bg-rust-500" : "bg-dark-600"}`}>
+                <div className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-transform ${settings.security_geo_lookup_enabled !== "false" ? "translate-x-5.5 left-0.5" : "left-0.5"}`} />
+              </button>
+            </div>
             {/* Session Recording */}
             <div className="px-5 py-3 flex items-center justify-between">
               <div>

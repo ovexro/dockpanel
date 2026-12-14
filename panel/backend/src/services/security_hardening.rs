@@ -42,14 +42,36 @@ pub struct GeoInfo {
     pub query: String,
 }
 
+/// An address that never leaves this machine's networks: nothing to look up, and nothing
+/// that should be sent to a third party. Loopback, RFC 1918, link-local, CGNAT, IPv6 ULA
+/// and link-local, plus the literal "unknown" that callers pass when no address was found.
+///
+/// This used to be `starts_with("192.168.") || starts_with("10.") || starts_with("172.")`,
+/// which skipped every public 172.x address (172.217.x is Google, 172.64.x is Cloudflare)
+/// and knew nothing of IPv6, so a private IPv6 client was sent to ip-api.com.
+fn is_local_address(ip: &str) -> bool {
+    ip == "unknown"
+        || ip
+            .parse::<std::net::IpAddr>()
+            .map(crate::helpers::ip_is_internal)
+            .unwrap_or(false)
+}
+
+/// Whether sign-in and registration addresses may be sent to ip-api.com. On by default;
+/// the **Geo-IP lookup** switch in Settings turns it off. Alerts for a new address still
+/// fire without it, just without a location.
+pub async fn geo_lookup_enabled(pool: &PgPool) -> bool {
+    get_setting_bool(pool, "security_geo_lookup_enabled", true).await
+}
+
 /// Look up geo-IP information for an IP address.
-/// Uses ip-api.com free tier (45 req/min, no key needed).
+/// Uses ip-api.com free tier (45 req/min, no key needed). The free tier answers over
+/// plain HTTP only, so the address is visible to anyone on the path; see
+/// `docs/guides/security-hardening.md` (Geo-IP Login Alerts).
 /// Returns None on failure (non-blocking, best-effort).
 pub async fn lookup_geo_ip(ip: &str) -> Option<GeoInfo> {
     // Skip private/local IPs
-    if ip == "unknown" || ip.starts_with("192.168.") || ip.starts_with("10.")
-        || ip.starts_with("172.") || ip == "127.0.0.1" || ip == "::1"
-    {
+    if is_local_address(ip) {
         return Some(GeoInfo {
             country: "Local".into(),
             city: "LAN".into(),
@@ -58,6 +80,8 @@ pub async fn lookup_geo_ip(ip: &str) -> Option<GeoInfo> {
             ..Default::default()
         });
     }
+    // Not an address at all: it would otherwise be pasted into the request path.
+    ip.parse::<std::net::IpAddr>().ok()?;
 
     let url = format!(
         "http://ip-api.com/json/{ip}?fields=status,country,city,isp,proxy,hosting,query"
@@ -323,6 +347,10 @@ pub async fn get_lockdown_state(pool: &PgPool) -> serde_json::Value {
 
 // ── Geo-IP Alert Notification (Feature 1) ───────────────────────────────
 
+fn or_unknown(s: &str) -> String {
+    if s.is_empty() { "unknown".into() } else { s.into() }
+}
+
 /// Send an alert to all admin notification channels about a suspicious login/register.
 pub async fn alert_suspicious_ip(
     pool: &PgPool,
@@ -332,6 +360,13 @@ pub async fn alert_suspicious_ip(
     geo: &GeoInfo,
 ) {
     let proxy_tag = if geo.proxy || geo.hosting { " ⚠️ PROXY/VPN/DATACENTER" } else { "" };
+    // No location when the lookup is switched off or ip-api.com did not answer.
+    let geo = &GeoInfo {
+        country: or_unknown(&geo.country),
+        city: or_unknown(&geo.city),
+        isp: or_unknown(&geo.isp),
+        ..geo.clone()
+    };
     let subject = format!(
         "🚨 Security Alert: {} from new IP{}",
         event, proxy_tag
@@ -456,4 +491,47 @@ pub async fn get_setting_bool(pool: &PgPool, key: &str, default: bool) -> bool {
         .flatten()
         .map(|v| v == "true")
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod geo_tests {
+    use super::*;
+
+    #[test]
+    fn private_and_local_addresses_are_never_looked_up() {
+        for ip in [
+            "unknown", "127.0.0.1", "10.1.2.3", "192.168.0.5", "172.16.0.1", "172.31.255.254",
+            "100.64.1.1", "169.254.1.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1",
+        ] {
+            assert!(is_local_address(ip), "{ip} must stay on this machine");
+        }
+    }
+
+    #[test]
+    fn public_addresses_that_start_like_a_private_range_are_looked_up() {
+        // The old prefix test skipped all of these.
+        for ip in ["172.217.14.206", "172.64.150.1", "172.32.0.1", "172.15.255.255", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(!is_local_address(ip), "{ip} is public");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_an_address_is_not_local_and_is_not_sent() {
+        assert!(!is_local_address("1.2.3.4/../x"));
+        assert!(!is_local_address(""));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_address_is_refused_before_any_request() {
+        assert!(lookup_geo_ip("1.2.3.4/../x").await.is_none());
+        assert!(lookup_geo_ip("").await.is_none());
+        let local = lookup_geo_ip("192.168.1.1").await.expect("local answer, no request");
+        assert_eq!(local.city, "LAN");
+    }
+
+    #[test]
+    fn a_missing_location_reads_unknown() {
+        assert_eq!(or_unknown(""), "unknown");
+        assert_eq!(or_unknown("Romania"), "Romania");
+    }
 }

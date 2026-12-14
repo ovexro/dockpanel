@@ -378,7 +378,11 @@ pub async fn login(
                 ).await;
             }
 
-            let geo = security_hardening::lookup_geo_ip(&ip_clone).await;
+            let geo = if security_hardening::geo_lookup_enabled(&pool).await {
+                security_hardening::lookup_geo_ip(&ip_clone).await
+            } else {
+                None
+            };
 
             // Write immutable audit log
             security_hardening::audit_log(
@@ -414,12 +418,13 @@ pub async fn login(
                 .flatten();
 
                 let is_new_ip = known.map(|(c,)| c <= 1).unwrap_or(true); // <=1 because we just logged it
-                if let Some(ref geo) = geo {
-                    if is_new_ip || geo.proxy || geo.hosting {
-                        security_hardening::alert_suspicious_ip(
-                            &pool, "Login", &email_clone, &ip_clone, geo,
-                        ).await;
-                    }
+                // Without a location (lookup off, or ip-api.com did not answer) a new
+                // address is still reported; only the proxy/datacenter flag is unknown.
+                let geo_known = geo.clone().unwrap_or_default();
+                if is_new_ip || geo_known.proxy || geo_known.hosting {
+                    security_hardening::alert_suspicious_ip(
+                        &pool, "Login", &email_clone, &ip_clone, &geo_known,
+                    ).await;
                 }
             }
         });
@@ -819,7 +824,11 @@ pub async fn register(
         let email_clone = user.email.clone();
         let pool = state.db.clone();
         tokio::spawn(async move {
-            let geo = security_hardening::lookup_geo_ip(&ip_clone).await;
+            let geo = if security_hardening::geo_lookup_enabled(&pool).await {
+                security_hardening::lookup_geo_ip(&ip_clone).await
+            } else {
+                None
+            };
 
             // Immutable audit log
             security_hardening::audit_log(
@@ -829,11 +838,9 @@ pub async fn register(
 
             // Alert admins about new registration (especially from proxy/datacenter IPs)
             if security_hardening::get_setting_bool(&pool, "security_geo_alert_enabled", true).await {
-                if let Some(ref geo) = geo {
-                    security_hardening::alert_suspicious_ip(
-                        &pool, "Registration", &email_clone, &ip_clone, geo,
-                    ).await;
-                }
+                security_hardening::alert_suspicious_ip(
+                    &pool, "Registration", &email_clone, &ip_clone, &geo.clone().unwrap_or_default(),
+                ).await;
             }
 
             // Feature 4: Record as suspicious if from proxy/datacenter

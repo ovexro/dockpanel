@@ -51,7 +51,7 @@ pub const ALLOWED_KEYS: &[&str] = &[
     // Registration + approval gates (read by routes/auth.rs)
     "self_registration_enabled", "security_approval_required",
     // Security toggles (read by services/security_hardening.rs)
-    "security_geo_alert_enabled", "security_session_recording",
+    "security_geo_alert_enabled", "security_geo_lookup_enabled", "security_session_recording",
     "security_db_backup_enabled", "security_canary_enabled",
     "security_lockdown_threshold", "security_lockdown_window_minutes",
     "security_site_rate_limit",

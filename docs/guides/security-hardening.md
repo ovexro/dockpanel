@@ -365,6 +365,10 @@ The panel decides per session and tells the agent inside the signed connection t
 
 When enabled, DockPanel alerts admins when a login or registration occurs from a new IP address, especially from VPN, proxy, or datacenter IPs. Configure in **Settings** > **Account** > **Security Hardening** section.
 
+**What leaves the server.** To name the country, city and provider, the panel sends each signed-in or registering public IP address to `ip-api.com`. Its free tier answers over plain HTTP only, so the address (and the answer) is visible to anyone on the network path, and the VPN/proxy/datacenter flag is whatever ip-api reports. Private, loopback, link-local and CGNAT addresses (IPv4 and IPv6) are never sent. Nothing else is sent: no email, no cookie, no panel name.
+
+To keep addresses on the server, switch **Geo-IP Lookup** off in the same section. Alerts for a new address then still fire, with the location shown as "unknown" and without the VPN/proxy flag, and the audit log records the address without a location. The same happens for a single login when ip-api does not answer. **Geo-IP Login Alerts** is the separate switch for the alerts themselves.
+
 ### Registration Approval Mode
 
 When enabled, new user registrations require admin approval before the user can login. Pending users appear in **Security** > **Approvals** tab. Enable in **Settings** > **Account** > **Security Hardening**.

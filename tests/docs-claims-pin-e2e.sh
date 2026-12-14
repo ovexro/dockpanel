@@ -249,7 +249,23 @@ else
            one-hundred-ninety one-hundred-ninety-one one-hundred-ninety-two
            one-hundred-ninety-three one-hundred-ninety-four one-hundred-ninety-five
            one-hundred-ninety-six one-hundred-ninety-seven one-hundred-ninety-eight
-           one-hundred-ninety-nine two-hundred"
+           one-hundred-ninety-nine two-hundred two-hundred-one two-hundred-two
+           two-hundred-three two-hundred-four two-hundred-five two-hundred-six
+           two-hundred-seven two-hundred-eight two-hundred-nine two-hundred-ten
+           two-hundred-eleven two-hundred-twelve two-hundred-thirteen
+           two-hundred-fourteen two-hundred-fifteen two-hundred-sixteen
+           two-hundred-seventeen two-hundred-eighteen two-hundred-nineteen
+           two-hundred-twenty two-hundred-twenty-one two-hundred-twenty-two
+           two-hundred-twenty-three two-hundred-twenty-four
+           two-hundred-twenty-five two-hundred-twenty-six two-hundred-twenty-seven
+           two-hundred-twenty-eight two-hundred-twenty-nine two-hundred-thirty
+           two-hundred-thirty-one two-hundred-thirty-two two-hundred-thirty-three
+           two-hundred-thirty-four two-hundred-thirty-five two-hundred-thirty-six
+           two-hundred-thirty-seven two-hundred-thirty-eight
+           two-hundred-thirty-nine two-hundred-forty two-hundred-forty-one
+           two-hundred-forty-two two-hundred-forty-three two-hundred-forty-four
+           two-hundred-forty-five two-hundred-forty-six two-hundred-forty-seven
+           two-hundred-forty-eight two-hundred-forty-nine two-hundred-fifty"
     n=0; want_word=""
     for w in $words; do n=$((n+1)); [ "$n" -eq "$rows" ] && want_word="$w"; done
     if [ "$p_assert" != "$sum" ]; then

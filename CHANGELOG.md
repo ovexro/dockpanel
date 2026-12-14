@@ -22,6 +22,10 @@ Removing a redirect rewrote its rule file, ran `nginx -t` and, when the test fai
 
 On a server without `cwebp` or `avifenc` the Site page's image optimisation tried `apt-get install` from inside the agent's sandbox (read-only system directories), which failed every time with "Read-only file system" and answered "not available. Install 'webp' package". It now installs through the same package helper every other installer uses (outside the sandbox, under the package lock, with the RHEL names `libwebp-tools` and `libavif-tools`), and a failed install says why. The RHEL package names are not checked on a real RHEL box yet.
 
+### Fixed — the sign-in geo lookup sent private IPv6 addresses and skipped public 172.x ones, and could not be switched off
+
+To name the country and provider in a sign-in alert, the panel sends the address to ip-api.com (free tier: plain HTTP). It decided what was "private" by string prefix: every public 172.x address (Google, Cloudflare) was treated as local and never looked up, and IPv6 was not recognised at all, so a private IPv6 client was sent out. It now uses the same range test as the other address guards (loopback, private, link-local, CGNAT, ULA; IPv4 and IPv6) and sends nothing that is not an address. **Settings > Account > Security Hardening** has a new **Geo-IP Lookup** switch (on by default) and the security guide now says what is sent and to whom. A new address now raises its alert even when the lookup is off or ip-api does not answer (the location reads "unknown"); before, no answer meant no alert.
+
 ## [2.265.1]
 
 ### Fixed — password protection of the whole site (path `/`) broke the nginx configuration
