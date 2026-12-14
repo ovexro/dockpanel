@@ -96,6 +96,12 @@ has  "$AGENT_SVC" 'async fn extract_payload' \
      "the payload is extracted to staging first, separately from the files"
 has  "$AGENT_SVC" 'from_mode(0o700)' \
      "staging is root-only — the dumps are the site's content in plaintext"
+has  "$AGENT_SVC" 'Failed to restrict staging dir to root' \
+     "a staging dir that cannot be made root-only fails the backup, it is not left open"
+has  "$AGENT_SVC" 'Failed to restrict staging root to root' \
+     "the shared staging root is checked too, not just the per-backup dir"
+has  "$AGENT_SVC" 'Failed restoring SQLite snapshot mode' \
+     "a SQLite snapshot whose mode cannot be restored fails instead of being archived with the wrong one"
 hasE "$AGENT_SVC" 'remove_dir_all\(&?stage' \
      "staging is always removed, including on the error path"
 has  "$AGENT_SVC" 'site root contains a reserved' \
@@ -179,6 +185,12 @@ has  "$DOC" 'contain files only' \
      "the guide is explicit that older archives hold no database"
 has  "$CLIDOC" 'never include databases' \
      "the CLI reference states the CLI limitation"
+
+hasE "$AGENT_SVC" 'Failed to restrict backup archive to root' \
+     "an archive that cannot be made 0600 is deleted and the backup fails (plaintext archive)"
+N=$(grep -c 'Failed to restrict backup archive to root' "$AGENT_SVC")
+[ "$N" -eq 2 ] && ok "both archive paths (gzip pipeline and direct tar) check the chmod" \
+                || bad "expected 2 archive chmod checks, found $N"
 
 echo
 printf 'PASS %d  FAIL %d\n' "$PASS" "$FAIL"

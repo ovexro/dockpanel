@@ -353,9 +353,19 @@ fn make_staging(tag: &str) -> Result<PathBuf, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        // The dumps staged here are plaintext: a directory that stays open is a
+        // leak, so a chmod that cannot land fails the backup.
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("Failed to restrict staging dir to root: {e}"));
+        }
         // The parent is shared by every staged backup; keep it closed too.
-        let _ = std::fs::set_permissions(staging_root(), std::fs::Permissions::from_mode(0o700));
+        if let Err(e) =
+            std::fs::set_permissions(staging_root(), std::fs::Permissions::from_mode(0o700))
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("Failed to restrict staging root to root: {e}"));
+        }
     }
     Ok(dir)
 }
@@ -797,7 +807,8 @@ fn copy_untrusted_sqlite_nofollow(src: &Path, dst: &Path, orig_mode: u32) -> Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(orig_mode & 0o777));
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(orig_mode & 0o777))
+            .map_err(|e| format!("Failed restoring SQLite snapshot mode: {e}"))?;
     }
     Ok(())
 }
@@ -1472,7 +1483,12 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_tar_gz, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) =
+                std::fs::set_permissions(&tmp_tar_gz, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&tmp_tar_gz);
+                return Err(format!("Failed to restrict backup archive to root: {e}"));
+            }
         }
         std::fs::rename(&tmp_tar_gz, &filepath).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_tar_gz);
@@ -1535,7 +1551,12 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&filepath, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) =
+                std::fs::set_permissions(&filepath, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&filepath);
+                return Err(format!("Failed to restrict backup archive to root: {e}"));
+            }
         }
     }
 
