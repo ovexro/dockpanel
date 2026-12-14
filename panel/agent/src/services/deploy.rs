@@ -935,6 +935,26 @@ pub async fn atomic_deploy(
                 .map_err(|e| format!("Could not link public to the new release: {e}"))?;
             output_buf.push_str("==> Created public → current/public symlink\n");
         }
+    } else {
+        // Static and PHP sites are served from `public/`. A release without one
+        // leaves the placeholder page in place (first deploy) or the link from an
+        // earlier release pointing at nothing; either way the deploy would read
+        // as clean over a site that does not show what was deployed. The
+        // non-atomic path says the same.
+        let meta = std::fs::symlink_metadata(&public_link);
+        if meta.as_ref().is_ok_and(|m| m.is_dir()) && panel_owned(&public_link) {
+            output_buf.push_str(
+                "==> NOTE: this repository has no public/ directory, and static and PHP sites \
+                 are served from one, so visitors still get the placeholder page. Move the \
+                 site's files under public/, or use a runtime that proxies to a process.\n",
+            );
+        } else if meta.is_ok_and(|m| m.file_type().is_symlink()) {
+            output_buf.push_str(
+                "==> NOTE: this release has no public/ directory, and static and PHP sites \
+                 are served from one, so the site's document root now points at nothing. \
+                 Move the site's files under public/.\n",
+            );
+        }
     }
 
     // Ensure correct ownership. Same split as the non-atomic path: this release

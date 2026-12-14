@@ -21,6 +21,12 @@ async fn install(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let acme_email = body["acme_email"].as_str().unwrap_or("admin@localhost");
 
+    // A busy host port is the operator's to free, so it is a 409 the panel shows
+    // as written; any other failure is an internal error with a reference.
+    if let Some(msg) = crate::services::traefik::install_blocked_by_port(&state.docker).await {
+        return Err((StatusCode::CONFLICT, msg));
+    }
+
     match crate::services::traefik::install(&state.docker, acme_email).await {
         Ok(status) => Ok(Json(serde_json::to_value(status).unwrap_or_default())),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),

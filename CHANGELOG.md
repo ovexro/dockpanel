@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — installing Traefik on a panel without a domain failed with a reference id and left a container that never ran
+
+Traefik publishes `127.0.0.1:8443`, and a panel installed without a domain listens on 8443 itself. Docker refused the bind, the operator got "Operation failed. Reference: …", and the status read "installed" for a container that had never started. The install now checks its host ports before it creates anything and answers with a 409 that names the port, and a container created for an install that cannot start is removed.
+
+### Fixed — an atomic git deploy of a repository without `public/` reported a clean deploy over the placeholder page
+
+Static and PHP sites are served from `public/`. The non-atomic deploy already said so when the repository had none; the atomic one said nothing, finished with "Zero-downtime deploy complete", and the site kept showing the placeholder (first deploy) or a link to nothing (a later release that dropped `public/`). The deploy output now carries the same note in both cases.
+
 ### Fixed — removing a redirect that nginx rejected answered ok
 
 Removing a redirect rewrote its rule file, ran `nginx -t` and, when the test failed, said nothing: the panel showed the redirect as gone while nginx kept serving it (it never reloaded), and the rejected file stayed on disk for every later test. The rule file is now put back and the removal is an error that says the redirect was kept, as removing a password protection already does.

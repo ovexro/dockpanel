@@ -10,6 +10,42 @@ const TRAEFIK_IMAGE: &str = "traefik:v3.3";
 const PROXY_NETWORK: &str = "dockpanel-proxy";
 const TRAEFIK_CONFIG_DIR: &str = "/etc/dockpanel/traefik";
 
+/// Host ports Traefik publishes, all on 127.0.0.1: (port, what it carries).
+/// 8443 is also the port the panel itself listens on in IP mode, so an install
+/// on a domainless box meets its own panel here.
+const HOST_PORTS: [(u16, &str); 3] = [(8880, "HTTP"), (8443, "HTTPS"), (8080, "dashboard")];
+
+/// The first of `ports` that something already listens on at 127.0.0.1, as a
+/// sentence for the operator. Only "address in use" counts: any other bind error
+/// is left for Docker to report with its own words.
+fn busy_port_message(ports: &[(u16, &str)]) -> Option<String> {
+    for (port, what) in ports {
+        if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", *port)) {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                return Some(format!(
+                    "Port {port} on 127.0.0.1 is already in use, so Traefik cannot publish its {what} \
+                     entrypoint there. When the panel runs without a domain it listens on 8443 itself; \
+                     free the port and install again."
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Why Traefik cannot be started because of a busy host port, or `None` when it
+/// can go ahead. A running Traefik holds its own ports, which must not read as a
+/// conflict; a container that exists but is stopped holds none, so it needs the
+/// ports free just like a fresh install does.
+pub async fn install_blocked_by_port(docker: &Docker) -> Option<String> {
+    if let Ok(info) = docker.inspect_container(TRAEFIK_CONTAINER, None).await {
+        if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+            return None;
+        }
+    }
+    busy_port_message(&HOST_PORTS)
+}
+
 #[derive(Serialize)]
 pub struct TraefikStatus {
     pub installed: bool,
@@ -114,20 +150,14 @@ pub async fn install(docker: &Docker, acme_email: &str) -> Result<TraefikStatus,
         "--log.level=INFO".into(),
     ];
 
+    // Host ports: Traefik stays behind nginx, which keeps 80/443 as the front door.
     let mut port_bindings = HashMap::new();
-    // Traefik listens on internal ports 8880/8443 — nginx stays on 80/443 as front-door
-    port_bindings.insert("80/tcp".to_string(), Some(vec![PortBinding {
-        host_ip: Some("127.0.0.1".to_string()),
-        host_port: Some("8880".to_string()),
-    }]));
-    port_bindings.insert("443/tcp".to_string(), Some(vec![PortBinding {
-        host_ip: Some("127.0.0.1".to_string()),
-        host_port: Some("8443".to_string()),
-    }]));
-    port_bindings.insert("8080/tcp".to_string(), Some(vec![PortBinding {
-        host_ip: Some("127.0.0.1".to_string()),
-        host_port: Some("8080".to_string()),
-    }]));
+    for (container_port, host_port) in [("80/tcp", HOST_PORTS[0].0), ("443/tcp", HOST_PORTS[1].0), ("8080/tcp", HOST_PORTS[2].0)] {
+        port_bindings.insert(container_port.to_string(), Some(vec![PortBinding {
+            host_ip: Some("127.0.0.1".to_string()),
+            host_port: Some(host_port.to_string()),
+        }]));
+    }
 
     let mut labels = HashMap::new();
     labels.insert("dockpanel.managed".to_string(), "true".to_string());
@@ -165,9 +195,12 @@ pub async fn install(docker: &Docker, acme_email: &str) -> Result<TraefikStatus,
     .await
     .map_err(|e| format!("Failed to create Traefik container: {e}"))?;
 
-    docker.start_container(TRAEFIK_CONTAINER, None::<StartContainerOptions<String>>)
-        .await
-        .map_err(|e| format!("Failed to start Traefik: {e}"))?;
+    if let Err(e) = docker.start_container(TRAEFIK_CONTAINER, None::<StartContainerOptions<String>>).await {
+        // A container that was created a moment ago and never ran would make the
+        // status read "installed" for an install that failed.
+        let _ = docker.remove_container(TRAEFIK_CONTAINER, None).await;
+        return Err(format!("Failed to start Traefik: {e}"));
+    }
 
     tracing::info!("Traefik installed and running on 127.0.0.1:8880 (HTTP), 127.0.0.1:8443 (HTTPS), 127.0.0.1:8080 (dashboard)");
 
@@ -412,4 +445,27 @@ mod route_key_tests {
 pub fn route_is_tls(domain: &str) -> Option<bool> {
     let config = std::fs::read_to_string(route_config_path(domain)).ok()?;
     Some(config.contains("tls:"))
+}
+
+#[cfg(test)]
+mod busy_port_tests {
+    use super::busy_port_message;
+
+    #[test]
+    fn a_listening_port_is_reported_by_number_and_name() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+        let port = held.local_addr().expect("local addr").port();
+        let msg = busy_port_message(&[(port, "HTTPS")]).expect("the held port is busy");
+        assert!(msg.contains(&port.to_string()), "{msg}");
+        assert!(msg.contains("HTTPS"), "{msg}");
+    }
+
+    #[test]
+    fn a_free_port_is_not_reported() {
+        let port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+            l.local_addr().expect("local addr").port()
+        };
+        assert_eq!(busy_port_message(&[(port, "HTTP")]), None);
+    }
 }
