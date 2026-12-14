@@ -410,6 +410,16 @@ case "$SVC_FLAT" in
 esac
 
 echo
+echo "── W: a jail root that cannot be made root-owned 0755 fails the enable ──"
+# sshd's ChrootDirectory refuses every login unless the jail root is root-owned
+# and not group/world writable. chown/chmod results were discarded, so the enable
+# reported success over an account that could never log in.
+must_contain "$SVC_FLAT" 'secure_jail_root(&jail).await?' \
+  "provision_tree stops when the jail root cannot be secured"
+must_contain "$SVC_FLAT" 'secure_jail_root(&new_jail).await?' \
+  "a domain rename stops when the new jail root cannot be secured"
+
+echo
 if [ "$FAIL" -eq 0 ]; then
   printf '\033[0;32mPASS %d  FAIL 0\033[0m\n' "$PASS"
 else

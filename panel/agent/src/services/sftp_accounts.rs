@@ -287,7 +287,7 @@ pub async fn move_account(old: &str, new: &str, uid: i32) -> Result<(), String> 
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let _ = safe_command_unsandboxed("chmod", &[]).args(["0755", &new_jail]).output().await;
+    secure_jail_root(&new_jail).await?;
     mount_jail(new).await?;
 
     set_home(uid, &new_jail).await?;
@@ -495,6 +495,26 @@ pub async fn provision(domain: &str, uid: i32, gid: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// Make the jail root root-owned and 0755, which sshd's ChrootDirectory demands:
+/// with any other owner or mode it refuses every login. A failure here must stop
+/// the enable, not leave an account that looks provisioned and cannot log in.
+async fn secure_jail_root(jail: &str) -> Result<(), String> {
+    for (cmd, arg) in [("chown", "root:root"), ("chmod", "0755")] {
+        let out = safe_command_unsandboxed(cmd, &[])
+            .args([arg, jail])
+            .output()
+            .await
+            .map_err(|e| format!("{cmd} {jail} failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{cmd} {arg} {jail} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Steps 3 to 6 of [`provision`]. `handed` turns true just before the site
 /// folder is re-owned, so the caller knows whether a rollback must hand it back.
 async fn provision_tree(
@@ -528,8 +548,7 @@ async fn provision_tree(
         ));
     }
     let jail = jail_root(domain);
-    let _ = safe_command_unsandboxed("chown", &[]).args(["root:root", &jail]).output().await;
-    let _ = safe_command_unsandboxed("chmod", &[]).args(["0755", &jail]).output().await;
+    secure_jail_root(&jail).await?;
 
     // 4. Bind-mount content/ onto the REAL, unmoved site directory.
     mount_jail(domain).await?;
