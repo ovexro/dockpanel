@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. One-hundred-ninety-four suites, **5225 assertions**, all green at the current commit:
+survivable. One-hundred-ninety-five suites, **5239 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -599,6 +599,7 @@ survivable. One-hundred-ninety-four suites, **5225 assertions**, all green at th
 | `website-routes-pin-e2e.sh` | 4 |
 | `nginx-write-fails-closed-pin-e2e.sh` | 14 |
 | `installer-security-fails-closed-pin-e2e.sh` | 11 |
+| `agent-token-traefik-ssl-fails-closed-pin-e2e.sh` | 14 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

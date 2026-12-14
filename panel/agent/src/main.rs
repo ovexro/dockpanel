@@ -19,6 +19,30 @@ use tracing_subscriber::EnvFilter;
 const SOCKET_PATH: &str = "/var/run/dockpanel/agent.sock";
 const CONFIG_DIR: &str = "/etc/dockpanel";
 
+/// Write the agent token owner-only FROM CREATION. A plain `fs::write` followed by
+/// a chmod leaves the token readable at the process umask in between, and the
+/// chmod's failure was thrown away; an existing looser file is re-chmodded here
+/// and that failure is returned.
+fn write_token_file(path: &str, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)?.write_all(token.as_bytes())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // `--print-unit` emits the compiled-in systemd unit and exits. This is how
@@ -113,11 +137,8 @@ async fn main() {
         let env_token = env_token.trim().to_string();
         if !env_token.is_empty() {
             // Sync env token to file so both sources stay consistent
-            std::fs::write(&token_path, &env_token).ok();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
+            if let Err(e) = write_token_file(&token_path, &env_token) {
+                tracing::error!("Could not sync AGENT_TOKEN to {token_path}: {e}; readers of the file will see a stale token");
             }
             tracing::info!("Using agent token from AGENT_TOKEN env var");
             env_token
@@ -127,12 +148,7 @@ async fn main() {
                 Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
                 _ => {
                     let t = uuid::Uuid::new_v4().to_string();
-                    std::fs::write(&token_path, &t).expect("Failed to write agent token");
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
-                    }
+                    write_token_file(&token_path, &t).expect("Failed to write agent token");
                     tracing::info!("Generated new agent token (saved to {token_path})");
                     t
                 }
@@ -144,12 +160,7 @@ async fn main() {
             Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => {
                 let t = uuid::Uuid::new_v4().to_string();
-                std::fs::write(&token_path, &t).expect("Failed to write agent token");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
-                }
+                write_token_file(&token_path, &t).expect("Failed to write agent token");
                 tracing::info!("Generated new agent token (saved to {token_path})");
                 t
             }
@@ -162,8 +173,10 @@ async fn main() {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(&token_path) {
             let perms = meta.permissions();
-            if perms.mode() & 0o777 != 0o600 {
-                std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).ok();
+            if perms.mode() & 0o777 != 0o600
+                && let Err(e) = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::error!("Could not restrict {token_path} to 0600: {e}; the agent token may be readable beyond root");
             }
         }
     }

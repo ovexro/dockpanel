@@ -35,7 +35,12 @@ pub async fn write_key_file(path: &str, content: &str) -> Result<(), String> {
         f.write_all(content.as_bytes())
             .await
             .map_err(|e| format!("Failed to write key: {e}"))?;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+        // `mode(0o600)` above only applies when the file is created; a key file
+        // that already existed keeps its old mode, so this chmod is what makes it
+        // private and a failure must not be reported as a written key.
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| format!("Failed to restrict key file to owner: {e}"))?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -1222,9 +1227,18 @@ pub(crate) async fn enable_ssl_for_site_locked(
         ssl_config.ssl_key = site_config.ssl_key.clone();
         let fallback = nginx::render_site_config(templates, domain, &ssl_config)
             .map_err(|e| format!("Rollback render error: {e}"))?;
-        tokio::fs::write(&config_path, &fallback).await.ok();
-        nginx::reload().await.ok();
-        return Err(format!("SSL nginx config invalid: {}", test_result.stderr));
+        let mut msg = format!("SSL nginx config invalid: {}", test_result.stderr);
+        match tokio::fs::write(&config_path, &fallback).await {
+            Ok(()) => {
+                if let Err(e) = nginx::reload().await {
+                    msg.push_str(&format!("; the non-SSL config was restored but nginx did not reload: {e}"));
+                }
+            }
+            Err(e) => msg.push_str(&format!(
+                "; the non-SSL config could not be restored ({e}), so the invalid SSL config is still on disk"
+            )),
+        }
+        return Err(msg);
     }
 
     nginx::reload()

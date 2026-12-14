@@ -44,17 +44,19 @@ pub async fn install(docker: &Docker, acme_email: &str) -> Result<TraefikStatus,
     ensure_network(docker).await?;
 
     // Create config and dynamic config directories
-    std::fs::create_dir_all(TRAEFIK_CONFIG_DIR).ok();
-    std::fs::create_dir_all(format!("{TRAEFIK_CONFIG_DIR}/dynamic")).ok();
+    std::fs::create_dir_all(format!("{TRAEFIK_CONFIG_DIR}/dynamic"))
+        .map_err(|e| format!("Cannot create the Traefik config directory: {e}"))?;
 
-    // Set restrictive permissions for ACME storage directory
+    // Set restrictive permissions for ACME storage directory. The container
+    // keeps its certificate keys here, so a directory left open fails the install.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
+        std::fs::set_permissions(
             TRAEFIK_CONFIG_DIR,
             std::fs::Permissions::from_mode(0o700),
-        );
+        )
+        .map_err(|e| format!("Cannot restrict the Traefik config directory to root: {e}"))?;
     }
 
     // Check if already exists
