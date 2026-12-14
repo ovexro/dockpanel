@@ -9,7 +9,7 @@
 # request failed with "Nginx config test failed", yet the file stayed on disk, so every
 # later test and reload on that box failed with it. Removing a protection answered ok
 # even when nginx -t failed, so the panel showed a site as open while nginx still
-# enforced the rule. Found on a real VPS (v2.265.0), not by a unit test.
+# enforced the rule. Found on a real VPS (v2.265.1), not by a unit test.
 #
 # Pure source analysis: no box, no network, no build. Comments are stripped.
 
