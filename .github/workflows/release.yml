@@ -180,17 +180,17 @@ jobs:
           echo "Linkage check:"
           file release/dockpanel-agent-linux-${{ matrix.arch }}
 
-      - name: Install cargo-sbom
+      - name: Install sbom-attest
         if: matrix.arch == 'amd64'
-        run: cargo install cargo-sbom --locked --version ^0.10 --force
+        run: cargo install sbom-attest --locked --version 0.4.9
 
       - name: Generate SBOMs (SPDX JSON)
         if: matrix.arch == 'amd64'
         run: |
-          cargo sbom --project-directory panel/agent   --output-format spdx_json_2_3 > release/dockpanel-agent.spdx.json
-          cargo sbom --project-directory panel/backend --output-format spdx_json_2_3 > release/dockpanel-api.spdx.json
-          cargo sbom --project-directory panel/cli     --output-format spdx_json_2_3 > release/dockpanel-cli.spdx.json
-          cargo sbom --project-directory panel/mcp     --output-format spdx_json_2_3 > release/dockpanel-mcp.spdx.json
+          sbom-attest generate --locked --target ${{ matrix.target }} --manifest-path panel/agent/Cargo.toml   --spdx release/dockpanel-agent.spdx.json
+          sbom-attest generate --locked --target ${{ matrix.target }} --manifest-path panel/backend/Cargo.toml --spdx release/dockpanel-api.spdx.json
+          sbom-attest generate --locked --target ${{ matrix.target }} --manifest-path panel/cli/Cargo.toml     --spdx release/dockpanel-cli.spdx.json
+          sbom-attest generate --locked --target ${{ matrix.target }} --manifest-path panel/mcp/Cargo.toml     --spdx release/dockpanel-mcp.spdx.json
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7

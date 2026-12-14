@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the release SBOMs describe the musl binaries they ship with
+
+cargo-sbom listed every crate in each lockfile for every platform: the agent's SBOM named 103 crates its static musl binary never compiles (windows-sys among them) and left out AWS-LC, the one C library it links. The four SBOMs are now written by sbom-attest from the graph cargo resolves for the release target.
+
 ## [2.265.1]
 
 ### Fixed — password protection of the whole site (path `/`) broke the nginx configuration
