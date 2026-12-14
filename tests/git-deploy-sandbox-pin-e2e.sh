@@ -228,7 +228,7 @@ fi
 # measured it, so both halves are pinned: the callers reach it, and it still
 # hands the tree over.
 if [ "$CHOWN_N" -ge 3 ] \
-   && grep -qE 'args\(\["-R", (&owner|"www-data:www-data")' <<< "$SHIPPED"; then
+   && grep -qE 'owner_step\("chown", &\["-R", (&owner|"www-data:www-data")' <<< "$SHIPPED"; then
   ok "and hand_tree_to_web_user still chowns the tree to the web/PHP-FPM user"
 else
   bad "hand_tree_to_web_user no longer chowns to the web/PHP-FPM user — every caller is now a no-op"
@@ -247,8 +247,8 @@ if grep -qE 'OsStr::new\("\.git"\)' <<< "$SHIPPED" \
 else
   bad "the handover no longer skips .git — the site can write config and hooks that root executes"
 fi
-if grep -qE 'args\(\["-R", "root:root", &git_dir\]\)' <<< "$SHIPPED" \
-   && grep -qE 'args\(\["-R", "go-rwx", &git_dir\]\)' <<< "$SHIPPED"; then
+if grep -qE 'owner_step\("chown", &\["-R", "root:root", &git_dir\]\)' <<< "$SHIPPED" \
+   && grep -qE 'owner_step\("chmod", &\["-R", "go-rwx", &git_dir\]\)' <<< "$SHIPPED"; then
   ok "and the repository is taken back for root, unreadable to anyone else"
 else
   bad "the repository is not reclaimed as root-only — a checkout inherited from v2.64.x stays writable"
@@ -257,7 +257,7 @@ fi
 # The site directory carries the sticky bit, or the application can simply
 # unlink a root-owned `.git` and leave a repository of its own in its place —
 # which would defeat every arm above without touching one of them.
-if grep -qE 'args\(\["1775", dir\]\)' <<< "$SHIPPED"; then
+if grep -qE 'owner_step\("chmod", &\["1775", dir\]\)' <<< "$SHIPPED"; then
   ok "and the site directory is sticky, so the site cannot replace .git wholesale"
 else
   bad "the site directory is not sticky — the application can unlink .git and plant its own"

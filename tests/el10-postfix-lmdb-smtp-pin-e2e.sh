@@ -354,6 +354,16 @@ else
   bad "the FastCGI cache directory chown is discarded again"
 fi
 
+DEPLOY_RS=panel/agent/src/services/deploy.rs
+if grep -q 'async fn hand_tree_to_web_user(dir: &str, site: &str) -> Result<(), String>' "$DEPLOY_RS" \
+   && ! grep -q 'let _ = safe_command' <<<"$(awk '/async fn hand_tree_to_web_user/,/^}/' "$DEPLOY_RS")" \
+   && ! grep -q 'hand_tree_to_web_user(.*)\.await;' "$DEPLOY_RS" \
+   && grep -q 'could not hand it to the site.s user' panel/agent/src/services/diagnostics.rs; then
+  ok "handing a deployed tree (and a created docroot) to the site's user fails the deploy when chown/chmod fails, and .git is never left the application's"
+else
+  bad "a deploy tree / docroot ownership failure is discarded again"
+fi
+
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

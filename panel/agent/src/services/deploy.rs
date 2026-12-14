@@ -189,44 +189,58 @@ fn discard_repo_we_do_not_own(site_dir: &str, output_buf: &mut String) {
 /// write a file that root then owns and executes.
 ///
 /// `site` names whose tree it is: `dir` can be a `/proc` handle on a release.
-async fn hand_tree_to_web_user(dir: &str, site: &str) {
+async fn hand_tree_to_web_user(dir: &str, site: &str) -> Result<(), String> {
     let Some(user) = crate::services::site_user::of_path(Path::new(site)) else {
         tracing::warn!("No user to hand {dir} to");
-        return;
+        return Ok(());
     };
     let owner = user.owner();
     let root_group = format!("root:{}", user.group);
+    // Every step is part of the promise: a tree the application cannot write
+    // breaks the site, and a `.git` that is still the application's is the
+    // escalation this split exists to stop. None may pass as success.
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_name() == std::ffi::OsStr::new(".git") {
                 continue;
             }
-            let _ = safe_command("chown")
-                .args(["-R", &owner, &entry.path().to_string_lossy()])
-                .output()
-                .await;
+            owner_step("chown", &["-R", &owner, &entry.path().to_string_lossy()]).await?;
         }
     }
 
-    let _ = safe_command("chown").args([&root_group, dir]).output().await;
+    owner_step("chown", &[&root_group, dir]).await?;
     // Group-writable so a deploy script running as the site's user can create
     // `vendor/` and the like; sticky for `.git`. No setgid: the agent's unit
     // restricts it, and asking for it fails the whole chmod.
-    let _ = safe_command("chmod").args(["1775", dir]).output().await;
+    owner_step("chmod", &["1775", dir]).await?;
 
     let git_dir = format!("{dir}/.git");
     if Path::new(&git_dir).exists() {
-        let _ = safe_command("chown")
-            .args(["-R", "root:root", &git_dir])
-            .output()
-            .await;
-        let _ = safe_command("chmod")
-            .args(["-R", "go-rwx", &git_dir])
-            .output()
-            .await;
+        owner_step("chown", &["-R", "root:root", &git_dir]).await?;
+        owner_step("chmod", &["-R", "go-rwx", &git_dir]).await?;
     }
 
     crate::services::host_env::label_php_writable_dirs(dir).await;
+    Ok(())
+}
+
+/// One ownership/mode step of [`hand_tree_to_web_user`], failing with the
+/// command's own stderr.
+async fn owner_step(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let out = safe_command(cmd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("{cmd} could not run: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{cmd} {} failed: {}",
+            args.last().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
 }
 
 /// Clone or pull a git repository to the site's webroot.
@@ -428,7 +442,7 @@ pub async fn clone_or_pull(
     // PHP-FPM runs as www-data and must be able to write the application's own
     // directory; root runs git and must not be steerable by what the application
     // writes. Both, without handing over `.git`.
-    hand_tree_to_web_user(&site_dir, &site_dir).await;
+    hand_tree_to_web_user(&site_dir, &site_dir).await?;
 
     // Get current commit hash
     let hash = safe_command("git")
@@ -825,8 +839,11 @@ pub async fn atomic_deploy(
 
                 // The script writes into the release (`vendor/`, build output),
                 // so its user needs the tree before it runs, not only after.
-                if !script_as_root {
-                    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await;
+                if !script_as_root
+                    && let Err(e) = hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await
+                {
+                    let _ = releases.remove(&release_id);
+                    return Err(format!("Could not hand the release to the site's user: {e}"));
                 }
 
                 let script_out = tokio::time::timeout(
@@ -899,7 +916,7 @@ pub async fn atomic_deploy(
     // has always been handed to www-data wholesale, which is why `list_releases`
     // could never read its commit hash back without an ownership exception — and
     // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await;
+    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
 
     // Clean up old releases (keep N most recent)
     for old in expired_releases(&releases, keep_releases) {
@@ -1405,7 +1422,8 @@ mod ownership_tests {
         let path = dir.to_str().unwrap().to_string();
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(hand_tree_to_web_user(&path, &path));
+            .block_on(hand_tree_to_web_user(&path, &path))
+            .expect("handing the tree over");
 
         assert!(
             owned_by_root(&format!("{path}/.git")),

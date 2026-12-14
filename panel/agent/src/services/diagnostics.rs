@@ -819,10 +819,17 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
 
             // Hand it to the site's user
             if let Some(user) = crate::services::site_user::of_path(std::path::Path::new(target)) {
-                let _ = safe_command("chown")
+                let out = safe_command("chown")
                     .args(["-R", &user.owner(), target])
                     .output()
-                    .await;
+                    .await
+                    .map_err(|e| format!("chown could not run: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Created {target} but could not hand it to the site's user: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
             }
 
             Ok(format!("Created document root: {target}"))
