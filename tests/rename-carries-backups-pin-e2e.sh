@@ -206,5 +206,10 @@ has "I1 the static path has a handler that needs no capture" "$F_ADBRRT" '.route
 hasnt "I2 and not the one that asks for a parameter the URL cannot supply" "$F_ADBRRT" '.delete(purge))'
 has "I3 it delegates rather than re-implementing the name check" "$F_PURGEDUMP" 'purge(Path("dump".to_string())).await'
 
+echo "── §J  a renamed SSL site is told its certificate still names the old domain"
+has "J1 the response carries the flag" "$F_BRENAME" '"ssl_reissue_needed":ssl_reissue_needed'
+has "J2 only an enabled certificate counts" "$F_BRENAME" 'letssl_reissue_needed=site.ssl_enabled&&site'
+has "J3 and only one in the site's own directory (a zone wildcard keeps covering)" "$F_BRENAME" 'starts_with(&format!("/etc/dockpanel/ssl/{old_domain}/"))'
+
 printf '\n%s\n' "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

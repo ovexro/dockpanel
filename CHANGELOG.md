@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — renaming a site with SSL said "ok" while its certificate still named the old domain
+
+A rename moves the certificate directory to the new name but cannot re-issue it, so browsers and the site's monitor rejected the site until a new certificate was issued, and nothing said so. The rename response now carries `ssl_reissue_needed`, the site page keeps a notice after the rename (the success line used to vanish with the closing form) and the rename form warns beforehand, and the panel notification is a warning that names the missing step. A site on a DNS-01 wildcard certificate is not flagged, since that certificate still covers a name inside its zone.
+
 ### Removed — the Traefik reverse-proxy mode, which never routed a domain end to end
 
 Switching Docker app routing to Traefik wrote a route file and no nginx vhost, while the managed Traefik container published only `127.0.0.1:8880`, `8443` and `8080`, so nothing on the public ports 80 or 443 answered for the domain. The route file also pointed Traefik at `http://127.0.0.1:<port>`, which inside its own container is itself, so even a request sent to it directly got a 502, and Traefik v3.3's Docker provider is refused by current Docker (API 1.24 too old). On a panel installed without a domain it could not even start, because 8443 is the panel's own port. Checked on a fresh Debian 13 server running v2.265.2.

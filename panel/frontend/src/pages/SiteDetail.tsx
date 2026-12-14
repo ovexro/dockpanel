@@ -221,6 +221,9 @@ export default function SiteDetail() {
   const [newDomain, setNewDomain] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameMsg, setRenameMsg] = useState("");
+  // Outlives the rename form, which closes on success: the certificate of a
+  // renamed site still names the old domain until a new one is issued.
+  const [renameNotice, setRenameNotice] = useState("");
 
   // FastCGI Cache
   const [cacheToggling, setCacheToggling] = useState(false);
@@ -830,6 +833,11 @@ export default function SiteDetail() {
       {showRename && (
         <div className="mb-4 p-4 rounded-lg bg-dark-800 border border-dark-600">
           <h3 className="text-sm font-medium text-dark-100 mb-3">Rename Domain</h3>
+          {site.ssl_enabled && (
+            <p className="mb-3 text-xs text-warn-400">
+              This site has an SSL certificate. A rename moves it but cannot re-issue it: it keeps naming {site.domain} until you issue a new one for the new domain.
+            </p>
+          )}
           <div className="flex items-center gap-3">
             <input type="text" value={newDomain} onChange={e => setNewDomain(e.target.value)}
               placeholder="new-domain.com"
@@ -838,8 +846,10 @@ export default function SiteDetail() {
               setRenaming(true);
               setRenameMsg("");
               try {
-                await api.put(`/sites/${id}/domain`, { new_domain: newDomain });
-                setRenameMsg(`Domain renamed to ${newDomain}`);
+                const r = await api.put<{ ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
+                setRenameNotice(r?.ssl_reissue_needed
+                  ? `Domain renamed to ${newDomain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one in the SSL section below.`
+                  : `Domain renamed to ${newDomain}.`);
                 setSite(s => s ? { ...s, domain: newDomain } : s);
                 setShowRename(false);
               } catch (e) { setRenameMsg(e instanceof Error ? e.message : "Rename failed"); }
@@ -854,6 +864,15 @@ export default function SiteDetail() {
           {renameMsg && (
             <p className={`mt-2 text-xs ${renameMsg.includes("renamed") ? "text-rust-400" : "text-danger-400"}`}>{renameMsg}</p>
           )}
+        </div>
+      )}
+
+      {renameNotice && (
+        <div className={`mb-4 px-4 py-3 rounded-lg text-sm flex items-start justify-between gap-3 ${
+          renameNotice.includes("SSL certificate") ? "bg-warn-500/10 text-warn-400 border border-warn-500/20" : "bg-rust-500/10 text-rust-400 border border-rust-500/20"
+        }`}>
+          <span>{renameNotice}</span>
+          <button onClick={() => setRenameNotice("")} className="text-xs underline shrink-0">Dismiss</button>
         </div>
       )}
 

@@ -3526,6 +3526,18 @@ pub async fn rename_domain(
         .await
         .ok();
 
+    // The certificate moved with the domain but still names the OLD one: the
+    // agent renames a directory, it cannot re-issue. Browsers and the site's
+    // monitor reject it until a new one is issued, so the caller must be told
+    // instead of seeing a plain "ok". Only a certificate in the site's OWN
+    // directory counts: a DNS-01 wildcard (`ssl_cert_path` naming the zone) is
+    // untouched by the rename and keeps covering a name inside that zone.
+    let ssl_reissue_needed = site.ssl_enabled
+        && site
+            .ssl_cert_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(&format!("/etc/dockpanel/ssl/{old_domain}/")));
+
     tracing::info!("Domain renamed: {old_domain} → {new_domain}");
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "site.rename_domain",
@@ -3535,14 +3547,22 @@ pub async fn rename_domain(
 
     notifications::notify_panel(&state.db, Some(claims.sub),
         &format!("Domain renamed: {old_domain} → {new_domain}"),
-        renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated"),
-        "info", "site", Some(&format!("/sites/{id}")),
+        &if ssl_reissue_needed {
+            format!(
+                "{} The SSL certificate still names {old_domain}: issue a new one for {new_domain} from the SSL section of the site page.",
+                renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated."),
+            )
+        } else {
+            renamed.get("message").and_then(|v| v.as_str()).unwrap_or("Site domain has been updated").to_string()
+        },
+        if ssl_reissue_needed { "warning" } else { "info" }, "site", Some(&format!("/sites/{id}")),
     ).await;
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "old_domain": old_domain,
         "new_domain": new_domain,
+        "ssl_reissue_needed": ssl_reissue_needed,
     })))
 }
 
