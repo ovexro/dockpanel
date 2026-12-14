@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.265.2]
+
 ### Fixed — installing Traefik on a panel without a domain failed with a reference id and left a container that never ran
 
 Traefik publishes `127.0.0.1:8443`, and a panel installed without a domain listens on 8443 itself. Docker refused the bind, the operator got "Operation failed. Reference: …", and the status read "installed" for a container that had never started. The install now checks its host ports before it creates anything and answers with a 409 that names the port, and a container created for an install that cannot start is removed.
@@ -25,6 +27,10 @@ On a server without `cwebp` or `avifenc` the Site page's image optimisation trie
 ### Fixed — the sign-in geo lookup sent private IPv6 addresses and skipped public 172.x ones, and could not be switched off
 
 To name the country and provider in a sign-in alert, the panel sends the address to ip-api.com (free tier: plain HTTP). It decided what was "private" by string prefix: every public 172.x address (Google, Cloudflare) was treated as local and never looked up, and IPv6 was not recognised at all, so a private IPv6 client was sent out. It now uses the same range test as the other address guards (loopback, private, link-local, CGNAT, ULA; IPv4 and IPv6) and sends nothing that is not an address. **Settings > Account > Security Hardening** has a new **Geo-IP Lookup** switch (on by default) and the security guide now says what is sent and to whom. A new address now raises its alert even when the lookup is off or ip-api does not answer (the location reads "unknown"); before, no answer meant no alert.
+
+### Security — updated the ECDSA library (ecdsa 0.17.1)
+
+- RUSTSEC-2026-0675: nonce reuse in P-521 signatures. The panel only verifies P-256 signatures (through `p256`), so it was not reachable; the update clears the advisory.
 
 ## [2.265.1]
 
