@@ -329,6 +329,13 @@ else
   bad "relay_configure ignores a failed postmap or reload"
 fi
 
+if has "$MAIL_CODE" 'run_checked("chown", &["opendkim:opendkim", &private_path]).await?' \
+   && has "$MAIL_CODE" 'run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?'; then
+  ok "a DKIM key or maildir that cannot be handed to its service account fails the request"
+else
+  bad "DKIM key / maildir ownership failures are discarded again"
+fi
+
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

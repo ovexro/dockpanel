@@ -1028,8 +1028,10 @@ async fn dkim_generate(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to read public key: {e}")))?;
 
     // Set permissions
-    let _ = safe_command("chmod").args(["600", &private_path]).output().await;
-    let _ = safe_command("chown").args(["opendkim:opendkim", &private_path]).output().await;
+    // OpenDKIM must be able to read the key and nobody else may: a failure here
+    // would leave a key the DNS record vouches for but nothing can sign with.
+    run_checked("chmod", &["600", &private_path]).await?;
+    run_checked("chown", &["opendkim:opendkim", &private_path]).await?;
 
     // Bind the new key to its domain. Generating a keypair and publishing the
     // public half in DNS is not DKIM: until the domain appears in OpenDKIM's
@@ -1065,8 +1067,8 @@ async fn domain_configure(
     tokio::fs::create_dir_all(&maildir).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create maildir: {e}")))?;
 
-    // Set ownership to vmail user
-    let _ = safe_command("chown").args(["-R", "vmail:vmail", &maildir]).output().await;
+    // Set ownership to vmail user: a root-owned maildir cannot be delivered into.
+    run_checked("chown", &["-R", "vmail:vmail", &maildir]).await?;
 
     tracing::info!("Mail domain configured: {domain}");
     Ok(ok(&format!("Domain {domain} configured")))
@@ -2584,6 +2586,23 @@ async fn tls_enforce(Json(body): Json<serde_json::Value>) -> Result<Json<serde_j
 }
 
 // ── Helper ──────────────────────────────────────────────────────────────
+
+/// Run a system command that a handler's success depends on; a non-zero exit or
+/// a command that cannot start is the handler's error, with the command's stderr.
+async fn run_checked(cmd: &str, args: &[&str]) -> Result<(), ApiErr> {
+    let out = safe_command(cmd)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{cmd} could not run: {e}")))?;
+    if !out.status.success() {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        ));
+    }
+    Ok(())
+}
 
 /// Like [`write_file_atomic`] for a file that holds a secret: the temporary file
 /// is created 0600, so the content is never readable by anyone else, not even
