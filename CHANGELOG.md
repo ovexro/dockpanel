@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.263.0]
+
+### Fixed — enabling SFTP could report success over an account that cannot log in
+
+The SFTP jail root must be owned by root and mode 0755 or sshd refuses the login. The agent ignored a failed `chown` or `chmod` on it, in the provisioning step and in a domain rename, so the panel showed SFTP as on while every login was refused. Either failure is now an error and the flag stays off.
+
+### Fixed — the mail relay could report "configured" with a world-readable password file or a map Postfix could not read
+
+The relay's SMTP password file is now created 0600 from the start instead of being written and tightened afterwards, and a failed `postmap` or Postfix reload is reported instead of discarded.
+
+### Fixed — mail changes could report success when the mail system could not use them
+
+A failed `postmap` on the virtual mailbox or alias map, a DKIM key or mailbox directory that could not be handed to its service account (also on restore), a Dovecot users file that could not be handed to the `dovecot` group, and a mailbox backup archive that could not be restricted to 0600 were all discarded. Each now fails the request with the command's own message; a half-written users file or archive is removed.
+
+### Fixed — a FastCGI cache directory nginx cannot write was reported as a working or purged cache
+
+Applying a site's nginx config and purging its cache both recreate the cache directory and hand it to the nginx account. If that failed, the cache silently stopped working while the panel said it was on. It is now an error.
+
+### Fixed — a deploy could succeed with a tree the site cannot write, or a `.git` the application still owns
+
+After a Git deploy the tree is handed to the site's user and `.git` is taken back for root. Each step's failure was discarded, so a deploy could finish green with a site that could not write its own files, or with a repository the application could replace. A failed step now fails the deploy and removes the half-prepared release. A document root created by diagnostics that cannot be handed to the site's user is reported as an error too.
+
 ## [2.262.0]
 
 ### Fixed — a crashed Git deploy could be "rolled back" to a deploy that has no image, or not at all, in silence
