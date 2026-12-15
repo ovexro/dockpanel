@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a password-protected site lost its protection when it was renamed
+
+The rename moved the site's nginx auth include to the new name but left its body alone, and that body names the site's htpasswd file by path. After the rename the include pointed at a file that no longer existed, so nginx could not open it and the site answered 403 to the correct password (found on a test server by renaming a site that had password protection and a certificate). The auth include is now rewritten as it moves, through the same journal as the rest of the rename, so a failed rename also puts its original body back.
+
 ## [2.265.3]
 
 ### Fixed — a rename that nginx rejected left the site half under its new name

@@ -810,6 +810,18 @@ impl RenameJournal {
         Ok(())
     }
 
+    /// Move `from` to `to` with its body passed through `edit`, and remember it
+    /// only if it happened. For a file whose CONTENT names the old domain, so a
+    /// plain rename would leave it pointing at a path that no longer exists.
+    fn rename_rewriting(&mut self, from: &str, to: &str, edit: impl Fn(&str) -> String) -> std::io::Result<()> {
+        let body = std::fs::read_to_string(from)?;
+        let displaced = std::fs::read_to_string(to).ok();
+        std::fs::write(to, edit(&body))?;
+        self.rewrote(from, &body, to, displaced, false);
+        std::fs::remove_file(from).ok();
+        Ok(())
+    }
+
     fn rewrote(&mut self, old_path: &str, old_content: &str, new_path: &str, displaced: Option<String>, vhost: bool) {
         self.steps.push(RenameStep::Rewritten {
             old_path: old_path.to_string(),
@@ -1148,10 +1160,24 @@ async fn rename_site(
     for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd"] {
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
-        if std::path::Path::new(&old_file).exists()
-            && let Err(e) = journal.rename(&old_file, &new_file)
-        {
-            tracing::warn!("Could not move {old_file} to {new_file}: {e}");
+        if std::path::Path::new(&old_file).exists() {
+            // The auth include names the site's htpasswd file by path, and that
+            // file moves below: a plain rename left every password-protected
+            // site pointing at a file that was gone, so nginx could not open it
+            // and the site answered 403 to the right password.
+            let moved = if *dir == "/etc/nginx/auth" {
+                journal.rename_rewriting(&old_file, &new_file, |body| {
+                    body.replace(
+                        &format!("/etc/nginx/htpasswd/{old_domain};"),
+                        &format!("/etc/nginx/htpasswd/{new_domain};"),
+                    )
+                })
+            } else {
+                journal.rename(&old_file, &new_file)
+            };
+            if let Err(e) = moved {
+                tracing::warn!("Could not move {old_file} to {new_file}: {e}");
+            }
         }
         // Also handle files without .conf extension (htpasswd)
         let old_plain = format!("{dir}/{old_domain}");
@@ -3374,6 +3400,26 @@ mod rename_journal_tests {
         let mut j = RenameJournal::new("b.test");
         j.rewrote(&t.at("old.jail"), "original", &t.at("new.jail"), Some("other".into()), false);
         assert!(!j.undo().await.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_names_the_old_domain_is_rewritten_on_the_way_and_comes_back_whole() {
+        let t = Scratch::new();
+        let body = "auth_basic_user_file /etc/nginx/htpasswd/a.test;\nlocation /x { auth_basic_user_file /etc/nginx/htpasswd/a.test; }\n";
+        std::fs::write(t.at("old.conf"), body).unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename_rewriting(&t.at("old.conf"), &t.at("new.conf"), |b| {
+            b.replace("/etc/nginx/htpasswd/a.test;", "/etc/nginx/htpasswd/b.test;")
+        })
+        .unwrap();
+        let moved = std::fs::read_to_string(t.at("new.conf")).unwrap();
+        assert_eq!(moved.matches("htpasswd/b.test;").count(), 2, "{moved}");
+        assert!(!moved.contains("htpasswd/a.test"), "{moved}");
+        assert!(!Path::new(&t.at("old.conf")).exists());
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert_eq!(std::fs::read_to_string(t.at("old.conf")).unwrap(), body);
+        assert!(!Path::new(&t.at("new.conf")).exists());
     }
 
     #[tokio::test]

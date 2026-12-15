@@ -156,6 +156,12 @@ has "D6 the certificate directory (moved)" "$F_RENAME" 'journal.rename(&old_ssl,
 has "D7 the certificate directory (copied)" "$F_RENAME" 'journal.copied(&new_ssl);'
 has "D8 the nginx logs"     "$F_RENAME" 'journal.rename(&old_log,&new_log)'
 has "D9 the redirect, auth and htpasswd files" "$F_RENAME" 'journal.rename(&old_file,&new_file)'
+# ⛔ THE ARM THAT MATTERS FOR PASSWORD PROTECTION. The auth include names the
+# site's htpasswd file by PATH, so moving the file under the new name and leaving
+# its body alone points every protected site at a file that is gone: nginx cannot
+# open it and answers 403 to the right password. Found on a real box 2026-12-15.
+has "D9b the auth include is rewritten as it moves" "$F_RENAME" 'journal.rename_rewriting(&old_file,&new_file,|body|{'
+has "D9c and the htpasswd path in it follows the domain" "$F_RENAME" '&format!("/etc/nginx/htpasswd/{new_domain};")'
 has "D10 the extension-less htpasswd file"     "$F_RENAME" 'journal.rename(&old_plain,&new_plain)'
 has "D11 the parked vhost of a disabled site"  "$F_RENAME" 'journal.rewrote(&old_parked,&parked,&new_parked,displaced_parked,false);'
 has "D12 the fail2ban jail" "$F_RENAME" 'journal.rewrote(&old_jail_path,&jail_content,&new_jail_path,displaced_jail,false);'
