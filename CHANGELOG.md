@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.265.3]
+
 ### Fixed — a rename that nginx rejected left the site half under its new name
 
 Renaming a site moves the webroot, the certificate directory, the nginx logs, the PHP-FPM pools, the fail2ban jail, the redirect and password files, the parked vhost of a disabled site and the backup trees. When the final nginx test failed, the rollback put back the vhost, the pools, the webroot and the backup trees and nothing else: the certificate, the logs, the jail, the redirect and password files and the parked vhost stayed under the new name, and the archives renamed inside a backup tree kept their new prefix. The site then lost its password protection and its HTTPS certificate under the old name, with the rename reported as failed. A reload that failed after a valid test was worse, because the files stayed under the new name while the panel kept the old one. The rename now records every step in one journal and every failure walks it back in reverse; a step that cannot be put back is named in the error. The webroot is also put back only if this rename moved it.
