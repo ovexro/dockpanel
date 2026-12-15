@@ -48,7 +48,7 @@ hasnt 'std::fs::write(&redirects_file,format!("{cleaned}\n")).ok()' \
 
 echo
 echo "§2 rename: the old jail is deleted only after the new one is written"
-has   'matchstd::fs::write(&new_jail_path,updated){Ok(())=>{std::fs::remove_file(&old_jail_path).ok();}' \
+has   'matchstd::fs::write(&new_jail_path,updated){Ok(())=>{journal.rewrote(&old_jail_path,&jail_content,&new_jail_path,displaced_jail,false);journal.fail2ban_touched=true;std::fs::remove_file(&old_jail_path).ok();}' \
       "the old fail2ban jail is removed only in the Ok arm of the new jail's write"
 hasnt 'std::fs::write(&new_jail_path,updated).ok();' \
       "the new jail write is not discarded"

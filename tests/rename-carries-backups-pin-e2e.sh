@@ -87,7 +87,7 @@ done
 F_ANGINX=$(subj "$ANGINX")
 F_TREES=$(fnbody  "$ANGINX" "fn domain_backup_trees("   | subjin)
 F_OCC=$(fnbody    "$ANGINX" "fn dir_is_occupied("        | subjin)
-F_UNDO=$(fnbody   "$ANGINX" "fn undo_backup_carry("      | subjin)
+F_UNDO=$(fnbody   "$ANGINX" "async fn undo(&self) -> RollbackReport" | sed '/^    }$/q' | subjin)
 F_RENAME=$(fnbody "$ANGINX" "async fn rename_site("      | subjin)
 F_PURGEDUMP=$(fnbody "$ADBR" "async fn purge_dump("      | subjin)
 F_ADBRRT=$(fnbody "$ADBR"   "pub fn router("             | subjin)
@@ -120,8 +120,8 @@ echo "── §B  the handler actually uses them, and the result of the move is 
 has "B1 the handler resolves the trees once"  "$F_RENAME" 'domain_backup_trees(&old_domain,new_domain)'
 # ⭐ THE ARM THAT MATTERS. `.ok()` here is the whole defect wearing the fix's
 # clothes: it moves what it can, discards ENOTEMPTY, and answers success.
-has "B2 the move is matched, not discarded"   "$F_RENAME" 'matchstd::fs::rename(old_tree,new_tree){'
-hasnt "B3 and never swallowed"                "$F_RENAME" 'std::fs::rename(old_tree,new_tree).ok()'
+has "B2 the move is matched, not discarded"   "$F_RENAME" 'matchjournal.rename(old_tree,new_tree){'
+hasnt "B3 and never swallowed"                "$F_RENAME" 'journal.rename(old_tree,new_tree).ok()'
 has "B4 a moved tree is remembered so it can be put back" "$F_RENAME" 'carried.push((old_tree.clone(),new_tree.clone()));'
 has "B5 a moved tree is re-hardened, because rename preserves the source mode" "$F_RENAME" 'services::backups::secure_backup_tree();'
 
@@ -137,16 +137,38 @@ has "C3 only when there is something to move" "$F_RENAME" 'ifstd::path::Path::ne
 # ⛔ The precondition is worthless below the first move: by then the cheap
 # refusal is gone and the webroot has already changed name.
 before "C4 the precondition runs BEFORE the webroot moves" "$F_RENAME" \
-  'dir_is_occupied(new_tree)' 'std::fs::rename(&old_dir,&new_dir)'
+  'dir_is_occupied(new_tree)' 'journal.rename(&old_dir,&new_dir)'
 has "C5 doubt counts as occupied"             "$F_OCC" 'Err(_)=>true'
 has "C6 and only NotFound counts as free"     "$F_OCC" 'ErrorKind::NotFound=>false'
 
 echo "── §D  the rollback is symmetric"
-# 1 definition + 3 call sites: the carry's own failure, and BOTH nginx -t
-# branches. Counted, not merely present — deleting one call leaves the other two.
-eq  "D1 the undo is wired at every abort"     "$(occ "$F_ANGINX" 'undo_backup_carry(')" 4
-has "D2 it puts trees back most-recent-first" "$F_UNDO" 'carried.iter().rev()'
+# One journal records every step and ONE undo walks it, so the five aborts below
+# cannot drift apart again. They used to be three hand-written lists that put back
+# the vhost, the pools, the webroot and the backup trees and nothing else.
+eq  "D1 every abort asks the journal to undo"  "$(occ "$F_RENAME" 'journal.undo().await')" 5
+hasnt "D1b and no hand-written list is left"    "$F_ANGINX" 'undo_backup_carry('
+has "D2 it puts steps back most-recent-first" "$F_UNDO" 'self.steps.iter().rev()'
 has "D3 and never silently"                   "$F_UNDO" 'tracing::error!('
+has "D4 and says which step it could not put back" "$F_UNDO" 'report.stuck.push('
+# The steps whose undo was missing: each of these goes through the journal.
+has "D5 the webroot"        "$F_RENAME" 'journal.rename(&old_dir,&new_dir)'
+has "D6 the certificate directory (moved)" "$F_RENAME" 'journal.rename(&old_ssl,&new_ssl)'
+has "D7 the certificate directory (copied)" "$F_RENAME" 'journal.copied(&new_ssl);'
+has "D8 the nginx logs"     "$F_RENAME" 'journal.rename(&old_log,&new_log)'
+has "D9 the redirect, auth and htpasswd files" "$F_RENAME" 'journal.rename(&old_file,&new_file)'
+has "D10 the extension-less htpasswd file"     "$F_RENAME" 'journal.rename(&old_plain,&new_plain)'
+has "D11 the parked vhost of a disabled site"  "$F_RENAME" 'journal.rewrote(&old_parked,&parked,&new_parked,displaced_parked,false);'
+has "D12 the fail2ban jail" "$F_RENAME" 'journal.rewrote(&old_jail_path,&jail_content,&new_jail_path,displaced_jail,false);'
+has "D13 the PHP-FPM pools" "$F_RENAME" 'journal.pool(version,&old_pool_path,&pool_content);'
+has "D14 the archives renamed inside a moved tree" "$F_RENAME" 'journal.rename(&std::path::Path::new(&moved_dir).join(&name)'
+# A reload that fails after a valid test used to leave the files under the new
+# name while the panel kept the old one.
+before "D15 a failed reload rolls back, before it answers" "$F_RENAME" 'Configvalidbutreloadfailed' 'Domainrenamedfrom'
+has "D16 and it says so"    "$F_RENAME" 'Therenamewasrolledbackand'
+# The directory is put back only if THIS rename moved it: the old test was
+# `new_dir.exists()`, which moved a stranger's directory onto the old name when
+# the site had no webroot of its own.
+hasnt "D17 no unconditional directory put-back" "$F_RENAME" 'ifstd::path::Path::new(&new_dir).exists(){'
 
 echo "── §E  the panel keeps the rows in step with the files"
 has "E1 a minimum agent is named"             "$F_BRENAME" 'BACKUP_CARRY_MIN_AGENT'

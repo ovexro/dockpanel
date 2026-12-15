@@ -690,7 +690,6 @@ async fn get_site(
     }))
 }
 
-/// POST /nginx/sites/{domain}/rename — Rename a site's domain.
 /// Copy the files directly inside `src` into `dst`, creating `dst`.
 ///
 /// Shallow on purpose: a certificate directory is a flat set of PEMs, and a
@@ -750,36 +749,143 @@ fn dir_is_occupied(path: &str) -> bool {
     }
 }
 
-/// Put carried trees back, most recent move first.
+/// One change the rename made on disk, kept so a rename that fails can put it back.
+enum RenameStep {
+    /// `from` was renamed to `to`: a directory, a log, a certificate directory,
+    /// a redirect or password file, a backup tree, an archive.
+    Moved { from: String, to: String },
+    /// `new_path` was written with a rewritten copy of `old_path`, and `old_path`
+    /// was removed. `displaced` is what `new_path` held before, if anything did;
+    /// `vhost` marks the site's own nginx config, the one whose restoration the
+    /// error message reports.
+    Rewritten { old_path: String, old_content: String, new_path: String, displaced: Option<String>, vhost: bool },
+    /// `path` did not exist and was created as a copy of a directory that stays.
+    Copied { path: String },
+    /// A PHP-FPM pool moved to the new name: its version, old config path, old body.
+    Pool { version: String, old_path: String, content: String },
+}
+
+/// What a rollback left undone.
+struct RollbackReport {
+    /// A vhost that already sat at the destination was put back.
+    displaced_restored: bool,
+    /// Steps that could not be undone, each worded for the operator.
+    stuck: Vec<String>,
+}
+
+impl RollbackReport {
+    /// Sentence appended to the error, so a rename that could not be fully undone
+    /// says which files are now under the wrong name.
+    fn stuck_note(&self) -> String {
+        if self.stuck.is_empty() {
+            String::new()
+        } else {
+            format!(" These could not be put back: {}.", self.stuck.join("; "))
+        }
+    }
+}
+
+/// Everything a rename changed, in the order it changed it.
 ///
-/// Best-effort by necessity — it runs on a path that is already failing — but
-/// never silent. A tree that cannot be put back is an archive the panel will
-/// look for under the old name and not find, which is the exact defect the
-/// carry exists to prevent, so both paths go into the log at ERROR.
-fn undo_backup_carry(carried: &[(String, String)], old_domain: &str) {
-    for (old_tree, new_tree) in carried.iter().rev() {
-        if let Err(e) = std::fs::rename(new_tree, old_tree) {
-            tracing::error!(
-                "Rolling back the rename of {old_domain}, but {new_tree} could not be put back                  at {old_tree}: {e}. Those archives are on disk under the new name while the                  panel will look for them under the old one."
-            );
+/// Every step that touches the disk goes through here, so the undo cannot drift
+/// from the doing. It used to be three copies of a hand-written list that put
+/// back the vhost, the pools, the webroot and the backup trees and nothing else:
+/// a rename that nginx then rejected left the certificate, the logs, the fail2ban
+/// jail, the password and redirect files and the parked vhost under the NEW name.
+struct RenameJournal {
+    new_domain: String,
+    steps: Vec<RenameStep>,
+    fail2ban_touched: bool,
+}
+
+impl RenameJournal {
+    fn new(new_domain: &str) -> Self {
+        Self { new_domain: new_domain.to_string(), steps: Vec::new(), fail2ban_touched: false }
+    }
+
+    /// Rename `from` to `to`, and remember it only if it happened.
+    fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+        std::fs::rename(from, to)?;
+        self.steps.push(RenameStep::Moved { from: from.to_string(), to: to.to_string() });
+        Ok(())
+    }
+
+    fn rewrote(&mut self, old_path: &str, old_content: &str, new_path: &str, displaced: Option<String>, vhost: bool) {
+        self.steps.push(RenameStep::Rewritten {
+            old_path: old_path.to_string(),
+            old_content: old_content.to_string(),
+            new_path: new_path.to_string(),
+            displaced,
+            vhost,
+        });
+    }
+
+    fn copied(&mut self, path: &str) {
+        self.steps.push(RenameStep::Copied { path: path.to_string() });
+    }
+
+    fn pool(&mut self, version: &str, old_path: &str, content: &str) {
+        self.steps.push(RenameStep::Pool {
+            version: version.to_string(),
+            old_path: old_path.to_string(),
+            content: content.to_string(),
+        });
+    }
+
+    /// Put everything back, most recent step first.
+    ///
+    /// Best-effort by necessity, since it runs on a path that is already failing,
+    /// but never silent: a step that cannot be undone is logged at ERROR and
+    /// returned, so the error the operator sees names it.
+    async fn undo(&self) -> RollbackReport {
+        let mut report = RollbackReport { displaced_restored: false, stuck: Vec::new() };
+        for step in self.steps.iter().rev() {
+            match step {
+                RenameStep::Moved { from, to } => {
+                    if let Err(e) = std::fs::rename(to, from) {
+                        tracing::error!("Rolling back a rename, but {to} could not be put back at {from}: {e}");
+                        report.stuck.push(format!("{to} is still at the new name, not at {from} ({e})"));
+                    }
+                }
+                RenameStep::Rewritten { old_path, old_content, new_path, displaced, vhost } => {
+                    if let Err(e) = std::fs::write(old_path, old_content) {
+                        tracing::error!("Rolling back a rename, but {old_path} could not be rewritten: {e}");
+                        report.stuck.push(format!("{old_path} could not be rewritten ({e})"));
+                    }
+                    let restored = services::nginx::restore_or_remove(new_path, displaced.as_deref());
+                    report.displaced_restored |= *vhost && restored;
+                }
+                RenameStep::Copied { path } => {
+                    if let Err(e) = std::fs::remove_dir_all(path) {
+                        tracing::error!("Rolling back a rename, but the copy at {path} could not be removed: {e}");
+                        report.stuck.push(format!("the copy at {path} was left behind ({e})"));
+                    }
+                }
+                RenameStep::Pool { version, old_path, content } => {
+                    let new_pool = services::fpm_pools::pool_name(&self.new_domain);
+                    let new_path = std::path::Path::new(old_path).with_file_name(format!("{new_pool}.conf"));
+                    let _ = services::fpm_pools::remove(&new_path.to_string_lossy()).await;
+                    if let Err(e) = services::fpm_pools::write(old_path, content).await {
+                        tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
+                        report.stuck.push(format!("PHP-FPM pool {old_path} was not restored ({e})"));
+                    }
+                    if let Err(e) = services::nginx::reload_php_fpm(version).await {
+                        tracing::warn!("Failed to reload PHP {version} after restoring its pool: {e}");
+                    }
+                }
+            }
         }
+        if self.fail2ban_touched {
+            let _ = safe_command_sync("systemctl").args(["reload", "fail2ban"]).output();
+        }
+        report
     }
 }
 
-async fn undo_pool_rename(moved: &[(String, String, String)], new_domain: &str) {
-    let new_pool = services::fpm_pools::pool_name(new_domain);
-    for (version, old_path, content) in moved {
-        let new_path = std::path::Path::new(old_path).with_file_name(format!("{new_pool}.conf"));
-        let _ = services::fpm_pools::remove(&new_path.to_string_lossy()).await;
-        if let Err(e) = services::fpm_pools::write(old_path, content).await {
-            tracing::error!("Could not restore PHP-FPM pool {old_path}: {e}");
-        }
-        if let Err(e) = services::nginx::reload_php_fpm(version).await {
-            tracing::warn!("Failed to reload PHP {version} after restoring its pool: {e}");
-        }
-    }
-}
-
+/// POST /nginx/sites/{domain}/rename — Rename a site's domain.
+///
+/// Every change goes through a `RenameJournal`, so a rename that fails after the
+/// first move puts everything it touched back.
 async fn rename_site(
     Path(old_domain): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -837,11 +943,13 @@ async fn rename_site(
     // Read before anything moves: the owner marker names the old domain.
     let sftp_uid = services::sftp_accounts::account_of(&old_domain);
 
+    let mut journal = RenameJournal::new(new_domain);
+
     // 1. Rename site directory
     let old_dir = format!("/var/www/{old_domain}");
     let new_dir = format!("/var/www/{new_domain}");
     if std::path::Path::new(&old_dir).exists() {
-        if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+        if let Err(e) = journal.rename(&old_dir, &new_dir) {
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
                 success: false, message: format!("Failed to rename site directory: {e}"),
             })));
@@ -874,14 +982,14 @@ async fn rename_site(
         );
     }
     if let Err(e) = std::fs::write(&new_conf, &new_content) {
-        // Rollback directory rename
-        if std::path::Path::new(&new_dir).exists() {
-            std::fs::rename(&new_dir, &old_dir).ok();
-        }
+        // The write may have left a partial file, and the old vhost is untouched.
+        services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
+        let report = journal.undo().await;
         return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
-            success: false, message: format!("Failed to write new config: {e}"),
+            success: false, message: format!("Failed to write new config: {e}.{}", report.stuck_note()),
         })));
     }
+    journal.rewrote(&old_conf, &config_content, &new_conf, displaced.clone(), true);
 
     // 4. Remove old config
     std::fs::remove_file(&old_conf).ok();
@@ -900,7 +1008,9 @@ async fn rename_site(
             Ok(parked) => {
                 let carried = rename_pool_names(&parked, &old_domain, new_domain)
                     .replace(&old_domain, new_domain);
+                let displaced_parked = std::fs::read_to_string(&new_parked).ok();
                 if std::fs::write(&new_parked, &carried).is_ok() {
+                    journal.rewrote(&old_parked, &parked, &new_parked, displaced_parked, false);
                     std::fs::remove_file(&old_parked).ok();
                     tracing::info!(
                         "Carried the parked configuration for disabled site {old_domain} over to {new_domain}"
@@ -942,10 +1052,14 @@ async fn rename_site(
                  moving it, so the sites still pointing at it keep working. The copy is a \
                  snapshot: reissue a certificate for {new_domain} before the original expires."
             );
+            // Only a directory this rename creates is this rename's to remove.
+            if !std::path::Path::new(&new_ssl).exists() {
+                journal.copied(&new_ssl);
+            }
             if let Err(e) = copy_dir_shallow(&old_ssl, &new_ssl) {
                 tracing::warn!("Could not copy {old_ssl} to {new_ssl}: {e}");
             }
-        } else if let Err(e) = std::fs::rename(&old_ssl, &new_ssl) {
+        } else if let Err(e) = journal.rename(&old_ssl, &new_ssl) {
             tracing::warn!("Could not move {old_ssl} to {new_ssl}: {e}");
         }
     }
@@ -954,14 +1068,15 @@ async fn rename_site(
     for suffix in &["access.log", "error.log"] {
         let old_log = format!("/var/log/nginx/{old_domain}.{suffix}");
         let new_log = format!("/var/log/nginx/{new_domain}.{suffix}");
-        if std::path::Path::new(&old_log).exists() {
-            std::fs::rename(&old_log, &new_log).ok();
+        if std::path::Path::new(&old_log).exists()
+            && let Err(e) = journal.rename(&old_log, &new_log)
+        {
+            tracing::warn!("Could not move {old_log} to {new_log}: {e}");
         }
     }
 
     // 7. Rename PHP-FPM pool configs. The pool is reloaded here, before nginx
     // is, so the socket the new vhost names exists when it starts serving.
-    let mut moved_pools: Vec<(String, String, String)> = Vec::new();
     for layout in services::fpm_pools::layouts().await {
         let version = layout.version.as_str();
         let old_pool_path = layout.config_path(&old_domain);
@@ -978,7 +1093,7 @@ async fn rename_site(
             if let Err(e) = services::nginx::reload_php_fpm(version).await {
                 tracing::warn!("Failed to reload PHP {version} after renaming its pool: {e}");
             }
-            moved_pools.push((version.to_string(), old_pool_path, pool_content));
+            journal.pool(version, &old_pool_path, &pool_content);
         }
     }
 
@@ -1011,8 +1126,11 @@ async fn rename_site(
                 .replace(&old_domain, new_domain);
             // Remove the old jail only once the new one is on disk: a write that
             // failed followed by a delete leaves the domain with no jail at all.
+            let displaced_jail = std::fs::read_to_string(&new_jail_path).ok();
             match std::fs::write(&new_jail_path, updated) {
                 Ok(()) => {
+                    journal.rewrote(&old_jail_path, &jail_content, &new_jail_path, displaced_jail, false);
+                    journal.fail2ban_touched = true;
                     std::fs::remove_file(&old_jail_path).ok();
                 }
                 Err(e) => tracing::warn!(
@@ -1031,7 +1149,7 @@ async fn rename_site(
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
         if std::path::Path::new(&old_file).exists()
-            && let Err(e) = std::fs::rename(&old_file, &new_file)
+            && let Err(e) = journal.rename(&old_file, &new_file)
         {
             tracing::warn!("Could not move {old_file} to {new_file}: {e}");
         }
@@ -1040,7 +1158,7 @@ async fn rename_site(
         let new_plain = format!("{dir}/{new_domain}");
         if std::path::Path::new(&old_plain).exists()
             && !old_plain.ends_with(".conf")
-            && let Err(e) = std::fs::rename(&old_plain, &new_plain)
+            && let Err(e) = journal.rename(&old_plain, &new_plain)
         {
             tracing::warn!(
                 "Could not move {old_plain} to {new_plain}: {e}. Password protection on the \
@@ -1069,19 +1187,13 @@ async fn rename_site(
         if let Some(parent) = std::path::Path::new(new_tree).parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        match std::fs::rename(old_tree, new_tree) {
+        match journal.rename(old_tree, new_tree) {
             Ok(()) => {
                 carried.push((old_tree.clone(), new_tree.clone()));
                 tracing::info!("Carried backups for {old_domain}: {old_tree} to {new_tree}");
             }
             Err(e) => {
-                undo_backup_carry(&carried, &old_domain);
-                undo_pool_rename(&moved_pools, new_domain).await;
-                std::fs::write(&old_conf, &config_content).ok();
-                services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-                if std::path::Path::new(&new_dir).exists() {
-                    std::fs::rename(&new_dir, &old_dir).ok();
-                }
+                let report = journal.undo().await;
                 // A destination that filled up is the operator's to clear, so it
                 // gets a status that carries this sentence to them. Anything else
                 // is this machine's fault and keeps its incident id.
@@ -1094,7 +1206,8 @@ async fn rename_site(
                     success: false,
                     message: format!(
                         "Could not move {old_tree} to {new_tree}: {e}. The rename was rolled \
-                         back and {old_domain} is unchanged."
+                         back and {old_domain} is unchanged.{}",
+                        report.stuck_note()
                     ),
                 })));
             }
@@ -1119,9 +1232,9 @@ async fn rename_site(
                     continue;
                 };
                 let renamed = format!("{new_prefix}{rest}");
-                if let Err(e) = std::fs::rename(
-                    std::path::Path::new(&moved_dir).join(&name),
-                    std::path::Path::new(&moved_dir).join(&renamed),
+                if let Err(e) = journal.rename(
+                    &std::path::Path::new(&moved_dir).join(&name).to_string_lossy(),
+                    &std::path::Path::new(&moved_dir).join(&renamed).to_string_lossy(),
                 ) {
                     tracing::warn!("Could not rename archive {name} to {renamed}: {e}");
                 } else {
@@ -1145,8 +1258,17 @@ async fn rename_site(
     match services::nginx::test_config().await {
         Ok(output) if output.success => {
             if let Err(e) = services::nginx::reload().await {
+                // nginx still serves the old configuration from memory and the
+                // panel will keep the old name, so leaving the files under the new
+                // one would split the two. Put them back.
+                let report = journal.undo().await;
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
-                    success: false, message: format!("Config valid but reload failed: {e}"),
+                    success: false,
+                    message: format!(
+                        "Config valid but reload failed: {e}. The rename was rolled back and \
+                         {old_domain} is unchanged.{}",
+                        report.stuck_note()
+                    ),
                 })));
             }
             tracing::info!("Domain renamed: {old_domain} → {new_domain}");
@@ -1183,35 +1305,24 @@ async fn rename_site(
             Ok(Json(NginxResponse { success: true, message }))
         }
         Ok(output) => {
-            // Rollback: restore old config, and put back whatever we displaced
-            // at the destination rather than deleting it.
-            std::fs::write(&old_conf, &config_content).ok();
-            undo_backup_carry(&carried, &old_domain);
-            undo_pool_rename(&moved_pools, new_domain).await;
-            let restored = services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-            if std::path::Path::new(&new_dir).exists() {
-                std::fs::rename(&new_dir, &old_dir).ok();
-            }
+            // Rollback: put back every change, including the vhost it displaced
+            // at the destination rather than deleting that.
+            let report = journal.undo().await;
             Err((StatusCode::BAD_REQUEST, Json(NginxResponse {
                 success: false,
                 message: format!(
-                    "Nginx config test failed after rename: {}{}",
+                    "Nginx config test failed after rename: {}{}{}",
                     output.stderr,
-                    services::nginx::restore_note(restored)
+                    services::nginx::restore_note(report.displaced_restored),
+                    report.stuck_note()
                 ),
             })))
         }
         Err(e) => {
-            std::fs::write(&old_conf, &config_content).ok();
-            undo_backup_carry(&carried, &old_domain);
-            undo_pool_rename(&moved_pools, new_domain).await;
-            services::nginx::restore_or_remove(&new_conf, displaced.as_deref());
-            if std::path::Path::new(&new_dir).exists() {
-                std::fs::rename(&new_dir, &old_dir).ok();
-            }
+            let report = journal.undo().await;
             Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
                 success: false,
-                message: format!("Failed to test config: {e}"),
+                message: format!("Failed to test config: {e}.{}", report.stuck_note()),
             })))
         }
     }
@@ -3181,6 +3292,119 @@ mod document_root_tests {
         assert!(!document_root_is_allowed("/var/www/../etc"));
         assert!(!document_root_is_allowed("/var/wwwx/a"));
         assert!(!document_root_is_allowed("/etc"));
+    }
+}
+
+#[cfg(test)]
+mod rename_journal_tests {
+    use super::RenameJournal;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch directory named for this suite, removed when the test ends.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("dockpanel-test-rename-journal-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn at(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn moves_come_back_most_recent_first() {
+        // A tree is moved, then an archive inside it is renamed: undone in the
+        // wrong order the archive would be looked for at a path that is gone.
+        let t = Scratch::new();
+        std::fs::create_dir_all(t.at("old")).unwrap();
+        std::fs::write(t.at("old/a-1.tar"), "x").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename(&t.at("old"), &t.at("new")).unwrap();
+        j.rename(&t.at("new/a-1.tar"), &t.at("new/b-1.tar")).unwrap();
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty(), "{:?}", report.stuck);
+        assert!(Path::new(&t.at("old/a-1.tar")).exists());
+        assert!(!Path::new(&t.at("new")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_move_that_failed_is_not_undone() {
+        let t = Scratch::new();
+        let mut j = RenameJournal::new("b.test");
+        assert!(j.rename(&t.at("missing"), &t.at("elsewhere")).is_err());
+        std::fs::write(t.at("elsewhere"), "someone else's").unwrap();
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert_eq!(std::fs::read_to_string(t.at("elsewhere")).unwrap(), "someone else's");
+    }
+
+    #[tokio::test]
+    async fn a_rewritten_file_gets_its_body_back_and_the_new_name_goes() {
+        let t = Scratch::new();
+        std::fs::write(t.at("new.conf"), "rewritten").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.conf"), "original", &t.at("new.conf"), None, false);
+        let report = j.undo().await;
+        assert_eq!(std::fs::read_to_string(t.at("old.conf")).unwrap(), "original");
+        assert!(!Path::new(&t.at("new.conf")).exists());
+        assert!(!report.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn what_the_new_name_held_before_is_restored_not_deleted() {
+        let t = Scratch::new();
+        std::fs::write(t.at("new.conf"), "rewritten").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.conf"), "original", &t.at("new.conf"), Some("hand-written".into()), true);
+        let report = j.undo().await;
+        assert_eq!(std::fs::read_to_string(t.at("new.conf")).unwrap(), "hand-written");
+        assert!(report.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn only_the_vhost_reports_a_restored_body() {
+        let t = Scratch::new();
+        let mut j = RenameJournal::new("b.test");
+        j.rewrote(&t.at("old.jail"), "original", &t.at("new.jail"), Some("other".into()), false);
+        assert!(!j.undo().await.displaced_restored);
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_removed_and_the_original_stays() {
+        let t = Scratch::new();
+        std::fs::create_dir_all(t.at("ssl-old")).unwrap();
+        std::fs::write(t.at("ssl-old/fullchain.pem"), "cert").unwrap();
+        super::copy_dir_shallow(&t.at("ssl-old"), &t.at("ssl-new")).unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.copied(&t.at("ssl-new"));
+        let report = j.undo().await;
+        assert!(report.stuck.is_empty());
+        assert!(!Path::new(&t.at("ssl-new")).exists());
+        assert!(Path::new(&t.at("ssl-old/fullchain.pem")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_step_that_cannot_be_undone_is_named_and_the_rest_still_are() {
+        let t = Scratch::new();
+        std::fs::write(t.at("a"), "1").unwrap();
+        std::fs::write(t.at("c"), "2").unwrap();
+        let mut j = RenameJournal::new("b.test");
+        j.rename(&t.at("a"), &t.at("b")).unwrap();
+        j.rename(&t.at("c"), &t.at("d")).unwrap();
+        // The later move's target vanishes, so its undo fails.
+        std::fs::remove_file(t.at("d")).unwrap();
+        let report = j.undo().await;
+        assert_eq!(report.stuck.len(), 1);
+        assert!(report.stuck[0].contains(&t.at("d")), "{:?}", report.stuck);
+        assert!(report.stuck_note().starts_with(" These could not be put back:"));
+        assert!(Path::new(&t.at("a")).exists());
     }
 }
 

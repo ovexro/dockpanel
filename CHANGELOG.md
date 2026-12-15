@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a rename that nginx rejected left the site half under its new name
+
+Renaming a site moves the webroot, the certificate directory, the nginx logs, the PHP-FPM pools, the fail2ban jail, the redirect and password files, the parked vhost of a disabled site and the backup trees. When the final nginx test failed, the rollback put back the vhost, the pools, the webroot and the backup trees and nothing else: the certificate, the logs, the jail, the redirect and password files and the parked vhost stayed under the new name, and the archives renamed inside a backup tree kept their new prefix. The site then lost its password protection and its HTTPS certificate under the old name, with the rename reported as failed. A reload that failed after a valid test was worse, because the files stayed under the new name while the panel kept the old one. The rename now records every step in one journal and every failure walks it back in reverse; a step that cannot be put back is named in the error. The webroot is also put back only if this rename moved it.
+
 ### Fixed — renaming a site with SSL said "ok" while its certificate still named the old domain
 
 A rename moves the certificate directory to the new name but cannot re-issue it, so browsers and the site's monitor rejected the site until a new certificate was issued, and nothing said so. The rename response now carries `ssl_reissue_needed`, the site page keeps a notice after the rename (the success line used to vanish with the closing form) and the rename form warns beforehand, and the panel notification is a warning that names the missing step. A site on a DNS-01 wildcard certificate is not flagged, since that certificate still covers a name inside its zone.
