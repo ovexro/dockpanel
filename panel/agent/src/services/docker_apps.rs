@@ -1542,7 +1542,9 @@ static TEMPLATES: &[AppTemplateDef] = &[
         default_port: 9002,
         container_port: "9000/tcp",
         env_vars: &[
-            EnvVarDef { name: "SONAR_JDBC_URL", label: "JDBC URL", default: "jdbc:h2:tcp://localhost/sonar", required: false, secret: false },
+            // Empty means the built-in database. A `jdbc:h2:tcp://` default
+            // stopped SonarQube at every start.
+            EnvVarDef { name: "SONAR_JDBC_URL", label: "External database JDBC URL (empty: built-in, evaluation only)", default: "", required: false, secret: false },
         ],
         volumes: &["/opt/sonarqube/data", "/opt/sonarqube/logs", "/opt/sonarqube/extensions"],
     },
@@ -8099,10 +8101,24 @@ mod tests {
             let status = state
                 .and_then(|s| s.status.map(|v| v.to_string()))
                 .unwrap_or_default();
-            if let Some(pid) = state.and_then(|s| s.pid) {
-                if pid != 0 && census_listens(pid, container_port) {
+            if let Some(pid) = state.and_then(|s| s.pid)
+                && pid != 0
+                && census_listens(pid, container_port)
+            {
+                // One sighting is not serving: a crash loop can open its port
+                // for a second on every pass. It has to be still open, and the
+                // container not restarted, a while later.
+                let restarts = info.restart_count;
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                if let Ok(later) = docker.inspect_container(container_id, None).await
+                    && later.restart_count == restarts
+                    && let Some(pid) = later.state.and_then(|s| s.pid)
+                    && pid != 0
+                    && census_listens(pid, container_port)
+                {
                     return true;
                 }
+                continue;
             }
             // A container that has already exited will never start listening.
             if !matches!(status.as_str(), "running" | "created" | "restarting") {
@@ -8111,6 +8127,13 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         false
+    }
+
+    #[test]
+    fn sonarqube_left_alone_gets_its_built_in_database() {
+        let t = template_by_id("sonarqube");
+        let env = merge_deploy_env(t.env_vars, &HashMap::new(), &[]);
+        assert!(env.is_empty(), "{env:?}");
     }
 
     /// Homarr exits during its DB migrations without a 64-hex-character key.

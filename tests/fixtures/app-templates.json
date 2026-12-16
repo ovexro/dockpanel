@@ -1075,8 +1075,8 @@
       "default_port": 9002,
       "env_vars": [
         {
-          "default": "jdbc:h2:tcp://localhost/sonar",
-          "label": "JDBC URL",
+          "default": "",
+          "label": "External database JDBC URL (empty: built-in, evaluation only)",
           "name": "SONAR_JDBC_URL",
           "required": false,
           "secret": false
