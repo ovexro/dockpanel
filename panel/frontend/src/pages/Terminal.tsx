@@ -167,11 +167,16 @@ export default function Terminal() {
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const idleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
-  // Refs for avoiding stale closures
-  const intentionalClose = useRef(false);
+  // Which connection the page is showing. Every connect() and every deliberate
+  // teardown takes a new number, and a socket or a request still holding an old
+  // one is ignored. A boolean "closing on purpose" could not say this: close()
+  // is asynchronous, so the old socket's onclose arrived after the new
+  // connection had reset the flag, was read as a dropped line, and reconnected
+  // to the PREVIOUS shell two seconds later — the root one included — under the
+  // newly selected site's name (#224).
+  const generation = useRef(0);
   const reconnectAttempts = useRef(0);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const statusRef = useRef("");
 
   const [connected, setConnected] = useState(false);
   const [status, setStatus] = useState("");
@@ -229,11 +234,6 @@ export default function Terminal() {
   const recordingData = useRef<{ time: number; data: string; type: "o" | "i" }[]>([]);
   const recordingStart = useRef<number>(0);
 
-  // Keep statusRef in sync with status state
-  useEffect(() => {
-    statusRef.current = status;
-  }, [status]);
-
   // Persist font size
   useEffect(() => {
     localStorage.setItem("dp-terminal-font", fontSize.toString());
@@ -260,7 +260,7 @@ export default function Terminal() {
     if (idleTimer.current) clearTimeout(idleTimer.current);
     idleTimer.current = setTimeout(() => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        intentionalClose.current = true;
+        generation.current++;
         wsRef.current.close();
         setStatus("Disconnected (idle timeout — 30 min)");
         setConnected(false);
@@ -274,6 +274,9 @@ export default function Terminal() {
       setError("");
       setNotice("");
       setStatus("");
+      setConnected(false);
+      const gen = ++generation.current;
+      const superseded = () => gen !== generation.current;
 
       // Clear any pending reconnect timer
       if (reconnectTimer.current) {
@@ -282,7 +285,6 @@ export default function Terminal() {
       }
 
       // Cleanup previous
-      intentionalClose.current = true; // Prevent reconnect from the old socket's onclose
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -291,7 +293,6 @@ export default function Terminal() {
         xtermRef.current.dispose();
         xtermRef.current = null;
       }
-      intentionalClose.current = false; // Reset for the new connection
 
       const currentTheme = themes[themeName] || themes.mocha;
 
@@ -306,6 +307,7 @@ export default function Terminal() {
           /* a font-loading failure must not stop the terminal opening */
         }
       }
+      if (superseded()) return;
 
       // Create terminal
       const term = new XTerm({
@@ -367,6 +369,7 @@ export default function Terminal() {
         const data = await api.get<{ token: string; domain: string | null }>(
           `/terminal/token${qs}`
         );
+        if (superseded()) return;
 
         // Connect via WebSocket to the agent
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -379,6 +382,7 @@ export default function Terminal() {
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (superseded()) return;
           setConnected(true);
           setStatus("");
           setError("");
@@ -388,6 +392,7 @@ export default function Terminal() {
         };
 
         ws.onmessage = (event) => {
+          if (superseded()) return;
           term.write(event.data);
           // Capture output for recording (use ref to avoid stale closure)
           if (recordingRef.current) {
@@ -396,28 +401,25 @@ export default function Terminal() {
         };
 
         ws.onclose = () => {
+          if (superseded()) return;
           setConnected(false);
 
-          // Auto-reconnect on unexpected close
-          if (!intentionalClose.current && reconnectAttempts.current < MAX_RECONNECT_ATTEMPTS) {
+          // The current socket closed and nobody here asked it to: reconnect.
+          if (reconnectAttempts.current < MAX_RECONNECT_ATTEMPTS) {
             const delay = Math.min(2000 * Math.pow(2, reconnectAttempts.current), 10000);
             reconnectAttempts.current++;
             const msg = `Connection lost. Reconnecting in ${delay / 1000}s... (attempt ${reconnectAttempts.current}/${MAX_RECONNECT_ATTEMPTS})`;
             setError(msg);
             term.writeln(`\r\n\x1b[33m● ${msg}\x1b[0m`);
             reconnectTimer.current = setTimeout(() => connect(siteIdParam), delay);
-          } else if (!intentionalClose.current && reconnectAttempts.current >= MAX_RECONNECT_ATTEMPTS) {
+          } else {
             setError("Connection lost. Click Reconnect to try again.");
             term.writeln("\r\n\x1b[31m● Connection lost after 3 attempts. Click Reconnect to try again.\x1b[0m");
-          } else {
-            // Intentional close or already showing a status message
-            if (!statusRef.current) {
-              term.writeln("\r\n\x1b[31m● Connection closed\x1b[0m");
-            }
           }
         };
 
         ws.onerror = () => {
+          if (superseded()) return;
           setError("WebSocket connection failed");
           setConnected(false);
         };
@@ -445,6 +447,7 @@ export default function Terminal() {
           }
         });
       } catch (e) {
+        if (superseded()) return;
         const message = e instanceof Error ? e.message : "Failed to connect";
 
         // 403 (the terminal is switched off) and 501 (a fleet member is
@@ -480,7 +483,7 @@ export default function Terminal() {
     return () => {
       if (idleTimer.current) clearTimeout(idleTimer.current);
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      intentionalClose.current = true;
+      generation.current++;
       wsRef.current?.close();
       xtermRef.current?.dispose();
     };

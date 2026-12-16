@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — switching sites in the web terminal reconnected to the previous shell
+
+- Choosing another entry in the terminal's site selector showed "Connection lost. Reconnecting…", then reopened the **previous** shell two seconds later (for an administrator, possibly the server root shell) under the newly selected site's name, and kept alternating between the two. The old connection's close is now ignored (#224).
+- The live log stream could start for the previously selected site, or stay open after leaving the Logs page, when the selection changed while the stream was still being opened.
+
 ## [2.266.0]
 
 ### Added — PowerDNS DNSSEC management and registrar DS / DNSKEY export

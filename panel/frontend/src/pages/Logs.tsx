@@ -97,7 +97,11 @@ function SiteLogsContent() {
   const wsRef = useRef<WebSocket | null>(null);
   const streamLinesRef = useRef<string[]>([]);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const userStoppedRef = useRef(false);
+  // Which stream the page is showing; Stop, a new Start and leaving the page all
+  // take a new number. A "stopped by the user" flag could not express this: a
+  // token request already in flight opened its socket anyway, under the newly
+  // selected site's name or on a page no longer mounted (same fault as #224).
+  const streamGeneration = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   // Feature #2: Log Stats
@@ -341,7 +345,8 @@ function SiteLogsContent() {
   }, [autoRefresh, fetchLogs, mode, streaming, logType, selectedContainer, selectedService]);
 
   // WebSocket streaming with auto-reconnect
-  const connectStream = async (isReconnect = false) => {
+  const connectStream = async (generation: number, isReconnect = false) => {
+    const superseded = () => generation !== streamGeneration.current;
     try {
       const siteLogType = selectedSite
         ? logType === "nginx_access" ? "access" : logType === "nginx_error" ? "error" : logType
@@ -351,6 +356,7 @@ function SiteLogsContent() {
         tokenUrl += `&site_id=${selectedSite}`;
       }
       const resp = await api.get<{ token: string; domain?: string; type: string }>(tokenUrl);
+      if (superseded()) return;
 
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       // WebSocket API doesn't support Authorization headers; token is short-lived and same-origin
@@ -366,6 +372,7 @@ function SiteLogsContent() {
       }
 
       ws.onopen = () => {
+        if (superseded()) return;
         setStreaming(true);
         setAutoRefresh(false);
         if (isReconnect) {
@@ -374,6 +381,7 @@ function SiteLogsContent() {
       };
 
       ws.onmessage = (e) => {
+        if (superseded()) return;
         streamLinesRef.current.push(e.data);
         // Keep max 2000 stream lines in memory
         if (streamLinesRef.current.length > 2000) {
@@ -387,25 +395,19 @@ function SiteLogsContent() {
       };
 
       ws.onclose = () => {
+        if (superseded()) return;
         wsRef.current = null;
-        // Auto-reconnect if the user didn't manually stop
-        if (!userStoppedRef.current) {
-          setLines((prev) => [...prev, "--- Stream disconnected, reconnecting in 3s... ---"]);
-          reconnectTimerRef.current = setTimeout(() => {
-            if (!userStoppedRef.current) {
-              connectStream(true);
-            }
-          }, 3000);
-        } else {
-          setStreaming(false);
-        }
+        setLines((prev) => [...prev, "--- Stream disconnected, reconnecting in 3s... ---"]);
+        reconnectTimerRef.current = setTimeout(() => connectStream(generation, true), 3000);
       };
 
       ws.onerror = () => {
+        if (superseded()) return;
         // onclose will fire after onerror, reconnect logic lives there
         wsRef.current = null;
       };
     } catch (e) {
+      if (superseded()) return;
       setLines((prev) => [
         ...prev,
         `Stream error: ${e instanceof Error ? e.message : "Failed to connect"}`,
@@ -420,14 +422,9 @@ function SiteLogsContent() {
       const status = e instanceof ApiError ? e.status : 0;
       const worthRetrying = status === 0 || status === 502 || status === 503 || status === 504;
 
-      if (!userStoppedRef.current && worthRetrying) {
-        reconnectTimerRef.current = setTimeout(() => {
-          if (!userStoppedRef.current) {
-            connectStream(true);
-          }
-        }, 5000);
+      if (worthRetrying) {
+        reconnectTimerRef.current = setTimeout(() => connectStream(generation, true), 5000);
       } else {
-        userStoppedRef.current = true;
         setStreaming(false);
       }
     }
@@ -435,12 +432,11 @@ function SiteLogsContent() {
 
   const startStream = () => {
     stopStream();
-    userStoppedRef.current = false;
-    connectStream();
+    connectStream(streamGeneration.current);
   };
 
   const stopStream = () => {
-    userStoppedRef.current = true;
+    streamGeneration.current++;
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -455,7 +451,7 @@ function SiteLogsContent() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      userStoppedRef.current = true;
+      streamGeneration.current++;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) { wsRef.current.close(); wsRef.current = null; }
       if (intervalRef.current) clearInterval(intervalRef.current);
