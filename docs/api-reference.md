@@ -489,6 +489,8 @@ Add a DNS record.
 | PUT | `/api/dns/zones/{id}/dnssec` | Enable or disable DNSSEC for a PowerDNS zone |
 | GET | `/api/dns/zones/{id}/changelog` | Record change history |
 | GET | `/api/dns/zones/{id}/analytics` | Query volume |
+| GET/PUT | `/api/dns/zones/{id}/pdns/transfers` | View or update PowerDNS `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` metadata |
+| POST | `/api/dns/zones/{id}/pdns/notify` | Queue a PowerDNS `NOTIFY` to secondary nameservers |
 
 ---
 

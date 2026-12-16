@@ -163,6 +163,14 @@ export default function Dns() {
   const [cfCachePurging, setCfCachePurging] = useState(false);
   const [cfMsg, setCfMsg] = useState("");
 
+  // PowerDNS Zone Transfers (AXFR / Secondary NS)
+  const [showTransfers, setShowTransfers] = useState(false);
+  const [loadingTransfers, setLoadingTransfers] = useState(false);
+  const [savingTransfers, setSavingTransfers] = useState(false);
+  const [notifyingSecondaries, setNotifyingSecondaries] = useState(false);
+  const [axfrText, setAxfrText] = useState("");
+  const [notifyText, setNotifyText] = useState("");
+
   const loadZones = async () => {
     try {
       const data = await api.get<DnsZone[]>("/dns/zones");
@@ -184,6 +192,9 @@ export default function Dns() {
     setSelectedRecords(new Set());
     setHealthCheck(null);
     setShowChangelog(false);
+    setShowTransfers(false);
+    setAxfrText("");
+    setNotifyText("");
     setDnssec(null);
     setShowDnssec(false);
     setAnalytics(null);
@@ -539,6 +550,86 @@ export default function Dns() {
       setMessage({ text: "Failed to load changelog", type: "error" });
     } finally {
       setLoadingChangelog(false);
+    }
+  };
+
+  // ── PowerDNS Zone Transfers (AXFR / Secondary NS) ────────────────────
+  const parseEntryLines = (raw: string): string[] =>
+    raw
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+  const loadTransfers = async () => {
+    if (!selectedZone) return;
+    if (showTransfers) {
+      setShowTransfers(false);
+      return;
+    }
+    setLoadingTransfers(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.get<{ allow_axfr_from: string[]; also_notify: string[] }>(
+        `/dns/zones/${selectedZone.id}/pdns/transfers`,
+      );
+      setAxfrText((data.allow_axfr_from || []).join("\n"));
+      setNotifyText((data.also_notify || []).join("\n"));
+      setShowTransfers(true);
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to load zone transfer settings",
+        type: "error",
+      });
+    } finally {
+      setLoadingTransfers(false);
+    }
+  };
+
+  const saveTransfers = async () => {
+    if (!selectedZone) return;
+    setSavingTransfers(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.put<{ allow_axfr_from: string[]; also_notify: string[] }>(
+        `/dns/zones/${selectedZone.id}/pdns/transfers`,
+        {
+          allow_axfr_from: parseEntryLines(axfrText),
+          also_notify: parseEntryLines(notifyText),
+        },
+      );
+      setAxfrText((data.allow_axfr_from || []).join("\n"));
+      setNotifyText((data.also_notify || []).join("\n"));
+      setMessage({ text: "Zone transfer settings saved", type: "success" });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to save zone transfer settings",
+        type: "error",
+      });
+    } finally {
+      setSavingTransfers(false);
+    }
+  };
+
+  const triggerNotify = async () => {
+    if (!selectedZone) return;
+    setNotifyingSecondaries(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const data = await api.post<{ result?: string }>(
+        `/dns/zones/${selectedZone.id}/pdns/notify`,
+        {},
+      );
+      setMessage({
+        text: data.result || "DNS NOTIFY queued for secondary nameservers",
+        type: "success",
+      });
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to send DNS NOTIFY",
+        type: "error",
+      });
+    } finally {
+      setNotifyingSecondaries(false);
     }
   };
 
@@ -946,6 +1037,20 @@ export default function Dns() {
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {checkingHealth ? "Checking..." : "Health Check"}
                     </button>
+                    {!isCloudflare && (
+                      <button
+                        type="button"
+                        onClick={loadTransfers}
+                        disabled={loadingTransfers}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium disabled:opacity-50 transition-colors ${
+                          showTransfers
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        {loadingTransfers ? "Loading..." : "Transfers"}
+                      </button>
+                    )}
                     <button onClick={loadChangelog} disabled={loadingChangelog}
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {loadingChangelog ? "Loading..." : "Changelog"}
@@ -1407,6 +1512,79 @@ export default function Dns() {
                         </code>
                       </div>
                     ) : null}
+                  </div>
+                </div>
+              )}
+
+              {/* PowerDNS Zone Transfers (AXFR / Secondary NS) */}
+              {showTransfers && !isCloudflare && (
+                <div className="px-4 sm:px-5 py-4 border-t border-dark-600">
+                  <div className="bg-dark-900 rounded-lg border border-dark-500 p-4 space-y-4">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                        Zone Transfers (AXFR / Secondary NS) — {selectedZone.domain}
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => setShowTransfers(false)}
+                        className="text-xs text-dark-300 hover:text-dark-100"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <p className="text-xs text-dark-300">
+                      Configure per-zone PowerDNS secondary transfer permissions (<code className="font-mono text-dark-200">ALLOW-AXFR-FROM</code>) and notify targets (<code className="font-mono text-dark-200">ALSO-NOTIFY</code>). Requires <code className="font-mono text-dark-200">disable-axfr=no</code> and <code className="font-mono text-dark-200">primary=yes</code> in <code className="font-mono text-dark-200">pdns.conf</code>.
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-dark-100 mb-1">
+                          Allowed AXFR Sources (ALLOW-AXFR-FROM)
+                        </label>
+                        <textarea
+                          value={axfrText}
+                          onChange={(e) => setAxfrText(e.target.value)}
+                          rows={4}
+                          placeholder={"AUTO-NS\n204.42.254.5\n2001:db8::/32"}
+                          className="w-full px-3 py-2 bg-dark-800 border border-dark-500 rounded-lg text-xs font-mono text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                        />
+                        <p className="text-[11px] text-dark-300 mt-1">
+                          One IPv4/IPv6 address, CIDR range, or <code className="font-mono">AUTO-NS</code> per line.
+                        </p>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-dark-100 mb-1">
+                          Notify Targets (ALSO-NOTIFY)
+                        </label>
+                        <textarea
+                          value={notifyText}
+                          onChange={(e) => setNotifyText(e.target.value)}
+                          rows={4}
+                          placeholder={"204.42.254.5\n[2001:db8::1]:53"}
+                          className="w-full px-3 py-2 bg-dark-800 border border-dark-500 rounded-lg text-xs font-mono text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                        />
+                        <p className="text-[11px] text-dark-300 mt-1">
+                          One secondary IP or <code className="font-mono">IP:port</code> per line (bracket IPv6 as <code className="font-mono">[addr]:port</code>).
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={saveTransfers}
+                        disabled={savingTransfers}
+                        className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+                      >
+                        {savingTransfers ? "Saving..." : "Save Transfer Settings"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={triggerNotify}
+                        disabled={notifyingSecondaries}
+                        className="px-4 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors"
+                      >
+                        {notifyingSecondaries ? "Notifying..." : "Notify Secondaries"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
