@@ -225,7 +225,7 @@ Each action is logged in the activity log. Ensure you have an SSH key configured
 **Security** > **Login Audit** shows recent login attempts for both the panel and SSH:
 
 - **Panel logins**: Successful and failed attempts with IP, timestamp, and user agent
-- **SSH logins**: Parsed by the agent from `auth.log` (`secure` on the RHEL family), or from the system journal where no syslog daemon writes that file (the Debian 13 default)
+- **SSH logins**: Parsed by the agent from `auth.log` (`secure` on the RHEL family), or from the system journal where no syslog daemon writes that file (the Debian 13 default, and some Debian 12 cloud images)
 
 ## Auto-Fix
 

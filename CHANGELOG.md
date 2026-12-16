@@ -6,10 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed — SSH logins and system logs on Debian 13
+## [2.266.1]
 
-- Debian 13 installs no syslog daemon, so `/var/log/auth.log`, `syslog` and `mail.log` do not exist there: the Auth and Syslog views failed, the mail log showed zero activity and the SSH brute-force check never fired. These now read the system journal whenever no syslog daemon is writing the files. A box that runs rsyslog or syslog-ng keeps reading the files.
-- The SSH login audit listed nothing on OpenSSH 9.8 and later (Debian 13 among others), where logins are logged as `sshd-session`, with or without a log file.
+### Fixed — SSH logins and system logs on Debian and the RHEL family
+
+- Debian 13 installs no syslog daemon, and some Debian 12 cloud images ship without one, so `/var/log/auth.log`, `syslog` and `mail.log` do not exist there: the Auth and Syslog views and the SSH login audit failed, the mail log showed zero activity, and neither SSH brute-force attempts nor out-of-memory kills were reported. These now read the system journal whenever no syslog daemon is writing the files. A box that runs rsyslog or syslog-ng keeps reading the files.
+- The SSH login audit listed nothing on OpenSSH 9.8 and later (Debian 13 and AlmaLinux 9.8 among others), where logins are logged as `sshd-session`, with or without a log file.
+- On the RHEL family the Syslog view failed with "Log file not found" and out-of-memory kills were never reported. Both now read `/var/log/messages`, or the journal.
 - The SSH brute-force finding counted a wrong password for a non-existent user twice.
 - A login attempt for a user named `Accepted` was listed as a successful login, and a user name containing ` from <address>` replaced the recorded address. Both are fixed; from the journal, only lines written by root count as sshd's.
 

@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "dockpanel-api"
-version = "2.266.0"
+version = "2.266.1"
 dependencies = [
  "aes-gcm",
  "argon2",
