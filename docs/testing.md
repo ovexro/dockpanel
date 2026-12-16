@@ -405,10 +405,11 @@ survivable. Two-hundred-four suites, **5336 assertions**, all green at the curre
 
 | Suite | Assertions |
 |---|---|
+| `external-db-servers-pin-e2e.sh` | 57 |
 | `sftp-accounts-pin-e2e.sh` | 75 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
-| `resource-mutation-audit-log-pin-e2e.sh` | 47 |
+| `resource-mutation-audit-log-pin-e2e.sh` | 48 |
 | `carry-sweep-pin-e2e.sh` | 89 |
 | `ssl-controls-pin-e2e.sh` | 145 |
 | `db-import-pin-e2e.sh` | 53 |
@@ -590,7 +591,7 @@ survivable. Two-hundred-four suites, **5336 assertions**, all green at the curre
 | `mail-smtps-webmail-pin-e2e.sh` | 13 |
 | `selinux-pipe-capture-pin-e2e.sh` | 19 |
 | `backup-live-sqlite-and-tar-exit1-pin-e2e.sh` | 14 |
-| `backend-long-ops-timeout-pin-e2e.sh` | 18 |
+| `backend-long-ops-timeout-pin-e2e.sh` | 19 |
 | `stack-database-backups-pin-e2e.sh` | 11 |
 | `backup-verifier-drain-pin-e2e.sh` | 7 |
 | `backup-verifier-error-alert-pin-e2e.sh` | 3 |

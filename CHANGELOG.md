@@ -27,6 +27,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Failed SSH attempts are now bucketed into 15-minute and 1-hour windows (supporting both RFC 3339 and BSD syslog timestamps, with unrecognized timestamp formats counted conservatively in the 1-hour window) so resolved spikes clear automatically after an hour.
 - When `fail2ban-client status sshd` confirms the `sshd` jail is active, background noise (`≥ 10` in 1 hour) is reported as `info` with the currently banned count and no restart button, while an acute burst (`≥ 50` in 15 minutes) still surfaces as `warning`. If `fail2ban` or its `sshd` jail is inactive or unreachable, diagnostics fails safe to the existing `critical` (`≥ 25` in 15 minutes or `≥ 50` in 1 hour, with `restart-service:fail2ban`) and `warning` (`≥ 10` in 1 hour) findings.
 
+### Added — external database servers as database sources (#225)
+
+An admin can register a PostgreSQL, MySQL or MariaDB server that DockPanel did not create, such as a separate database host or a managed service, under **Databases → External servers**. Registration stores the host, port, TLS mode and an optional admin login (encrypted, never shown again, and covered by the credential re-key sweep). **Test** checks the server from the DockPanel server that will use it, or from every online server when it is shared. It reports whether that server can reach it, sign in, and create databases.
+
+When creating a database for a site or a stack, an admin can now choose a registered server instead of a new container:
+
+- **Create a new database** signs in with the admin login and creates the database and a login that can only reach it. A name that already exists on the server is refused, never taken over, and a failed create removes only what it made.
+- **Link an existing database** stores that database's own login after checking it works, for managed services where no admin login is available.
+
+The SQL browser, schema viewer, password reset, dump import, manual and scheduled database backups, site backups, restore, verification and restore drills all work on external databases. They run the engine's own client in a short-lived container on the owner's server, with credentials passed in an env-file and never on the command line. Verification and drills now restore a PostgreSQL dump into a scratch server at least as new as the `pg_dump` that wrote it, and a `mysqldump` file into MySQL 8.4 instead of MariaDB.
+
+The client container runs on the host's network, so it is locked down: it has no Linux capabilities, the MySQL and MariaDB clients run with their shell commands off, the SQL browser refuses psql backslash commands, and a PostgreSQL restore runs psql in restricted mode so an uploaded dump cannot run a shell. PostgreSQL servers are reached with the newest client (PostgreSQL 19), which reads every older server, so a server added without an admin login or upgraded in place still backs up. A server newer than that is refused in plain words. TLS mode **verify-full** on MySQL checks the server's certificate against the public CA bundle. A client container whose call times out or is cancelled is removed, so a query does not keep running on the server. A PostgreSQL restore commits only after the whole dump has been read, so a cut-off or corrupt archive leaves the database as it was.
+
+Creating, dropping or resetting the password of an external database finishes recording the result even when the request takes longer than the panel's 5-minute limit, so the panel and the server stay in step. Scheduled backups of external databases wait long enough for the client image pull plus the dump, so a slow dump is not taken twice.
+
+A database name is now unique per DockPanel server, because backups are kept in one folder per name on that server. Deleting the admin who registered an external server keeps the server.
+
+Deleting an external database only unlinks it unless an admin ticks **Also drop it on the server**, which is offered only for databases DockPanel created. Deleting a site or stack never drops a remote database. **Also drop it on the server** is refused while another site or stack still links the same database. A server's host, port and login host cannot change while databases use it, and it cannot be removed until they are gone.
+
+New routes: `GET/POST /api/external-db-servers`, `PUT/DELETE /api/external-db-servers/{id}`, `POST /api/external-db-servers/{id}/test`, and new agent routes under `/external-db/`. `POST /api/databases` accepts `external_server_id`, `external_mode` (`provisioned` or `linked`), `db_user` and `password`, and `DELETE /api/databases/{id}` accepts `?drop_remote=true`. Migration `20261216000000_external_database_servers.sql` adds the `external_db_servers` table and two columns on `databases`. An agent from before this release answers 404 for external operations, and a site backup reports an external database as missing rather than dumping a local container with the same name, so the panel and agents should be upgraded together.
+
 ## [2.265.4]
 
 ### Fixed — webmail from the Mail page could not log in when the mail domain was not the mail server's name (#226)

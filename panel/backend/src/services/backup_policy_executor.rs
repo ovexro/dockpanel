@@ -547,9 +547,9 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
         // stack-owned database (site_id IS NULL for those rows since v2.242.0's
         // standalone-DB-for-stacks ship), so they got zero backup coverage,
         // scheduled or manual, with no error anywhere in the chain.
-        let databases: Vec<(Uuid, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
+        let databases: Vec<(Uuid, String, String, String, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
             "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, \
-             COALESCE(s.server_id, st.server_id) \
+             COALESCE(s.server_id, st.server_id), d.external_server_id \
              FROM databases d \
              LEFT JOIN sites s ON d.site_id = s.id \
              LEFT JOIN docker_stacks st ON d.stack_id = st.id \
@@ -558,7 +558,7 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
         .bind(policy.user_id)
         .fetch_all(db).await.unwrap_or_default();
 
-        for (db_id, db_name, engine, user, password_enc, db_server_id) in &databases {
+        for (db_id, db_name, engine, user, password_enc, db_server_id, external_server_id) in &databases {
             let Some(db_server_id) = *db_server_id else {
                 failures += 1;
                 tracing::warn!(
@@ -591,12 +591,49 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
                 "password": password,
                 "encryption_key": encryption_key,
             });
+            // GH #225: a database on an external server is dumped by the agent's
+            // client container (`/external-db/dump`), never `docker exec`.
+            // Which path to take comes from the row itself: a failed lookup of
+            // the external target is a failure, never a fall-back to
+            // `docker exec` into a same-named container on this host.
+            let (dump_path, body) = if external_server_id.is_some() {
+                match crate::services::db_target::load(db, jwt_secret, *db_id).await {
+                    Ok(Some(info)) if info.is_external() => info.dump_call(encryption_key.as_deref()),
+                    Ok(_) => {
+                        failures += 1;
+                        tracing::warn!(
+                            "Policy '{}': skipping database {db_name} — its external \
+                             server could not be resolved.",
+                            policy.name
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        tracing::warn!(
+                            "Policy '{}': skipping database {db_name} — could not \
+                             load its external server ({e}).",
+                            policy.name
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                ("/db-backups/dump", body)
+            };
 
-            let mut result = agent.post_long("/db-backups/dump", Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+            // Longer than the agent's own worst case for the path, so a retry
+            // never starts while the first dump is still being written.
+            let budget = if dump_path == "/external-db/dump" {
+                crate::services::agent::EXTERNAL_DB_DUMP_TIMEOUT_SECS
+            } else {
+                crate::services::agent::BACKUP_OP_TIMEOUT_SECS
+            };
+            let mut result = agent.post_long(dump_path, Some(body.clone()), budget).await;
             // Retry once on failure
             if result.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                result = agent.post_long("/db-backups/dump", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+                result = agent.post_long(dump_path, Some(body), budget).await;
             }
             match result {
                 Ok(resp) => {

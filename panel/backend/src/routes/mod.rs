@@ -14,6 +14,7 @@ pub mod dashboard;
 pub mod oauth;
 pub mod crons;
 pub mod databases;
+pub mod external_db_servers;
 pub mod deploy;
 pub mod dns;
 pub mod docker_apps;
@@ -1190,6 +1191,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/terminal/share", post(terminal::share_output))
         .route("/api/terminal/shares", get(terminal::list_shares))
         .route("/api/terminal/share/{id}", delete(terminal::revoke_share))
+        // External database servers (GH #225)
+        .route("/api/external-db-servers", get(external_db_servers::list).post(external_db_servers::create))
+        .route("/api/external-db-servers/{id}", put(external_db_servers::update).delete(external_db_servers::remove))
+        .route("/api/external-db-servers/{id}/test", post(external_db_servers::test_connection))
         // Databases
         .route("/api/databases", get(databases::list).post(databases::create))
         .route("/api/databases/{id}", delete(databases::remove))

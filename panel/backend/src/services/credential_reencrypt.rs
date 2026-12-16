@@ -36,6 +36,7 @@ use crate::services::secrets_crypto;
 /// `uuid` ids and `settings`' text key.
 const SIMPLE_SUBJECTS: &[(&str, &str, &str)] = &[
     ("databases", "id", "db_password_enc"),
+    ("external_db_servers", "id", "admin_password_enc"),
     ("mail_domains", "id", "dkim_private_key"),
     ("dns_zones", "id", "cf_api_token"),
     ("users", "id", "totp_secret"),
@@ -84,6 +85,7 @@ const SPECIAL_SUBJECTS: &[&str] = &[
 pub const COVERED_MODULES: &[(&str, &str)] = &[
     ("settings", "settings.value"),
     ("databases", "databases.db_password_enc"),
+    ("external_db_servers", "external_db_servers.admin_password_enc"),
     ("whmcs", "whmcs_config.api_secret_encrypted"),
     ("system", "settings.value"),
     ("sites", "databases.db_password_enc"),

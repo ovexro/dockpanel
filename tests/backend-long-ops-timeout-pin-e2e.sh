@@ -75,7 +75,17 @@ long_call routes/backups.rs         '"/backups/{}/restore/{}", domain_clone, fil
 long_call routes/deploy.rs          '"/backups/{}/create", domain'                    $B "pre-deploy snapshot"
 long_call routes/deploy.rs          'let restore_path = format!("/backups/{}/restore/{}", domain, filename)' $B "auto-rollback restore" 1 3
 long_call services/backup_policy_executor.rs '"/backups/{domain}/create"'             $B "scheduled site backup (both attempts)" 1 1
-long_call services/backup_policy_executor.rs '"/db-backups/dump"'                     $B "scheduled database dump (both attempts)" 1 1
+# GH #225: the dump path is chosen first (container `/db-backups/dump` or an
+# external server's `/external-db/dump`), so the anchor is the call that uses it.
+# The wait is `budget`: BACKUP_OP_TIMEOUT_SECS for a container dump, the longer
+# EXTERNAL_DB_DUMP_TIMEOUT_SECS (client-image pull + dump) for an external one.
+long_call services/backup_policy_executor.rs 'post_long(dump_path'                     budget "scheduled database dump (both attempts)" 0 0
+PE_BUDGET=$(sed -n '/let budget = if dump_path == "\/external-db\/dump" {/,/};/p' "$SRC/services/backup_policy_executor.rs")
+if grep -q 'EXTERNAL_DB_DUMP_TIMEOUT_SECS' <<< "$PE_BUDGET" && grep -q "$B" <<< "$PE_BUDGET"; then
+  ok "scheduled database dump budget: $B, or EXTERNAL_DB_DUMP_TIMEOUT_SECS for an external server"
+else
+  bad "scheduled database dump budget is not BACKUP_OP_TIMEOUT_SECS / EXTERNAL_DB_DUMP_TIMEOUT_SECS"
+fi
 long_call services/backup_verifier.rs '"/backups/verify/site"'                        $B "scheduled site verification" 1 1
 long_call services/backup_verifier.rs '"/backups/verify/volume"'                      $B "scheduled volume verification" 1 1
 long_call routes/backup_orchestrator.rs '"/backups/verify/site"'                      $B "on-demand site verification" 1 1
@@ -84,7 +94,7 @@ long_call routes/docker_apps.rs     '"/apps/deploy"'                            
 
 echo "── 3. handlers that await the call themselves stay under the router's 300s ──"
 D=DB_RESTORE_TIMEOUT_SECS
-long_call routes/backup_orchestrator.rs '"/db-backups/dump"'                          $D "manual database backup" 1 1
+long_call routes/backup_orchestrator.rs 'post_long(dump_path'                          $D "manual database backup" 0 0
 long_call routes/backup_orchestrator.rs 'let agent_path = format!("/volume-backups/{}/restore/{}", backup.container_name' $D "volume restore" 1 8
 long_call routes/sites.rs           '"reason": "pre-delete"'                          $D "pre-delete snapshot" 6 6
 

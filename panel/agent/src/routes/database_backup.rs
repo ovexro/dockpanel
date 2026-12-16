@@ -79,23 +79,34 @@ async fn dump(
 
     // Encrypt if key provided
     if let Some(key) = &req.encryption_key {
-        if !key.is_empty() {
-            let filepath = database_backup::get_backup_path(&req.db_name, &info.filename)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-            let enc_path = encryption::encrypt_file(&filepath, key)
-                .await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-            let enc_meta = std::fs::metadata(&enc_path)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encrypted file: {e}")))?;
-            info.filename = format!("{}.enc", info.filename);
-            info.size_bytes = enc_meta.len();
-            // The recorded hash must describe the file that is kept and uploaded,
-            // not the plaintext dump that no longer exists.
-            info.sha256 = compute_file_sha256(&enc_path).await;
-        }
+        encrypt_dump(&req.db_name, &mut info, key).await?;
     }
 
     Ok(Json(info))
+}
+
+/// Encrypt a fresh dump in place and describe the `.enc` file instead.
+///
+/// Shared with `/external-db/dump` (GH #225) so a dump from an external server
+/// is encrypted by exactly this code, and restores and the verifier need no
+/// second path. An empty key means "not encrypted".
+pub(crate) async fn encrypt_dump(db_name: &str, info: &mut BackupInfo, key: &str) -> Result<(), ApiErr> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    let filepath = database_backup::get_backup_path(db_name, &info.filename)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let enc_path = encryption::encrypt_file(&filepath, key)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let enc_meta = std::fs::metadata(&enc_path)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encrypted file: {e}")))?;
+    info.filename = format!("{}.enc", info.filename);
+    info.size_bytes = enc_meta.len();
+    // The recorded hash must describe the file that is kept and uploaded,
+    // not the plaintext dump that no longer exists.
+    info.sha256 = compute_file_sha256(&enc_path).await;
+    Ok(())
 }
 
 /// GET /db-backups/{db_name}/list — List database backups.
