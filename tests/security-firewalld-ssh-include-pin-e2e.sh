@@ -141,10 +141,10 @@ else
   bad "resolve_auth_log_path is gone"
 fi
 
-if bodyhas "$SEC_SVC" "pub async fn get_login_audit" "resolve_auth_log_path"; then
-  ok "get_login_audit resolves the auth log path instead of hardcoding /var/log/auth.log"
+if bodyhas "$SEC_SVC" "pub async fn get_login_audit" "ssh_source()"; then
+  ok "get_login_audit reads the shared SSH source (auth log or journal)"
 else
-  bad "get_login_audit hardcodes the Debian-only auth log path again"
+  bad "get_login_audit reads one fixed file again — nothing on RHEL, or on Debian 13 which has no syslog daemon"
 fi
 
 if bodyhasre "$SEC_SVC" "pub async fn get_login_audit" '\.map_err\('; then
@@ -160,10 +160,20 @@ else
 fi
 
 # Two sibling hardcodes found in the same sweep — same fix, different files.
-if has "$DIAG" 'resolve_auth_log_path()'; then
-  ok "diagnostics.rs's brute-force scan uses the RHEL-aware path"
+if has "$DIAG" 'ssh_source()'; then
+  ok "diagnostics.rs's brute-force scan reads the shared SSH source"
 else
-  bad "diagnostics.rs still hardcodes /var/log/auth.log — its brute-force finding silently never fires on RHEL"
+  bad "diagnostics.rs reads one fixed file again — its brute-force finding silently never fires without it"
+fi
+
+# The source itself: a file only while a daemon writes it, the journal otherwise,
+# and only root's lines can count as sshd's there.
+if bodyhas "$LOGS_SVC" "pub async fn ssh_source" "syslog_daemon_active()" \
+  && has "$LOGS_SVC" '"SYSLOG_IDENTIFIER=sshd-session"' \
+  && has "$LOGS_SVC" '"_UID=0"'; then
+  ok "ssh_source falls back to the journal, root's sshd lines only"
+else
+  bad "ssh_source lost the journal fallback, the sshd-session identifier or the _UID=0 match"
 fi
 
 if has "$AGENT_LOGS_ROUTE" 'resolve_auth_log_path()'; then

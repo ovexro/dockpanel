@@ -920,81 +920,80 @@ pub async fn fail2ban_banned_ips(jail: &str) -> Result<Vec<String>, String> {
     Ok(ips)
 }
 
-/// Parse recent SSH login attempts from /var/log/auth.log.
+/// Recent SSH login attempts, newest first.
 pub async fn get_login_audit() -> Result<Vec<LoginEntry>, String> {
-    // RHEL-family boxes (a first-class `setup.sh` target) log the same
-    // sshd events to `/var/log/secure`, not `/var/log/auth.log` — reading
-    // only the latter and swallowing the read error into an empty Vec
-    // (the old behavior) made a RHEL host indistinguishable from a
-    // genuinely quiet one: both reported HTTP 200 with zero entries. A
-    // missing file is now a real error, so the backend's fleet wrapper
-    // (routes/security.rs, which already distinguishes `reached: false`
-    // from `reached: true, entries: 0`) reports it correctly.
-    let path = crate::services::logs::resolve_auth_log_path();
-    let content = tokio::fs::read_to_string(path).await
-        .map_err(|e| format!("Failed to read {path}: {e}"))?;
+    // A log that cannot be read is a real error, so the backend's fleet wrapper
+    // (routes/security.rs, which distinguishes `reached: false` from
+    // `reached: true, entries: 0`) reports it instead of showing a quiet host.
+    let content = crate::services::logs::ssh_source()
+        .await
+        .tail(500)
+        .await
+        .map_err(|e| format!("Failed to read the SSH log: {e}"))?;
 
+    Ok(parse_login_lines(&content))
+}
+
+/// Pick the login attempts out of syslog or journal lines such as:
+/// `Mar 18 12:34:56 host sshd[1234]: Accepted publickey for user from 1.2.3.4 port 5678`
+/// `2026-03-18T12:34:56+00:00 host sshd-session[1234]: Failed password for invalid user admin from 1.2.3.4 port 5678`
+///
+/// The user name is chosen by whoever is knocking, so nothing is matched
+/// anywhere in the line: the outcome is how the message starts, and the address
+/// is after the LAST ` from `.
+fn parse_login_lines(content: &str) -> Vec<LoginEntry> {
     let mut entries = Vec::new();
 
-    // Parse lines like:
-    // Mar 18 12:34:56 host sshd[1234]: Accepted publickey for user from 1.2.3.4 port 5678
-    // Mar 18 12:34:56 host sshd[1234]: Failed password for user from 1.2.3.4 port 5678
-    // Mar 18 12:34:56 host sshd[1234]: Failed password for invalid user admin from 1.2.3.4 port 5678
-    for line in content.lines().rev().take(500) {
-        if !line.contains("sshd[") {
+    for line in content.lines().rev() {
+        let (time, rest) = crate::services::logs::split_timestamp(line);
+        // `<host> <tag>[<pid>]: <message>`
+        let Some((head, mut message)) = rest.split_once(": ") else {
+            continue;
+        };
+        let tag = head.split_whitespace().nth(1).unwrap_or("");
+        if !["sshd[", "sshd-session[", "sshd-auth["].iter().any(|p| tag.starts_with(p)) {
             continue;
         }
+        // rsyslog folds repeats into `message repeated 3 times: [ <message>]`
+        if let Some(folded) = message.strip_prefix("message repeated ") {
+            let Some((_, inner)) = folded.split_once("[ ") else {
+                continue;
+            };
+            message = inner.trim_end_matches(']');
+        }
 
-        let success = line.contains("Accepted");
-        let failed = line.contains("Failed password") || line.contains("Failed publickey");
-
+        let success = message.starts_with("Accepted ");
+        let failed =
+            message.starts_with("Failed password") || message.starts_with("Failed publickey");
         if !success && !failed {
             continue;
         }
 
-        // Extract IP
-        let ip = line
-            .split(" from ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Extract user
-        let user = if line.contains("invalid user") {
-            line.split("invalid user ")
-                .nth(1)
-                .and_then(|s| s.split(" from").next())
-                .unwrap_or("unknown")
-                .to_string()
-        } else {
-            line.split(" for ")
-                .nth(1)
-                .and_then(|s| s.split(" from").next())
-                .unwrap_or("unknown")
-                .to_string()
+        let Some((before, after)) = message.rsplit_once(" from ") else {
+            continue;
         };
-
-        // Extract timestamp (first 15 chars: "Mar 18 12:34:56")
-        let time = if line.len() >= 15 {
-            &line[..15]
-        } else {
-            "unknown"
-        };
-
-        // Extract method
-        let method = if line.contains("publickey") {
+        let ip = after.split_whitespace().next().unwrap_or("unknown");
+        let (how, who) = before.split_once(" for ").unwrap_or((before, "unknown"));
+        let user = who.strip_prefix("invalid user ").unwrap_or(who);
+        let method = if how.contains("publickey") {
             "publickey"
-        } else if line.contains("password") {
+        } else if how.contains("password") {
             "password"
         } else {
             "unknown"
         };
 
+        // The browser reads an ISO stamp; `+0200` is not one every engine takes.
+        let time = match crate::services::logs::parse_iso_timestamp(time) {
+            Some(stamp) => stamp.to_rfc3339(),
+            None if time.is_empty() => "unknown".to_string(),
+            None => time.to_string(),
+        };
+
         entries.push(LoginEntry {
-            time: time.to_string(),
-            user,
-            ip,
+            time,
+            user: user.to_string(),
+            ip: ip.to_string(),
             method: method.to_string(),
             success,
         });
@@ -1004,7 +1003,7 @@ pub async fn get_login_audit() -> Result<Vec<LoginEntry>, String> {
         }
     }
 
-    Ok(entries)
+    entries
 }
 
 /// Create a Fail2Ban jail for the DockPanel panel login endpoint.
@@ -1269,6 +1268,35 @@ mod tests {
     fn rich_rule_spec_picks_ipv6_family_from_a_colon_address() {
         let spec = crate::services::firewall::rich_rule_spec("443", "tcp", "deny", Some("fd00::1"));
         assert!(spec.contains(r#"family="ipv6""#), "got: {spec}");
+    }
+
+    // ── login audit parser ─────────────────────────────────────────
+
+    #[test]
+    fn login_audit_reads_openssh_98_session_lines() {
+        let log = "2026-12-16T16:00:00+02:00 host sshd-session[1]: Accepted publickey for root from 198.51.100.1 port 1 ssh2: ED25519 SHA256:x\n\
+Mar 18 12:34:56 host sshd[2]: Failed password for invalid user admin from 198.51.100.2 port 2 ssh2\n\
+2026-12-16T16:01:00+0200 host sshd-session[3]: Disconnected from user root 198.51.100.1 port 1\n\
+2026-12-16T16:02:00+0200 host sshd-session[4]: Failed publickey for root from 198.51.100.4 port 4 ssh2\n";
+        let mut got = parse_login_lines(log);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.remove(0).time, "2026-12-16T16:02:00+02:00");
+        assert_eq!((got[0].user.as_str(), got[0].ip.as_str(), got[0].success), ("admin", "198.51.100.2", false));
+        assert_eq!(got[0].time, "Mar 18 12:34:56");
+        assert_eq!((got[1].user.as_str(), got[1].method.as_str(), got[1].success), ("root", "publickey", true));
+        assert_eq!(got[1].time, "2026-12-16T16:00:00+02:00");
+    }
+
+    #[test]
+    fn login_audit_is_not_fooled_by_the_attempted_user_name() {
+        let log = "Mar 18 12:00:00 host sshd-session[1]: Failed password for invalid user Accepted from 203.0.113.9 from 198.51.100.2 port 2 ssh2\n\
+Mar 18 12:00:01 host sudo[5]: bob : COMMAND=/bin/echo sshd[1]: Accepted password for root from 203.0.113.9\n\
+Mar 18 12:00:02 host sshd[2]: message repeated 2 times: [ Failed password for root from 198.51.100.3 port 3 ssh2]\n";
+        let got = parse_login_lines(log);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|e| !e.success));
+        assert_eq!((got[0].user.as_str(), got[0].ip.as_str()), ("root", "198.51.100.3"));
+        assert_eq!(got[1].ip, "198.51.100.2");
     }
 
     // ── fail2ban jail status parser ──────────────────────────────────────

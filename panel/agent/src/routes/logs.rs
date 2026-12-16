@@ -181,7 +181,7 @@ async fn stream_handler(
     // for `type=auth` with the domain omitted.
     let log_type = match claims.scope.as_deref() {
         // Admin system ticket: the host logs. There is no domain to pin; honour
-        // the requested system type and let resolve_log_path allow-list it.
+        // the requested system type and let resolve_log_source allow-list it.
         Some("@system") => requested_type.to_string(),
         // Site ticket: only this domain's own logs, and only site log types. A
         // system type or a different domain is refused outright.
@@ -226,9 +226,8 @@ async fn stream_handler(
             .unwrap();
     }
 
-    // Resolve to file path
-    let path = match logs::resolve_log_path(&log_type) {
-        Ok(p) => p,
+    let source = match logs::resolve_log_source(&log_type).await {
+        Ok(s) => s,
         Err(_) => {
             return Response::builder()
                 .status(400)
@@ -237,7 +236,7 @@ async fn stream_handler(
         }
     };
 
-    ws.on_upgrade(move |socket| handle_stream(socket, path))
+    ws.on_upgrade(move |socket| handle_stream(socket, source))
 }
 
 /// RAII guard that kills the tail child process and decrements the stream counter on drop.
@@ -253,12 +252,12 @@ impl Drop for StreamGuard {
     }
 }
 
-async fn handle_stream(mut socket: WebSocket, path: String) {
+async fn handle_stream(mut socket: WebSocket, source: logs::LogSource) {
     ACTIVE_STREAMS.fetch_add(1, Ordering::Relaxed);
 
-    // Start tail -f with last 50 lines so the user sees recent context
-    let child = safe_command("tail")
-        .args(["-f", "-n", "50", &path])
+    // Follow, starting from the last 50 entries so the user sees recent context
+    let child = source
+        .command(50, true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
@@ -280,7 +279,7 @@ async fn handle_stream(mut socket: WebSocket, path: String) {
 
     loop {
         tokio::select! {
-            // New line from tail -f
+            // New line from the follower
             line = lines.next_line() => {
                 match line {
                     Ok(Some(text)) => {
@@ -568,18 +567,22 @@ async fn log_sizes() -> Json<serde_json::Value> {
         ("/var/log/nginx/access.log", "Nginx Access"),
         ("/var/log/nginx/error.log", "Nginx Error"),
         ("/var/log/syslog", "Syslog"),
+        ("/var/log/messages", "Messages"),
         (crate::services::logs::resolve_auth_log_path(), "Auth"),
         ("/var/log/mail.log", "Mail"),
+        ("/var/log/maillog", "Mail"),
     ];
 
     let mut files = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for (path, label) in &log_files {
-        let size = tokio::fs::metadata(path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // A file this box does not have (the journal holds those events) gets
+        // no row: there is nothing to size or truncate.
+        let Ok(meta) = tokio::fs::metadata(path).await else {
+            continue;
+        };
+        let size = meta.len();
         total_bytes += size;
         files.push(serde_json::json!({
             "path": path,

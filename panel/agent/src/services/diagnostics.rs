@@ -562,19 +562,9 @@ async fn check_log_patterns() -> Vec<DiagnosticFinding> {
         }
     }
 
-    // Check the auth log for brute force patterns (last 500 lines, scored over
-    // 15-minute and 1-hour windows). RHEL family logs the same sshd events to
-    // /var/log/secure, not /var/log/auth.log — this used to hardcode the Debian
-    // path, so this finding never fired on a RHEL box, whatever the actual
-    // login traffic looked like (same gap class as `security::get_login_audit`,
-    // s454).
-    let mut auth_tail = safe_command("tail");
-    auth_tail.args(["-n", "500", crate::services::logs::resolve_auth_log_path()]);
-    auth_tail.kill_on_drop(true);
-    if let Ok(Ok(output)) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), auth_tail.output()).await
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    // Check sshd's lines for brute force patterns (last 500, scored over
+    // 15-minute and 1-hour windows), from the auth log or the journal.
+    if let Ok(stdout) = crate::services::logs::ssh_source().await.tail(500).await {
         let counts = count_recent_ssh_failures(&stdout, chrono::Local::now().fixed_offset());
         if counts.last_1h >= 10 || counts.last_15m >= 10 {
             let sshd_jail_banned =
@@ -586,15 +576,7 @@ async fn check_log_patterns() -> Vec<DiagnosticFinding> {
     }
 
     // Check syslog for OOM killer activity
-    if let Ok(Ok(output)) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        safe_command("tail")
-            .args(["-n", "500", "/var/log/syslog"])
-            .output(),
-    )
-    .await
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(stdout) = crate::services::logs::syslog_source().await.tail(500).await {
         let oom_count = stdout.lines().filter(|l| l.contains("oom-kill") || l.contains("Out of memory")).count();
         if oom_count > 0 {
             findings.push(DiagnosticFinding {
@@ -1026,7 +1008,7 @@ fn parse_syslog_timestamp(
 
     let mut tokens = line.split_whitespace();
     let first = tokens.next()?;
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first) {
+    if let Some(dt) = crate::services::logs::parse_iso_timestamp(first) {
         return Some(dt);
     }
 
@@ -1061,9 +1043,26 @@ fn count_recent_ssh_failures(
 ) -> SshFailureCounts {
     use chrono::Duration;
 
+    // A wrong password for a user that does not exist writes two lines, `Invalid
+    // user` and `Failed password`, under one process id. Count the attempt once.
+    // Where passwords are off, `Invalid user` is the only line there is.
+    let process = |line: &str| {
+        let after = &line[line.find("sshd")?..];
+        Some(after.split_once('[')?.1.split_once(']')?.0.to_string())
+    };
+    let tried_password: std::collections::HashSet<String> = log
+        .lines()
+        .filter(|line| line.contains("Failed password"))
+        .filter_map(process)
+        .collect();
+
     let mut counts = SshFailureCounts::default();
     for line in log.lines() {
-        if !(line.contains("Failed password") || line.contains("Invalid user")) {
+        let failed = line.contains("Failed password");
+        if !failed && !line.contains("Invalid user") {
+            continue;
+        }
+        if !failed && process(line).is_some_and(|id| tried_password.contains(&id)) {
             continue;
         }
         match parse_syslog_timestamp(line, now) {
@@ -1182,6 +1181,18 @@ mod tests {
 mod ssh_bruteforce_tests {
     use super::{SshFailureCounts, classify_ssh_auth_findings, count_recent_ssh_failures};
     use chrono::DateTime;
+
+    #[test]
+    fn one_ssh_attempt_is_counted_once() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-12T21:10:00+00:00").unwrap();
+        let log = "\
+2026-12-12T21:05:00+0000 host sshd-session[7]: Invalid user bob from 198.51.100.1 port 1\n\
+2026-12-12T21:05:01+0000 host sshd-session[7]: Failed password for invalid user bob from 198.51.100.1 port 1 ssh2\n\
+2026-12-12T21:05:02+0000 host sshd-session[7]: Failed password for invalid user bob from 198.51.100.1 port 1 ssh2\n\
+2026-12-12T21:06:00+0000 host sshd-session[8]: Invalid user eve from 198.51.100.2 port 2\n";
+        // two passwords tried on one connection, one key-only knock on another
+        assert_eq!(count_recent_ssh_failures(log, now).last_15m, 3);
+    }
 
     #[test]
     fn count_recent_ssh_failures_buckets_rfc3339_bsd_rollover_and_unparseable() {

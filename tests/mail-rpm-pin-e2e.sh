@@ -219,13 +219,13 @@ fi
 
 echo "── 8. The mail log path is not a Debian hardcode ──"
 
-if has "$AGENT_MAIL" '"-n", "5000", "/var/log/mail.log"'; then
-  bad "mail_logs tails the Debian-only path — the RHEL family writes /var/log/maillog and the page reads all zeros"
+if has "$AGENT_MAIL" 'logs::mail_source()'; then
+  ok "mail_logs reads the shared mail source instead of hardcoding Debian's path"
 else
-  ok "mail_logs resolves the log path instead of hardcoding Debian's"
+  bad "mail_logs reads one fixed file again — the RHEL family writes /var/log/maillog, Debian 13 writes neither, and the page reads all zeros"
 fi
 
-if has "$AGENT_MAIL" '/var/log/maillog'; then
+if has panel/agent/src/services/logs.rs '"/var/log/maillog"'; then
   ok "the RHEL log name is among the candidates"
 else
   bad "nothing ever looks for /var/log/maillog"

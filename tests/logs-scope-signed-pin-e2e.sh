@@ -13,7 +13,7 @@
 # `?domain=` AND the log type from `?type=`. Omitting the domain and asking for
 # `type=auth` streamed `/var/log/auth.log`; any type outside access/error fell
 # through the agent's `other => other.to_string()` arm straight into
-# resolve_log_path's system allow-list (syslog, auth, …). So a non-admin who owned
+# resolve_log_source's system allow-list (syslog, auth, …). So a non-admin who owned
 # a single site minted an ownership-checked, site-scoped ticket and read the host's
 # SSH auth log. The panel's "Admin access required for system log streaming" check
 # only fires at mint time with no site — it never travelled to the agent.
@@ -200,10 +200,10 @@ fi
 
 # C3 — a site-scoped stream still reaches its OWN logs (guards a fix that carries
 # the scope but forgets to serve the site): the site branch still builds
-# nginx_access:{domain} and the handler still resolves through resolve_log_path.
+# nginx_access:{domain} and the handler still resolves through resolve_log_source.
 if [ -z "$AG_S" ]; then
   bad "C3 SKIPPED: $AG did not yield source"
-elif has "$AG_S" 'nginx_access:\{domain\}' && has "$AG_S" 'resolve_log_path'; then
+elif has "$AG_S" 'nginx_access:\{domain\}' && has "$AG_S" 'resolve_log_source'; then
   ok "C3 a site-scoped stream still serves that site's own logs"
 else
   bad "C3 the site-scoped stream no longer serves the site's own logs"

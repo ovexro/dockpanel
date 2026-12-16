@@ -76,12 +76,11 @@ check_diag_wiring() {
   f_log=$(fnbody "$src" 'async fn check_log_patterns()')
   f_ts=$(fnbody "$src" 'fn parse_syslog_timestamp(')
   f_cls=$(fnbody "$src" 'fn classify_ssh_auth_findings(')
-  hasF "$f_log" 'resolve_auth_log_path()' \
-    && hasF "$f_log" 'auth_tail.kill_on_drop(true)' \
+  hasF "$f_log" 'ssh_source().await.tail(500)' \
     && hasF "$f_log" 'count_recent_ssh_failures(' \
     && hasF "$f_log" 'fail2ban_jail_banned_count("sshd").await' \
     && hasF "$f_log" 'classify_ssh_auth_findings(counts, sshd_jail_banned)' \
-    && hasF "$f_ts" 'parse_from_rfc3339' \
+    && hasF "$f_ts" 'parse_iso_timestamp' \
     && hasF "$f_ts" 'parse_from_str' \
     && hasF "$f_cls" 'Some("restart-service:fail2ban".into())' \
     && hasF "$f_cls" 'Some(banned) =>'

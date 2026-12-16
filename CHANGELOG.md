@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — SSH logins and system logs on Debian 13
+
+- Debian 13 installs no syslog daemon, so `/var/log/auth.log`, `syslog` and `mail.log` do not exist there: the Auth and Syslog views failed, the mail log showed zero activity and the SSH brute-force check never fired. These now read the system journal whenever no syslog daemon is writing the files. A box that runs rsyslog or syslog-ng keeps reading the files.
+- The SSH login audit listed nothing on OpenSSH 9.8 and later (Debian 13 among others), where logins are logged as `sshd-session`, with or without a log file.
+- The SSH brute-force finding counted a wrong password for a non-existent user twice.
+- A login attempt for a user named `Accepted` was listed as a successful login, and a user name containing ` from <address>` replaced the recorded address. Both are fixed; from the journal, only lines written by root count as sshd's.
+
 ### Fixed — switching sites in the web terminal reconnected to the previous shell
 
 - Choosing another entry in the terminal's site selector showed "Connection lost. Reconnecting…", then reopened the **previous** shell two seconds later (for an administrator, possibly the server root shell) under the newly selected site's name, and kept alternating between the two. The old connection's close is now ignored (#224).

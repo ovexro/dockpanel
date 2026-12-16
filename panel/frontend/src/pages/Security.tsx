@@ -1395,7 +1395,7 @@ export default function Security() {
             {loginAudit.ssh_partial && sshUnreached.length > 0 && (
               <WarningStrip
                 title={`SSH logins are missing from ${serverList(sshUnreached.map((s) => s.server_name))}`}
-                detail={`${sshReached} of ${sshTotal ?? sshUnreached.length} servers answered. Nobody read auth.log on the ${sshUnreached.length === 1 ? "server" : `${sshUnreached.length} servers`} below, so the absence of a row from ${sshUnreached.length === 1 ? "it" : "them"} is not evidence that nothing happened there.`}
+                detail={`${sshReached} of ${sshTotal ?? sshUnreached.length} servers answered. Nobody read the SSH log on the ${sshUnreached.length === 1 ? "server" : `${sshUnreached.length} servers`} below, so the absence of a row from ${sshUnreached.length === 1 ? "it" : "them"} is not evidence that nothing happened there.`}
                 servers={sshUnreached}
               />
             )}
@@ -1432,7 +1432,7 @@ export default function Security() {
                       {rows.map((e, i) => (
                         <tr key={`${g.key}-${i}`} className="table-row-hover">
                           <td className="px-5 py-2 text-xs text-dark-200 font-mono">{e.server_name ?? "—"}</td>
-                          <td className="px-5 py-2 text-xs text-dark-200 font-mono">{e.time}</td>
+                          <td className="px-5 py-2 text-xs text-dark-200 font-mono">{/^\d{4}-/.test(e.time) ? new Date(e.time).toLocaleString() : e.time}</td>
                           <td className="px-5 py-2 text-sm text-dark-50 font-mono">{e.user}</td>
                           <td className="px-5 py-2 text-sm text-dark-100 font-mono">{e.ip}</td>
                           <td className="px-5 py-2 text-xs text-dark-300">{e.method}</td>

@@ -2093,38 +2093,16 @@ async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 
 // ── Mail Logs ───────────────────────────────────────────────────────────
 
-/// Where this box's MTA log actually lives.
-///
-/// Probed rather than branched on the package manager, because the name is a
-/// property of the running syslog configuration, not of the distro family — a
-/// Debian box with an unusual rsyslog config, or an RHEL box with none at all,
-/// both answer correctly here. Falls back to the Debian name so the failure
-/// mode on a box with neither file is unchanged.
-pub async fn mail_log_path() -> String {
-    for candidate in ["/var/log/mail.log", "/var/log/maillog"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "/var/log/mail.log".to_string()
-}
-
 /// GET /mail/logs — Parse the mail log for recent activity and stats.
 async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
-    // Debian's rsyslog writes `/var/log/mail.log`; the RHEL family writes
-    // `/var/log/maillog`. Hardcoding the Debian name meant this endpoint
-    // returned `sent:0, received:0` on every RHEL box — measured on Rocky 9.8
-    // minutes after that box had sent and received a DKIM-signed message
-    // (s268). It is the page an operator opens when mail is missing, so it
-    // failed exactly when it was needed.
-    let path = mail_log_path().await;
-    // Read last portion of the log (tail -5000 to avoid reading huge files)
-    let output = safe_command("tail")
-        .args(["-n", "5000", &path])
-        .output().await;
-    let content = output.ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    // `mail.log`, `maillog` on the RHEL family, or the journal when no syslog
+    // daemon writes either. A log that cannot be read is an error: zeros would
+    // tell an operator looking for lost mail that none was handled.
+    let content = crate::services::logs::mail_source()
+        .await
+        .tail(5000)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
     let mut sent = 0u32;
     let mut received = 0u32;
@@ -2140,11 +2118,11 @@ async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
 
         // Collect recent entries (last 50 interesting lines)
         if recent.len() < 50 && (line.contains("status=") || line.contains("NOQUEUE") || line.contains("delivered")) {
-            let time = if line.len() >= 15 { &line[..15] } else { "" };
+            let (time, message) = crate::services::logs::split_timestamp(line);
             let is_error = line.contains("bounced") || line.contains("reject") || line.contains("error");
             recent.push(serde_json::json!({
                 "time": time,
-                "message": if line.len() > 16 { &line[16..line.len().min(200)] } else { line },
+                "message": message.chars().take(184).collect::<String>(),
                 "level": if is_error { "error" } else { "info" },
             }));
         }
