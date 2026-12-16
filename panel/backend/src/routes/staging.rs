@@ -323,7 +323,8 @@ pub async fn create(
         agent_body["app_command"] = serde_json::json!(cmd);
     }
 
-    let agent_path = format!("/nginx/sites/{}", staging_domain);
+    // new_site: the agent drops whatever an earlier site of this name left on disk.
+    let agent_path = format!("/nginx/sites/{}?new_site=true", staging_domain);
     if let Err(e) = agent.put(&agent_path, agent_body).await {
         tracing::error!("Agent error creating staging site {staging_domain}: {e}");
         sqlx::query("UPDATE sites SET status = 'error', updated_at = NOW() WHERE id = $1")

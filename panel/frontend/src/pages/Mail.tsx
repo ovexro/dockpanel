@@ -200,7 +200,9 @@ export default function Mail() {
 
   // Mail services
   const [rspamd, setRspamd] = useState<{ installed: boolean; running: boolean } | null>(null);
-  const [webmail, setWebmail] = useState<{ installed: boolean; running: boolean; port: number } | null>(null);
+  const [webmail, setWebmail] = useState<{ installed: boolean; running: boolean; port: number; mail_host?: string | null } | null>(null);
+  // null until typed in, so an untouched field leaves the choice to the server.
+  const [webmailHost, setWebmailHost] = useState<string | null>(null);
   const [relay, setRelay] = useState<{ configured: boolean; relayhost: string } | null>(null);
   const [relayHost, setRelayHost] = useState("");
   const [relayPort, setRelayPort] = useState("587");
@@ -324,7 +326,7 @@ export default function Mail() {
     loadMailStatus();
     loadStorage();
     api.get<{ installed: boolean; running: boolean }>("/mail/rspamd/status").then(setRspamd).catch(() => {});
-    api.get<{ installed: boolean; running: boolean; port: number }>("/mail/webmail/status").then(setWebmail).catch(() => {});
+    api.get<{ installed: boolean; running: boolean; port: number; mail_host?: string | null }>("/mail/webmail/status").then(setWebmail).catch(() => {});
     api.get<{ configured: boolean; relayhost: string }>("/mail/relay/status").then(setRelay).catch(() => {});
     api.get<{ configured: boolean; rate: string }>("/mail/rate-limit/status").then(setRateLimit).catch(() => {});
     api.get<TlsStatus>("/mail/tls/status").then(setTls).catch(() => {});
@@ -477,6 +479,8 @@ export default function Mail() {
         case "remove_webmail": {
           await api.post("/mail/webmail/remove", {});
           setWebmail({ installed: false, running: false, port: 0 });
+          setWebmailHost(null);
+          api.get<{ installed: boolean; running: boolean; port: number; mail_host?: string | null }>("/mail/webmail/status").then(setWebmail).catch(() => {});
           setMessage({ text: "Roundcube removed", type: "success" });
           break;
         }
@@ -668,11 +672,18 @@ export default function Mail() {
                 {webmail.running ? `Running (:${webmail.port})` : webmail.installed ? "Stopped" : "Not installed"}
               </p>
               {!webmail.installed ? (
+                <>
+                <label className="block text-xs text-dark-300 mb-1" htmlFor="webmail-host">Mail server name (on its certificate)</label>
+                <input id="webmail-host" type="text" value={webmailHost ?? webmail.mail_host ?? selectedDomain?.domain ?? ""}
+                  onChange={(e) => setWebmailHost(e.target.value)} placeholder="mail.example.com"
+                  className="w-full mb-2 px-2 py-1.5 bg-dark-700 border border-dark-500 rounded text-xs text-dark-100 font-mono" />
                 <button onClick={async () => {
                   const domain = selectedDomain?.domain || "localhost";
-                  try { const r = await api.post<{ port: number }>("/mail/webmail/install", { domain, port: 8888 }); setWebmail({ installed: true, running: true, port: r.port || 8888 }); setMessage({ text: "Roundcube deployed", type: "success" }); }
+                  const body = { domain, port: 8888, ...(webmailHost !== null && { mail_host: webmailHost.trim() }) };
+                  try { const r = await api.post<{ port: number }>("/mail/webmail/install", body); setWebmail({ ...webmail, installed: true, running: true, port: r.port || 8888 }); setMessage({ text: "Roundcube deployed", type: "success" }); }
                   catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
                 }} className="w-full px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Install Roundcube</button>
+                </>
               ) : (
                 <div className="flex gap-2">
                   {webmail.running && (

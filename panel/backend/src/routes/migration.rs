@@ -774,7 +774,7 @@ pub async fn import(
             if let Some(ref reason) = needs_config {
                 tracing::warn!("Migration {id}: site {domain} imported without a vhost: {reason}");
             } else {
-                let agent_path = format!("/nginx/sites/{domain}");
+                let agent_path = format!("/nginx/sites/{domain}?new_site=true");
                 if let Err(e) = agent.put(&agent_path, nginx_body).await {
                     let msg = format!("Nginx config failed for {domain}: {e}");
                     tracing::error!("{msg}");
