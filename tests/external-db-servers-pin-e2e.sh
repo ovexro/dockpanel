@@ -57,8 +57,12 @@ grep -q "routes::external_db::router()" "$A/main.rs" && ok "the external router 
 echo "── 3. one client builder; no password on argv ──"
 S="$A/services/external_db.rs"
 SC=$(code "$S")
+# Two docker calls: the `docker run` builder, and the `docker rm -f` that
+# removes a client container whose caller gave up (ClientContainer::drop).
 n=$(grep -c 'safe_command("docker")' <<< "$SC")
-[ "$n" -eq 1 ] && ok "exactly one docker client builder in external_db.rs" || bad "docker client built in $n places (want 1: client_command)"
+r=$(grep -c '\.arg("run")' <<< "$SC")
+[ "$n" -eq 2 ] && [ "$r" -eq 1 ] && hasf "$SC" '.args(["rm", "-f", &name])' \
+  && ok "exactly one docker client builder in external_db.rs" || bad "docker client built in $r places, $n docker calls (want 1 run + 1 rm)"
 hasf "$SC" '"--env-file"' && ok "credentials travel in an env-file" || bad "client_command does not use --env-file"
 if has "$SC" '"-p(assword)?=|--password'; then bad "a password flag appears on a client argv"; else ok "no password flag on any client argv"; fi
 PROV=$(sed -n '/fn provision_sql/,/^}/p' <<< "$SC")
@@ -124,9 +128,9 @@ hasf "$XS" '"--system-command=OFF"' && hasf "$XS" '"--sandbox"' \
   && ok "mysql / mariadb clients run with their shell commands off" || bad "client shell commands are on"
 hasf "$XS" '"--cap-drop=ALL"' && ok "the host-network client has no capabilities" || bad "client keeps capabilities"
 hasf "$XS" 'sql.trim_start().starts_with' && ok "the SQL browser refuses psql meta-commands" || bad "psql meta-commands reach psql -c"
-hasf "$XS" 'pump_pg_restricted(src, dst)' && hasf "$XS" 'restrict {key}' \
+hasf "$XS" 'pump_pg_restricted(src, dst,' && hasf "$XS" 'restrict {key}' \
   && ok "a PostgreSQL restore runs psql in restricted mode" || bad "restore feeds the dump to an unrestricted psql"
-hasf "$XS" 'tokio::join!(gunzip.wait(), client.wait_with_output()' \
+hasf "$XS" 'tokio::join!(client.wait_with_output(), feed)' \
   && ok "restore drains the client while gunzip runs" || bad "restore waits on gunzip first (pipe deadlock)"
 hasf "$XS" '"postgres" => format!("postgres:{PG_CLIENT_MAJOR}-alpine")' \
   && ok "the PostgreSQL client is the newest, never a stored (stale) version" || bad "client image follows the stored server version"
@@ -148,6 +152,33 @@ grep -q 'user_id UUID REFERENCES users(id) ON DELETE SET NULL' "$MIG" \
 SB=$(code "$B/routes/backups.rs")
 hasf "$SB" "the site's external databases could not be read" \
   && ok "a failed external read makes a site backup partial, not complete" || bad "a failed external read is silently 'no databases'"
+
+echo "── 9. second review fixes ──"
+N=$(grep -c 'run_to_completion(async move' <<<"$DB")
+hasf "$DB" 'tokio::spawn(fut).await' && [ "$N" -ge 3 ] \
+  && ok "provision, drop and reset finish their bookkeeping past the router's 300s cut ($N)" \
+  || bad "an external admin call is cut with its handler ($N detached)"
+ES=$(code "$B/routes/external_db_servers.rs")
+hasf "$ES" 'user_host != current.user_host' \
+  && ok "the login host part is locked while databases use the server" || bad "user_host can change under provisioned logins"
+hasf "$DB" 'is also linked by' && hasf "$DB" 'd.external_server_id = $1 AND d.name = $2 AND d.id <> $3' \
+  && ok "drop on server is refused while another row links the same database" || bad "drop on server ignores other links"
+hasf "$XS" '--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}' \
+  && ok "MySQL verify-full names a CA bundle" || bad "MySQL VERIFY_IDENTITY runs with no CA (ERROR 2026)"
+hasf "$PE" 'EXTERNAL_DB_DUMP_TIMEOUT_SECS' && hasf "$(code "$B/services/agent.rs")" 'pub const EXTERNAL_DB_DUMP_TIMEOUT_SECS: u64 = 960;' \
+  && ok "a scheduled external dump waits past the agent's pull + dump" || bad "external dump retried inside the agent's own budget"
+hasf "$XS" '"dockpanel-dbclient-{}"' && hasf "$XS" '.args(["rm", "-f", &name])' \
+  && ok "client containers are named and force-removed when their caller gives up" || bad "a timed-out client container keeps running"
+RS=$(sed -n '/^pub async fn restore(/,/^}/p' "$A/services/external_db.rs" | code)
+if ! grep -q 'single-transaction' <<<"$RS" && hasf "$XS" 'if source_ok.await {'; then
+  ok "a cut-off PostgreSQL restore ends without COMMIT (rolled back)"
+else
+  bad "psql commits whatever arrived before the restore was cut"
+fi
+for f in backup_verify.rs backup_drill.rs; do
+  hasf "$(code "$A/services/$f")" 'external_db::mysql_scratch(backup_path)' \
+    && ok "$f restores a mysqldump file into MySQL, not MariaDB" || bad "$f restores mysqldump files into mariadb:11"
+done
 
 echo
 echo "passed: $PASS  failed: $FAIL"

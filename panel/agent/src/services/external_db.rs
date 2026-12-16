@@ -265,6 +265,13 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
             _ => "PREFERRED",
         };
         a.push(format!("--ssl-mode={mode}"));
+        if mode == "VERIFY_IDENTITY" {
+            // The mysql client verifies against no CA by default and refuses
+            // VERIFY_IDENTITY without one ("ERROR 2026: CA certificate is
+            // required"); the image's system bundle is the public-CA trust a
+            // managed server's certificate chains to.
+            a.push(format!("--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}"));
+        }
     } else {
         // MariaDB 11.4+ clients verify the server certificate by default, which
         // breaks prefer/require against a self-signed server. Say it plainly.
@@ -283,18 +290,60 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
     a
 }
 
+/// The system CA bundle inside the `mysql:8.4` image (Oracle Linux).
+const MYSQL_IMAGE_CA_BUNDLE: &str = "/etc/pki/tls/certs/ca-bundle.crt";
+
+/// A named client container, removed when this is dropped.
+///
+/// `kill_on_drop` kills only the `docker` CLI. The container itself goes on: a
+/// timed-out query keeps running on the database server, and a cut-off restore
+/// sees its stdin close and carries on. Dropping this (on success too, where
+/// `--rm` already removed it and this is a no-op) force-removes it.
+pub struct ClientContainer {
+    name: String,
+}
+
+impl ClientContainer {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for ClientContainer {
+    fn drop(&mut self) {
+        let name = std::mem::take(&mut self.name);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = safe_command("docker")
+                    .args(["rm", "-f", &name])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            });
+        }
+    }
+}
+
 /// Build a client child. THE ONE builder: every external operation comes here.
 ///
-/// `docker run --rm [-i] --network host --env-file F <image> <tool> <conn args>`.
-/// The caller appends the tool's own arguments.
+/// `docker run --rm [-i] --name N --network host --env-file F <image> <tool> <conn args>`.
+/// The caller appends the tool's own arguments, and keeps the returned
+/// `ClientContainer` alive until the child is done.
 pub fn client_command(
     t: &RemoteTarget,
     env_file: &DockerEnvFile,
     tool: Tool,
     interactive: bool,
-) -> tokio::process::Command {
+) -> (tokio::process::Command, ClientContainer) {
+    // Not `dockpanel-extdb-…`: that prefix is the site-archive sentinel.
+    let container = ClientContainer {
+        name: format!("dockpanel-dbclient-{}", uuid::Uuid::new_v4().simple()),
+    };
     let mut cmd = safe_command("docker");
-    cmd.arg("run").arg("--rm");
+    cmd.arg("run")
+        .arg("--rm")
+        .args(["--name", container.name()]);
     if interactive {
         cmd.arg("-i");
     }
@@ -309,7 +358,7 @@ pub fn client_command(
         .arg(tool_name(t, tool))
         .args(connection_args(t, tool))
         .kill_on_drop(true);
-    cmd
+    (cmd, container)
 }
 
 /// Pull the client image once, so a 15-second query never pays for a pull.
@@ -355,7 +404,7 @@ async fn run_sql(
     timeout_secs: u64,
 ) -> Result<String, String> {
     let env_file = make_env_file(t, Some(password))?;
-    let mut cmd = client_command(t, &env_file, Tool::Shell, true);
+    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, true);
     if t.is_pg() {
         cmd.args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", user]);
         cmd.args(["-d", database.unwrap_or("postgres")]);
@@ -432,7 +481,7 @@ pub async fn test(t: &RemoteTarget, admin: Option<&AdminLogin>) -> Result<TestRe
 
     // 1. Reachability without a login.
     let env_file = make_env_file(t, None)?;
-    let mut cmd = client_command(t, &env_file, Tool::Ping, false);
+    let (mut cmd, _container) = client_command(t, &env_file, Tool::Ping, false);
     if t.is_pg() {
         cmd.args(["-t", "10"]);
     } else {
@@ -790,7 +839,7 @@ pub async fn query(
     ensure_client_image(t).await?;
     let start = std::time::Instant::now();
     let env_file = make_env_file(t, Some(password))?;
-    let mut cmd = client_command(t, &env_file, Tool::Shell, false);
+    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, false);
     if t.is_pg() {
         cmd.args(["-X", "-U", user, "-d", database, "-c", sql, "--csv"]);
     } else {
@@ -894,7 +943,7 @@ pub async fn dump(
     let filepath = dest_dir.join(&filename);
 
     let env_file = make_env_file(t, Some(password))?;
-    let mut cmd = client_command(t, &env_file, Tool::Dump, false);
+    let (mut cmd, _container) = client_command(t, &env_file, Tool::Dump, false);
     if t.is_pg() {
         // Same flags as the container dump, so a restore overwrites, not merges.
         cmd.args([
@@ -1035,14 +1084,18 @@ pub async fn restore(
         .ok_or("Failed to capture gunzip output")?;
 
     let env_file = make_env_file(t, Some(password))?;
-    let mut cmd = client_command(t, &env_file, Tool::Shell, true);
+    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, true);
     if t.is_pg() {
+        // No `--single-transaction`: psql would COMMIT at end of input, and a
+        // restore cut short (timeout, cancel, a dead `docker` CLI) also ends
+        // its input. The pump sends BEGIN and, only once the whole file went
+        // through and gunzip succeeded, COMMIT — anything less ends with the
+        // transaction open, which the server rolls back.
         cmd.args([
             "-X",
             "-q",
             "-v",
             "ON_ERROR_STOP=1",
-            "--single-transaction",
             "-U",
             user,
             "-d",
@@ -1080,10 +1133,26 @@ pub async fn restore(
     .spawn()
     .map_err(|e| format!("Failed to start the restore client: {e}"))?;
     let pump_ends = (pg_pump_src.take(), client.stdin.take());
-    let pump = async move {
+    // gunzip's exit status, and (pg) the pump's result. The pump only commits
+    // once gunzip has exited cleanly, so it waits on gunzip itself.
+    let feed = async {
         match pump_ends {
-            (Some(src), Some(dst)) => pump_pg_restricted(src, dst).await,
-            _ => Ok(()),
+            (Some(src), Some(dst)) => {
+                let mut seen = None;
+                let pumped = pump_pg_restricted(src, dst, async {
+                    let s = gunzip.wait().await;
+                    let ok = s.as_ref().is_ok_and(|st| st.success());
+                    seen = Some(s);
+                    ok
+                })
+                .await;
+                let status = match seen {
+                    Some(s) => s,
+                    None => gunzip.wait().await,
+                };
+                (status, pumped)
+            }
+            _ => (gunzip.wait().await, Ok(())),
         }
     };
 
@@ -1092,8 +1161,7 @@ pub async fn restore(
         // feeds it. Waiting on gunzip first deadlocks once psql's command tags
         // or NOTICEs fill the 64KB pipe — psql blocks writing, gunzip blocks
         // writing to psql, and gunzip never exits.
-        let (gunzip_status, out, pumped) =
-            tokio::join!(gunzip.wait(), client.wait_with_output(), pump);
+        let (out, (gunzip_status, pumped)) = tokio::join!(client.wait_with_output(), feed);
         let gunzip_status = gunzip_status.map_err(|e| format!("gunzip wait error: {e}"))?;
         let out = out.map_err(|e| format!("restore wait error: {e}"))?;
         // A write error after the client exited (it stopped on an error) is
@@ -1138,7 +1206,10 @@ pub async fn restore(
 
 /// Feed a plain SQL dump to psql in restricted mode (see `restore`).
 ///
-/// The stream starts with `\restrict <key>`, the key random and never stored.
+/// The stream starts with `\restrict <key>`, the key random and never stored,
+/// then `BEGIN;`. `COMMIT;` follows the last line only when `source_ok` (the
+/// decompressor exited cleanly) says the file was whole: a feed cut anywhere
+/// earlier leaves the transaction open and the server rolls it back.
 /// A real `pg_dump` (17.6+) brackets its output with its own `\restrict` /
 /// `\unrestrict` lines, which psql would reject while restricted, so those two
 /// line shapes are left out — only outside COPY data, whose rows are not
@@ -1148,10 +1219,11 @@ pub async fn restore(
 async fn pump_pg_restricted(
     src: tokio::process::ChildStdout,
     mut dst: tokio::process::ChildStdin,
+    source_ok: impl std::future::Future<Output = bool>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let key = uuid::Uuid::new_v4().simple().to_string();
-    dst.write_all(format!("\\restrict {key}\n").as_bytes())
+    dst.write_all(format!("\\restrict {key}\nBEGIN;\n").as_bytes())
         .await?;
     let mut reader = BufReader::new(src);
     let mut line = Vec::with_capacity(8192);
@@ -1172,6 +1244,11 @@ async fn pump_pg_restricted(
             in_copy = true;
         }
         dst.write_all(&line).await?;
+    }
+    drop(reader);
+    if source_ok.await {
+        // On its own line even if the dump's last line had no newline.
+        dst.write_all(b"\nCOMMIT;\n").await?;
     }
     dst.shutdown().await
 }
@@ -1205,8 +1282,64 @@ pub fn pg_major_from_header(head: &str) -> Option<u32> {
 /// the scratch server is at least the dump's major. 16 stays the floor, so
 /// every container dump keeps the image it always used.
 pub async fn pg_scratch_image(dump_gz_path: &str) -> String {
+    let major = pg_major_from_header(&dump_head(dump_gz_path).await);
+    format!(
+        "postgres:{}-alpine",
+        major.unwrap_or(16).clamp(16, PG_CLIENT_MAJOR)
+    )
+}
+
+/// A throwaway server to restore a MySQL-family dump into.
+pub struct MyScratch {
+    pub image: &'static str,
+    /// The client binary inside `image`.
+    pub client: &'static str,
+    pub memory: &'static str,
+    /// How long to wait for the server to accept the restore.
+    pub ready_secs: u32,
+    /// Extra readiness-probe arguments.
+    pub probe_args: &'static [&'static str],
+}
+
+/// The scratch server for a MySQL-family dump: MySQL's own for a `mysqldump`
+/// file (an external MySQL 8 server, GH #225), whose syntax and collations
+/// (`utf8mb4_0900_*`, MySQL-only options) MariaDB may reject; MariaDB for every
+/// other, which is what every DockPanel container dump is (`mariadb-dump`).
+pub async fn mysql_scratch(dump_gz_path: &str) -> MyScratch {
+    if is_mysql_dump_header(&dump_head(dump_gz_path).await) {
+        MyScratch {
+            image: "mysql:8.4",
+            client: "mysql",
+            // MySQL 8.4 initialises a data directory first; 256m is too tight.
+            memory: "--memory=512m",
+            ready_secs: 90,
+            // TCP, not the socket: the image's init-time server listens on the
+            // socket only and is stopped right after, so a socket probe can
+            // pass and the restore then lose its server mid-way.
+            probe_args: &["-h", "127.0.0.1", "--protocol=TCP"],
+        }
+    } else {
+        MyScratch {
+            image: "mariadb:11",
+            client: "mariadb",
+            memory: "--memory=256m",
+            ready_secs: 40,
+            probe_args: &[],
+        }
+    }
+}
+
+/// `-- MySQL dump 10.13  Distrib 8.4.x, …` (mysqldump), not `-- MariaDB dump`.
+pub fn is_mysql_dump_header(head: &str) -> bool {
+    head.lines()
+        .next()
+        .is_some_and(|l| l.starts_with("-- MySQL dump"))
+}
+
+/// The first 4 KB of a gzipped dump, as text.
+async fn dump_head(dump_gz_path: &str) -> String {
     use tokio::io::AsyncReadExt;
-    let mut major = None;
+    let mut buf = Vec::with_capacity(4096);
     if let Ok(mut child) = safe_command("gzip")
         .args(["-dc", dump_gz_path])
         .stdout(std::process::Stdio::piped())
@@ -1215,21 +1348,16 @@ pub async fn pg_scratch_image(dump_gz_path: &str) -> String {
         .spawn()
     {
         if let Some(out) = child.stdout.take() {
-            let mut buf = Vec::with_capacity(4096);
             let _ = tokio::time::timeout(
                 Duration::from_secs(10),
                 out.take(4096).read_to_end(&mut buf),
             )
             .await;
-            major = pg_major_from_header(&String::from_utf8_lossy(&buf));
         }
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-    format!(
-        "postgres:{}-alpine",
-        major.unwrap_or(16).clamp(16, PG_CLIENT_MAJOR)
-    )
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]
@@ -1338,7 +1466,7 @@ mod tests {
     fn the_password_never_reaches_argv() {
         let t = pg();
         let env = make_env_file(&t, Some("s3cret-pw")).unwrap();
-        let cmd = client_command(&t, &env, Tool::Shell, false);
+        let (cmd, _container) = client_command(&t, &env, Tool::Shell, false);
         let argv: Vec<String> = cmd
             .as_std()
             .get_args()
@@ -1362,6 +1490,7 @@ mod tests {
         let t = my("mysql");
         let env = make_env_file(&t, Some("x")).unwrap();
         let argv: Vec<String> = client_command(&t, &env, Tool::Dump, false)
+            .0
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1415,6 +1544,52 @@ mod tests {
         assert_eq!(
             drop_sql(&my("mysql"), "shop", "%")[1],
             "DROP USER IF EXISTS 'shop'@'%';"
+        );
+    }
+
+    #[test]
+    fn mysql_dumps_are_told_from_mariadb_ones() {
+        assert!(is_mysql_dump_header(
+            "-- MySQL dump 10.13  Distrib 8.4.8, for Linux (x86_64)\n--\n"
+        ));
+        assert!(!is_mysql_dump_header(
+            "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.8.2-MariaDB, for debian-linux-gnu (x86_64)\n"
+        ));
+        assert!(!is_mysql_dump_header(
+            "-- MariaDB dump 10.19  Distrib 10.11.6-MariaDB\n"
+        ));
+        assert!(!is_mysql_dump_header(""));
+    }
+
+    #[test]
+    fn verify_full_mysql_names_a_ca() {
+        let mut t = my("mysql");
+        t.tls_mode = "verify-full".into();
+        let a = connection_args(&t, Tool::Shell);
+        assert!(a.contains(&"--ssl-mode=VERIFY_IDENTITY".to_string()));
+        assert!(a.contains(&format!("--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}")));
+        t.tls_mode = "require".into();
+        assert!(
+            !connection_args(&t, Tool::Shell)
+                .iter()
+                .any(|x| x.starts_with("--ssl-ca"))
+        );
+    }
+
+    #[test]
+    fn client_containers_are_named_for_cleanup() {
+        let t = pg();
+        let env = make_env_file(&t, Some("x")).unwrap();
+        let (cmd, container) = client_command(&t, &env, Tool::Shell, false);
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(container.name().starts_with("dockpanel-dbclient-"));
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--name" && w[1] == container.name())
         );
     }
 
@@ -1562,6 +1737,26 @@ mod tests {
             assert!(e.contains("restricted"), "{e}");
             assert_eq!(count(&t, name, pw, name).await.unwrap(), "3");
             std::fs::remove_file(&evil).ok();
+            // A cut-off archive: gunzip hands psql a DELETE, then fails. Its
+            // input ends with no COMMIT, so the server rolls the DELETE back.
+            let cut = dump_dir(name).join("cut.sql.gz");
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "{{ printf 'DELETE FROM items;\\n'; head -c 200000 /dev/urandom | base64 -w 76 | sed 's/^/-- /'; }} \
+                     | gzip > {f}.full && head -c $(( $(stat -c %s {f}.full) / 2 )) {f}.full > {f} && rm {f}.full",
+                    f = cut.display()
+                ))
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let e = restore(&t, name, name, pw, cut.to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert!(e.contains("decompression"), "{e}");
+            assert_eq!(count(&t, name, pw, name).await.unwrap(), "3");
+            std::fs::remove_file(&cut).ok();
             // And the SQL browser refuses a meta-command outright.
             assert!(query(&t, name, pw, name, "\\! id").await.is_err());
         }

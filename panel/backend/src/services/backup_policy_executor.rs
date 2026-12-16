@@ -622,11 +622,18 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
                 ("/db-backups/dump", body)
             };
 
-            let mut result = agent.post_long(dump_path, Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+            // Longer than the agent's own worst case for the path, so a retry
+            // never starts while the first dump is still being written.
+            let budget = if dump_path == "/external-db/dump" {
+                crate::services::agent::EXTERNAL_DB_DUMP_TIMEOUT_SECS
+            } else {
+                crate::services::agent::BACKUP_OP_TIMEOUT_SECS
+            };
+            let mut result = agent.post_long(dump_path, Some(body.clone()), budget).await;
             // Retry once on failure
             if result.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                result = agent.post_long(dump_path, Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+                result = agent.post_long(dump_path, Some(body), budget).await;
             }
             match result {
                 Ok(resp) => {

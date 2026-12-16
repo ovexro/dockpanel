@@ -77,7 +77,15 @@ long_call routes/deploy.rs          'let restore_path = format!("/backups/{}/res
 long_call services/backup_policy_executor.rs '"/backups/{domain}/create"'             $B "scheduled site backup (both attempts)" 1 1
 # GH #225: the dump path is chosen first (container `/db-backups/dump` or an
 # external server's `/external-db/dump`), so the anchor is the call that uses it.
-long_call services/backup_policy_executor.rs 'post_long(dump_path'                     $B "scheduled database dump (both attempts)" 0 0
+# The wait is `budget`: BACKUP_OP_TIMEOUT_SECS for a container dump, the longer
+# EXTERNAL_DB_DUMP_TIMEOUT_SECS (client-image pull + dump) for an external one.
+long_call services/backup_policy_executor.rs 'post_long(dump_path'                     budget "scheduled database dump (both attempts)" 0 0
+PE_BUDGET=$(sed -n '/let budget = if dump_path == "\/external-db\/dump" {/,/};/p' "$SRC/services/backup_policy_executor.rs")
+if grep -q 'EXTERNAL_DB_DUMP_TIMEOUT_SECS' <<< "$PE_BUDGET" && grep -q "$B" <<< "$PE_BUDGET"; then
+  ok "scheduled database dump budget: $B, or EXTERNAL_DB_DUMP_TIMEOUT_SECS for an external server"
+else
+  bad "scheduled database dump budget is not BACKUP_OP_TIMEOUT_SECS / EXTERNAL_DB_DUMP_TIMEOUT_SECS"
+fi
 long_call services/backup_verifier.rs '"/backups/verify/site"'                        $B "scheduled site verification" 1 1
 long_call services/backup_verifier.rs '"/backups/verify/volume"'                      $B "scheduled volume verification" 1 1
 long_call routes/backup_orchestrator.rs '"/backups/verify/site"'                      $B "on-demand site verification" 1 1

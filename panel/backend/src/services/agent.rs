@@ -123,7 +123,17 @@ pub const BACKUP_OP_TIMEOUT_SECS: u64 = 660;
 /// pull plus six 60s statements (a failed provision and its undo) is 600s — so
 /// the panel never gives up on a change the agent then completes, which would
 /// leave a database or password on the server that the panel does not record.
+/// A handler is still cut at 300s by the router's `TimeoutLayer`, so a handler
+/// that uses this runs the call and its bookkeeping through
+/// `routes::databases::run_to_completion`, which outlives the cut.
 pub const EXTERNAL_DB_ADMIN_TIMEOUT_SECS: u64 = 720;
+
+/// A scheduled dump of an external database (GH #225), from a detached task.
+/// The agent may pull its client image (240s) before the 600s dump, then
+/// encrypt and hash the file; `BACKUP_OP_TIMEOUT_SECS` (660) is shorter than
+/// that, and giving up early made the executor retry while the first dump was
+/// still being written, so two dumps ran and the first file went unrecorded.
+pub const EXTERNAL_DB_DUMP_TIMEOUT_SECS: u64 = 960;
 
 /// Effectively-disabled total timeout for streamed remote requests.
 ///

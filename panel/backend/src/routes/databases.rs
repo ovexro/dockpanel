@@ -579,23 +579,33 @@ async fn create_external(
 
     // post_long: the agent may pull its client image and run several admin
     // statements; giving up early would delete this row while the agent goes on
-    // to create the database, leaving a name that can never be used again.
-    if let Err(e) = agent
-        .post_long(agent_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
-        .await
+    // to create the database, leaving a name that can never be used again. The
+    // call and its cleanup run detached (`run_to_completion`) so the router's
+    // 300s cut cannot stop between the agent's answer and this bookkeeping.
     {
-        let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row.0).execute(&state.db).await;
-        if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
-        let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
-        return Err(sql_or_agent_error(what, e));
+        let (state, claims, agent) = (state.clone(), claims.clone(), agent.clone());
+        let (row_id, db_name, server_name, engine, mode) =
+            (row.0, body.name.clone(), server_name.clone(), engine.clone(), mode.to_string());
+        run_to_completion(async move {
+            if let Err(e) = agent
+                .post_long(agent_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
+                .await
+            {
+                let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row_id).execute(&state.db).await;
+                if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+                let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
+                return Err(sql_or_agent_error(what, e));
+            }
+            crate::services::activity::log_activity_on_server(
+                &state.db, claims.sub, &claims.email, "database.create",
+                Some("database"), Some(&db_name), Some(&format!("external:{server_name} ({mode})")),
+                None, owner_server_id, claims.key_id,
+            ).await;
+            tracing::info!("External database {mode}: {db_name} on {server_name} ({engine})");
+            Ok(())
+        })
+        .await?;
     }
-
-    crate::services::activity::log_activity_on_server(
-        &state.db, claims.sub, &claims.email, "database.create",
-        Some("database"), Some(&body.name), Some(&format!("external:{server_name} ({mode})")),
-        None, owner_server_id, claims.key_id,
-    ).await;
-    tracing::info!("External database {mode}: {} on {server_name} ({engine})", body.name);
 
     Ok((
         StatusCode::CREATED,
@@ -615,6 +625,24 @@ async fn create_external(
             external_host: Some(host),
         }),
     ))
+}
+
+/// Run an external admin call together with the panel write that records its
+/// outcome, in a task the handler only waits on (GH #225).
+///
+/// Every handler is cut at 300s by the router's `TimeoutLayer` (`main.rs`), but
+/// an external provision, drop or password reset may take the agent longer (an
+/// image pull plus several statements). Cut inside the handler, the agent would
+/// still finish the change on the server while the panel never recorded it: a
+/// row for a database that was never created, a password the panel does not
+/// know, a row for a database that is gone. A spawned task outlives the cut, so
+/// the caller may see a 504 but the panel and the server stay in step.
+pub(crate) async fn run_to_completion<T: Send + 'static>(
+    fut: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(fut).await.unwrap_or_else(|e| {
+        Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Background task failed: {e}")))
+    })
 }
 
 /// An agent refusal from an external server (422 — name taken, wrong password,
@@ -821,14 +849,52 @@ pub async fn remove(
                     StatusCode::BAD_REQUEST,
                     &format!("\"{server_name}\" has no admin login stored, so DockPanel cannot drop the database there"),
                 ))?;
+            // Another panel row (a link from another stack or host) using the
+            // same database on this server would be left pointing at nothing.
+            let shared: Vec<(String,)> = sqlx::query_as(
+                "SELECT COALESCE(s.domain, st.name, '?') FROM databases d \
+                 LEFT JOIN sites s ON d.site_id = s.id \
+                 LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+                 WHERE d.external_server_id = $1 AND d.name = $2 AND d.id <> $3",
+            )
+            .bind(server_id)
+            .bind(&name)
+            .bind(id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| internal_error("remove databases", e))?;
+            if !shared.is_empty() {
+                let users: Vec<String> = shared.into_iter().map(|(n,)| n).collect();
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "\"{name}\" on \"{server_name}\" is also linked by {} — unlink it there first, \
+                         or delete this one without dropping it on the server",
+                        users.join(", ")
+                    ),
+                ));
+            }
             // Drop first; keep the row if the server refused, so the operator
-            // still sees what is there.
-            agent
-                .post_long("/external-db/drop", Some(serde_json::json!({
-                    "target": remote, "admin": admin, "name": name,
-                })), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
-                .await
-                .map_err(|e| sql_or_agent_error("Dropping the database on its server", e))?;
+            // still sees what is there. Detached with the row delete, so a
+            // router cut after the drop cannot leave a row for a gone database.
+            {
+                let (state, agent, remote, name) = (state.clone(), agent.clone(), remote.clone(), name.clone());
+                run_to_completion(async move {
+                    agent
+                        .post_long("/external-db/drop", Some(serde_json::json!({
+                            "target": remote, "admin": admin, "name": name,
+                        })), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
+                        .await
+                        .map_err(|e| sql_or_agent_error("Dropping the database on its server", e))?;
+                    sqlx::query("DELETE FROM databases WHERE id = $1")
+                        .bind(id)
+                        .execute(&state.db)
+                        .await
+                        .map_err(|e| internal_error("remove databases", e))?;
+                    Ok(())
+                })
+                .await?;
+            }
             remote_dropped = true;
             crate::services::security_hardening::audit_log(
                 &state.db, "database.remote_dropped", Some(&claims.email), None,
@@ -1597,28 +1663,36 @@ pub async fn reset_password(
         }
     };
 
-    // An external reset may pull the client image first; a timeout here would
-    // leave the server on a password the panel never stored.
-    let reset = if info.is_external() {
-        agent
-            .post_long(reset_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
-            .await
-    } else {
-        agent.post(reset_path, Some(agent_body)).await
-    };
-    reset.map_err(|e| agent_error("Database password reset", e))?;
-
-    // Encrypt the new password
+    // Encrypt before the change, so nothing can fail between the server taking
+    // the new password and the panel storing it.
     let encrypted = crate::services::secrets_crypto::encrypt_credential(&new_password, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
-    // Update the encrypted password in the panel database
-    sqlx::query("UPDATE databases SET db_password_enc = $1 WHERE id = $2")
-        .bind(&encrypted)
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| internal_error("reset password", e))?;
+    // An external reset may pull the client image first, past the router's 300s
+    // cut; the reset and the store run detached so the server is never left on
+    // a password the panel did not keep.
+    let external = info.is_external();
+    {
+        let (state, agent) = (state.clone(), agent.clone());
+        run_to_completion(async move {
+            let reset = if external {
+                agent
+                    .post_long(reset_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
+                    .await
+            } else {
+                agent.post(reset_path, Some(agent_body)).await
+            };
+            reset.map_err(|e| agent_error("Database password reset", e))?;
+            sqlx::query("UPDATE databases SET db_password_enc = $1 WHERE id = $2")
+                .bind(&encrypted)
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .map_err(|e| internal_error("reset password", e))?;
+            Ok(())
+        })
+        .await?;
+    }
 
     // Log activity
     let ip = crate::routes::client_ip(&headers);

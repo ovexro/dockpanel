@@ -407,13 +407,18 @@ pub async fn update(
     validate_common(&host, port, &tls_mode, &maintenance_db, &user_host)?;
 
     // Repointing a server that live apps use would move them to a different
-    // machine without a word. Name, TLS and credentials stay editable.
-    if current.database_count > 0 && (host != current.host || port != current.port) {
+    // machine without a word. The login host part is locked too: provisioned
+    // logins were created as 'name'@'<user_host>', so a later drop under a new
+    // value would miss the real login and leave it with full rights on the
+    // database. Name, TLS and credentials stay editable.
+    if current.database_count > 0
+        && (host != current.host || port != current.port || user_host != current.user_host)
+    {
         return Err(err(
             StatusCode::CONFLICT,
             &format!(
-                "{} database(s) use this server, so its host and port cannot change. \
-                 Register the new address as a separate server instead.",
+                "{} database(s) use this server, so its host, port and login host cannot change. \
+                 Register the new settings as a separate server instead.",
                 current.database_count
             ),
         ));

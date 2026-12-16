@@ -252,6 +252,8 @@ async fn run_mysql_drill(
     password: &str,
     start: std::time::Instant,
 ) -> DrillResult {
+    // MySQL's own server for a mysqldump file (external MySQL, GH #225).
+    let scratch = crate::services::external_db::mysql_scratch(backup_path).await;
     // 1. Spin temp mariadb. Hardened: --network none (loopback works for the
     //    in-container psql/mariadb client; the engine itself binds 127.0.0.1).
     //    Credential via --env-file, not `-e KEY=value`: see `DockerEnvFile`.
@@ -266,14 +268,14 @@ async fn run_mysql_drill(
         .arg("run").arg("-d").arg("--name").arg(container_name)
         .arg("--network").arg("none")
         .arg("--env-file").arg(run_env_file.path())
-        .args(["--memory=256m", "--cpus=1.0", "mariadb:11"])
+        .args(["--cpus=1.0"]).args([scratch.memory, scratch.image])
         .output()
         .await
         .map(|o| o.status.success())
         .unwrap_or(false);
 
     if !start_ok {
-        return drill_failure(start, "mariadb scratch container failed to start");
+        return drill_failure(start, format!("{} scratch container failed to start", scratch.image));
     }
 
     let exec_env_file = match DockerEnvFile::new(&[("MYSQL_PWD", password)]) {
@@ -281,13 +283,15 @@ async fn run_mysql_drill(
         Err(e) => return drill_failure(start, format!("Failed to prepare credentials: {e}")),
     };
 
-    // 2. Wait for ready (up to 40s).
+    // 2. Wait for ready.
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..scratch.ready_secs {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let check = safe_command("docker")
             .arg("exec").arg("--env-file").arg(exec_env_file.path())
-            .args([container_name, "mariadb", "-u", "root", "-e", "SELECT 1"])
+            .args([container_name, scratch.client, "-u", "root"])
+            .args(scratch.probe_args)
+            .args(["-e", "SELECT 1"])
             .output()
             .await;
         if check.map(|o| o.status.success()).unwrap_or(false) {
@@ -296,7 +300,7 @@ async fn run_mysql_drill(
         }
     }
     if !ready {
-        return drill_failure(start, "mariadb container not ready within 40s");
+        return drill_failure(start, format!("{} container not ready within {}s", scratch.image, scratch.ready_secs));
     }
 
     // 3. Restore via zcat → docker exec mariadb (direct fd pipe, no shell).
@@ -314,7 +318,7 @@ async fn run_mysql_drill(
                     safe_command("docker")
                         .arg("exec").arg("-i")
                         .arg("--env-file").arg(exec_env_file.path())
-                        .args([container_name, "mariadb", "-u", "root", db_name])
+                        .args([container_name, scratch.client, "-u", "root", db_name])
                         .stdin(stdout.into_owned_fd().unwrap())
                         .output(),
                 )
@@ -337,13 +341,13 @@ async fn run_mysql_drill(
         Err(_) => false,
     };
     if !restore_ok {
-        return drill_failure(start, "mariadb restore failed");
+        return drill_failure(start, format!("{} restore failed", scratch.client));
     }
 
     // 4. Smoke query: count user tables AND sum rows. Schema-only dumps pass
     //    with rows == 0 as long as tables > 0 (legitimate edge case).
     let table_count = run_mysql_scalar(
-        container_name, password, db_name,
+        container_name, scratch.client, password, db_name,
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()",
     ).await;
 
@@ -355,7 +359,7 @@ async fn run_mysql_drill(
     // enough for drill semantics ("is there *any* data?"). Cheaper than
     // SELECT COUNT(*) per table.
     let row_total = run_mysql_scalar(
-        container_name, password, db_name,
+        container_name, scratch.client, password, db_name,
         "SELECT IFNULL(SUM(table_rows),0) FROM information_schema.tables WHERE table_schema=DATABASE()",
     ).await;
 
@@ -368,14 +372,14 @@ async fn run_mysql_drill(
     }
 }
 
-async fn run_mysql_scalar(container_name: &str, password: &str, db_name: &str, sql: &str) -> i64 {
+async fn run_mysql_scalar(container_name: &str, client: &str, password: &str, db_name: &str, sql: &str) -> i64 {
     let Ok(env_file) = DockerEnvFile::new(&[("MYSQL_PWD", password)]) else {
         return 0;
     };
     safe_command("docker")
         .arg("exec").arg("--env-file").arg(env_file.path())
         .args([
-            container_name, "mariadb", "-u", "root", db_name,
+            container_name, client, "-u", "root", db_name,
             "-e", sql, "--batch", "--skip-column-names",
         ])
         .output()
