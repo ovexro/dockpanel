@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.265.4]
+
 ### Fixed — webmail from the Mail page could not log in when the mail domain was not the mail server's name (#226)
 
 The Mail page installed Roundcube with the selected mail domain as its IMAP and SMTP server. Behind a web proxy that name does not carry mail ports, so login timed out, and the certificate Dovecot and Postfix serve is the panel's, so it did not match either. The webmail now uses the panel's domain when the panel has a certificate, reaches it on the same machine without going through public DNS, and the Mail page has a field to set another name. An existing webmail keeps its old settings: remove it and install it again.
