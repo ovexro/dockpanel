@@ -6,6 +6,7 @@ import { api, ApiError } from "../api";
 import ProvisionLog from "../components/ProvisionLog";
 import { PrereqList, usePrereqs } from "../components/Prerequisite";
 import { FieldHelp } from "../components/FieldHelp";
+import ImageVersionDialog from "../components/ImageVersionDialog";
 import { timeAgo } from "../utils/format";
 
 /// What the agent substitutes for an environment value it will not show. The
@@ -486,6 +487,7 @@ export default function Apps() {
   const [envSaving, setEnvSaving] = useState(false);
   // Update SSE state
   const [updateDeployId, setUpdateDeployId] = useState<string | null>(null);
+  const [versionTarget, setVersionTarget] = useState<{ id: string; name: string; image: string } | null>(null);
 
   // Container stats state
   const [statsTarget, setStatsTarget] = useState<string | null>(null);
@@ -1530,6 +1532,20 @@ volumes:
         />
       )}
 
+      {versionTarget && (
+        <ImageVersionDialog
+          appName={versionTarget.name}
+          containerId={versionTarget.id}
+          image={versionTarget.image}
+          onClose={() => { setVersionTarget(null); loadApps(); }}
+          onDone={(image) => {
+            setMessage({ text: `${versionTarget.name} now runs ${image}`, type: "success" });
+            setVersionTarget(null);
+            loadApps();
+          }}
+        />
+      )}
+
       {message.text && (
         <div
           className={`mb-4 px-4 py-3 rounded-lg text-sm border ${
@@ -2027,6 +2043,17 @@ volumes:
                         >
                           {actionLoading === `${app.container_id}-update` ? "Updating..." : updateInfo[app.container_id]?.update_available ? "Update Now" : "Update"}
                         </button>
+                        {/* An older agent can report a bare image ID, which has no tag to change. */}
+                        {app.image && !app.image.startsWith("sha256:") && (
+                          <button
+                            onClick={() => setVersionTarget({ id: app.container_id, name: app.name, image: app.image! })}
+                            disabled={!!actionLoading}
+                            className="px-2 py-1 rounded text-xs font-medium bg-dark-700 text-dark-300 hover:bg-dark-600 disabled:opacity-50"
+                            title="Change the image tag, for example to move to a new major version"
+                          >
+                            Version
+                          </button>
+                        )}
                         <button
                           onClick={async () => {
                             const cfg = await api.get<{ auto_sleep_enabled: boolean; sleep_after_minutes: number }>(`/apps/${app.container_id}/sleep-config`);

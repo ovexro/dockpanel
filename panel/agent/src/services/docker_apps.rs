@@ -4349,7 +4349,7 @@ pub async fn list_deployed_apps() -> Result<Vec<DeployedApp>, String> {
         .await
         .map_err(|e| format!("Failed to list containers: {e}"))?;
 
-    let apps = containers
+    let mut apps: Vec<DeployedApp> = containers
         .into_iter()
         .filter_map(|c| {
             let labels = c.labels.as_ref()?;
@@ -4435,6 +4435,21 @@ pub async fn list_deployed_apps() -> Result<Vec<DeployedApp>, String> {
             })
         })
         .collect();
+
+    // Docker's list names an image by its ID once the tag the container was
+    // created from has moved to another one. Report the configured name: it is
+    // what Update pulls, what the update check asks the registry about, and
+    // what a version change edits.
+    for app in &mut apps {
+        if !app.image.as_deref().is_some_and(|i| i.starts_with("sha256:")) {
+            continue;
+        }
+        if let Ok(info) = docker.inspect_container(&app.container_id, None).await
+            && let Some(configured) = info.config.and_then(|c| c.image)
+        {
+            app.image = Some(configured);
+        }
+    }
 
     Ok(apps)
 }
@@ -5563,6 +5578,11 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     })
 }
 
+/// How [`change_container_image`] opens its message when the registry would not
+/// give it the image. The route answers that one with the reason instead of an
+/// incident reference: the operator named a tag, and can name another.
+pub const IMAGE_PULL_FAILED: &str = "Failed to pull image";
+
 /// Change a managed container's image, preserving its full runtime configuration.
 ///
 /// (s237 audit) The previous implementation recreated the container with a bare
@@ -5643,7 +5663,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     }
     if docker.inspect_image(new_image).await.is_err() {
         return Err(format!(
-            "Failed to pull image '{new_image}': {}",
+            "{IMAGE_PULL_FAILED} '{new_image}': {}",
             last_err.unwrap_or_else(|| "image not found after pull".to_string())
         ));
     }
@@ -8214,7 +8234,9 @@ mod tests {
              prints the same catalog on your server.\n\n",
         );
         out.push_str(
-            "A template starts one app container. Some apps also need a value from you, or a \
+            "**Version** on a deployed app changes the tag of its image, for example to move to a new \
+             major version; **Update** pulls the same tag again. Back up the app's data first.\n\n\
+             A template starts one app container. Some apps also need a value from you, or a \
              service you run yourself such as a database: check the app's own documentation. \
              **Known issue** marks a template that currently does not work with a one-click \
              deploy. **GPU** marks one that benefits from GPU passthrough.\n",

@@ -7,6 +7,8 @@ DockPanel ships 147 one-click Docker app templates in 14 categories.
 
 Deploy one from the **Docker Apps** page in the panel. `dockpanel apps templates` prints the same catalog on your server.
 
+**Version** on a deployed app changes the tag of its image, for example to move to a new major version; **Update** pulls the same tag again. Back up the app's data first.
+
 A template starts one app container. Some apps also need a value from you, or a service you run yourself such as a database: check the app's own documentation. **Known issue** marks a template that currently does not work with a one-click deploy. **GPU** marks one that benefits from GPU passthrough.
 
 ## AI (10)

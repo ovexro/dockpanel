@@ -2026,7 +2026,15 @@ async fn change_image(
     let new_id = tokio::spawn(async move { docker_apps::change_container_image(&cid, &image_task).await })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("update task panicked: {e}")}))))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))))?;
+        .map_err(|e| {
+            // A failed pull leaves the running container untouched.
+            let status = if e.starts_with(docker_apps::IMAGE_PULL_FAILED) {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({"error": e})))
+        })?;
 
     Ok(Json(serde_json::json!({
         "success": true,

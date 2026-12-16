@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — change the version of a deployed app from the Apps page
+
+- **Version** on a deployed app changes the tag of its image (for example `n8nio/n8n:1` to `n8nio/n8n:2`) and recreates the container with the same settings and data. Until now this was reachable only through the API, and **Update** only pulls the same tag again. Only the tag is editable. Back up the app's data first: a new major version may convert it so the old one cannot read it (#229).
+
+### Fixed
+
+- An app whose local tag had moved to a newer image was listed with a bare `sha256:…` ID instead of its image name, so the update check failed for it.
+- Changing an app's image to a tag that does not exist answered "Operation failed" with a reference number; it now says why the pull failed. The running container is left as it was.
+
 ## [2.266.1]
 
 ### Fixed — SSH logins and system logs on Debian and the RHEL family
