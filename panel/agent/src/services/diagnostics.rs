@@ -695,23 +695,32 @@ async fn check_security() -> Vec<DiagnosticFinding> {
         });
     }
 
-    // Unattended upgrades?
-    let unattended = tokio::fs::metadata("/etc/apt/apt.conf.d/20auto-upgrades")
-        .await
-        .is_ok();
-    if !unattended {
+    // Automatic security updates configured? Checking only the Debian file's
+    // existence missed RPM hosts running dnf-automatic and falsely stayed green
+    // on Debian after auto-updates were disabled (`Unattended-Upgrade "0"`).
+    if !crate::services::host_env::is_auto_updates_enabled().await {
+        let mgr = crate::services::pkg::manager().await;
         findings.push(DiagnosticFinding {
             id: "no-auto-updates".into(),
             category: "security".into(),
             severity: "info".into(),
             title: "Automatic security updates not configured".into(),
-            description: "Consider enabling unattended-upgrades for automatic security patches.".into(),
+            description: no_auto_updates_description(mgr).into(),
             fix_available: false,
             fix_id: None,
         });
     }
 
     findings
+}
+
+fn no_auto_updates_description(mgr: crate::services::pkg::PkgMgr) -> &'static str {
+    match mgr {
+        crate::services::pkg::PkgMgr::Rpm => {
+            "Consider enabling dnf-automatic (dnf-automatic-install.timer or dnf-automatic.timer with apply_updates = yes) for automatic security patches."
+        }
+        _ => "Consider enabling unattended-upgrades for automatic security patches.",
+    }
 }
 
 // ── One-Click Fixes ──────────────────────────────────────────────────────
@@ -1016,5 +1025,21 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
             }
         }
         _ => Err(format!("Unknown fix action: {action}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_auto_updates_description;
+    use crate::services::pkg::PkgMgr;
+
+    #[test]
+    fn no_auto_updates_description_matches_package_manager_family() {
+        let rpm = no_auto_updates_description(PkgMgr::Rpm);
+        assert!(rpm.contains("dnf-automatic"));
+        assert!(!rpm.contains("unattended-upgrades"));
+
+        let dpkg = no_auto_updates_description(PkgMgr::Dpkg);
+        assert!(dpkg.contains("unattended-upgrades"));
     }
 }

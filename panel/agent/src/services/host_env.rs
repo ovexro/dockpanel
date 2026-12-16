@@ -18,6 +18,10 @@
 //!    Remi SCL installs use `/etc/opt/remi/php{XY}/php.d`. Writes run through
 //!    the unsandboxed escape so the agent unit's `ReadWritePaths` never has to
 //!    be widened for distro-specific PHP paths.
+//! 5. **Automatic security updates detection** — Debian/Ubuntu configures
+//!    `APT::Periodic::Unattended-Upgrade` in `/etc/apt/apt.conf.d/20auto-upgrades`,
+//!    while RHEL-family and Fedora systems use `dnf-automatic` systemd timers
+//!    and `/etc/dnf/automatic.conf`.
 
 use crate::safe_cmd::{safe_command, safe_command_unsandboxed};
 use crate::services::files::PinnedDir;
@@ -699,6 +703,124 @@ pub async fn write_php_ini_dropin(filename: &str, content: &str) {
     log_php_ini_write_result(filename, count, cmd.output().await);
 }
 
+/// Returns `true` when `/etc/apt/apt.conf.d/20auto-upgrades` enables
+/// `APT::Periodic::Unattended-Upgrade` with a positive day interval (e.g. `"1"`).
+///
+/// Last effective directive wins, matching APT configuration semantics, and
+/// `//` / `#` comments are ignored.
+pub(crate) fn apt_auto_updates_enabled(content: &str) -> bool {
+    let mut enabled = false;
+    for raw in content.lines() {
+        let line = raw
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("APT::Periodic::Unattended-Upgrade") {
+            continue;
+        }
+        let rest = parts.next().unwrap_or("").trim_start();
+        if let Some(after_open) = rest.strip_prefix('"')
+            && let Some((val, _)) = after_open.split_once('"')
+        {
+            enabled = val.trim().parse::<u32>().is_ok_and(|n| n > 0);
+        }
+    }
+    enabled
+}
+
+/// Returns `true` when `/etc/dnf/automatic.conf` sets `apply_updates` to a
+/// truthy INI boolean (`yes`, `true`, `1`, `on`) inside `[commands]`.
+///
+/// Stock RHEL-family `dnf-automatic` packages ship with `apply_updates = no`,
+/// so checking the timer alone without this parser would report download-only
+/// hosts as patched.
+pub(crate) fn dnf_automatic_applies_updates(content: &str) -> bool {
+    let mut in_commands = false;
+    let mut apply = false;
+    for raw in content.lines() {
+        let line = raw
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_commands = line[1..line.len() - 1].trim().eq_ignore_ascii_case("commands");
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("apply_updates")
+        {
+            let val = v.trim();
+            apply = val.eq_ignore_ascii_case("yes")
+                || val.eq_ignore_ascii_case("true")
+                || val.eq_ignore_ascii_case("on")
+                || val == "1";
+        }
+    }
+    apply
+}
+
+async fn is_systemd_unit_active(unit: &str) -> bool {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(["is-active", "--quiet", unit]);
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success())
+}
+
+/// Returns `true` when automatic package updates are actively configured and
+/// enabled for this host's package-manager family.
+///
+/// - **RPM:** `dnf-automatic-install.timer` is active (passes `--installupdates`
+///   regardless of `automatic.conf`), or `dnf-automatic.timer` /
+///   `dnf5-automatic.timer` is active with `apply_updates = yes` under
+///   `[commands]` in `/etc/dnf/automatic.conf`. Download-only and notify-only
+///   timers do not count.
+/// - **APT:** `/etc/apt/apt.conf.d/20auto-upgrades` enables
+///   `APT::Periodic::Unattended-Upgrade` with a positive interval.
+pub async fn is_auto_updates_enabled() -> bool {
+    match crate::services::pkg::manager().await {
+        crate::services::pkg::PkgMgr::Rpm => {
+            if is_systemd_unit_active("dnf-automatic-install.timer").await {
+                return true;
+            }
+            if is_systemd_unit_active("dnf-automatic.timer").await
+                || is_systemd_unit_active("dnf5-automatic.timer").await
+            {
+                return tokio::fs::read_to_string("/etc/dnf/automatic.conf")
+                    .await
+                    .is_ok_and(|c| dnf_automatic_applies_updates(&c));
+            }
+            false
+        }
+        crate::services::pkg::PkgMgr::Dpkg | crate::services::pkg::PkgMgr::Unknown => {
+            tokio::fs::read_to_string("/etc/apt/apt.conf.d/20auto-upgrades")
+                .await
+                .is_ok_and(|c| apt_auto_updates_enabled(&c))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1061,71 @@ mod dropin_removal_tests {
         let found = php_ini_dropins_matching(&root, "99-x.ini", "ours\n");
         assert_eq!(found, vec![root.join("etc/php/8.2/fpm/conf.d/99-x.ini")]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod auto_updates_tests {
+    use super::{apt_auto_updates_enabled, dnf_automatic_applies_updates};
+
+    #[test]
+    fn apt_auto_updates_parses_unattended_upgrade_directive() {
+        let enabled = "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+        assert!(apt_auto_updates_enabled(enabled));
+
+        let weekly = "APT::Periodic::Unattended-Upgrade \"7\";\n";
+        assert!(apt_auto_updates_enabled(weekly));
+
+        // Disabled via panel toggle leaves the file on disk with "0".
+        let disabled = "APT::Periodic::Update-Package-Lists \"0\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(disabled));
+
+        // Update-Package-Lists "1" alone must not masquerade as Unattended-Upgrade enabled.
+        let list_only = "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(list_only));
+
+        // Commented-out directive is ignored.
+        let commented = "// APT::Periodic::Unattended-Upgrade \"1\";\n# APT::Periodic::Unattended-Upgrade \"1\";\n";
+        assert!(!apt_auto_updates_enabled(commented));
+
+        // Last effective directive wins.
+        let overridden_off = "APT::Periodic::Unattended-Upgrade \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
+        assert!(!apt_auto_updates_enabled(overridden_off));
+
+        let overridden_on = "APT::Periodic::Unattended-Upgrade \"0\";\nAPT::Periodic::Unattended-Upgrade \"1\"; // daily\n";
+        assert!(apt_auto_updates_enabled(overridden_on));
+
+        // Longer directive prefix must not match.
+        let longer = "APT::Periodic::Unattended-Upgrade-Extra \"1\";\n";
+        assert!(!apt_auto_updates_enabled(longer));
+        assert!(!apt_auto_updates_enabled(""));
+    }
+
+    #[test]
+    fn dnf_automatic_parses_commands_apply_updates() {
+        let alma10_enabled = "[commands]\nupgrade_type = security\ndownload_updates = yes\napply_updates = yes\n[emitters]\nemit_via = stdio\n";
+        assert!(dnf_automatic_applies_updates(alma10_enabled));
+
+        // Stock default on EL9/EL10 ships with apply_updates = no.
+        let stock_default = "[commands]\nupgrade_type = default\ndownload_updates = yes\napply_updates = no\n";
+        assert!(!dnf_automatic_applies_updates(stock_default));
+
+        // Truthy INI boolean spellings and inline comments.
+        for val in ["YES", "true", "True", "1", "on", "yes # enabled"] {
+            let cfg = format!("[commands]\napply_updates = {val}\n");
+            assert!(dnf_automatic_applies_updates(&cfg), "expected truthy for {val}");
+        }
+
+        // Commented out or in a different INI section must not count.
+        let commented = "[commands]\n# apply_updates = yes\n; apply_updates = true\n";
+        assert!(!dnf_automatic_applies_updates(commented));
+
+        let wrong_section = "[email]\napply_updates = yes\n[commands]\nupgrade_type = security\n";
+        assert!(!dnf_automatic_applies_updates(wrong_section));
+
+        // Last setting in [commands] wins.
+        let last_wins = "[commands]\napply_updates = yes\napply_updates = no\n";
+        assert!(!dnf_automatic_applies_updates(last_wins));
+        assert!(!dnf_automatic_applies_updates(""));
     }
 }
