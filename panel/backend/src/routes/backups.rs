@@ -78,7 +78,7 @@ pub async fn site_database_specs(
 ) -> SiteDatabases {
     let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT name, engine, db_user, db_password_enc, container_id \
-         FROM databases WHERE site_id = $1 ORDER BY name",
+         FROM databases WHERE site_id = $1 AND external_server_id IS NULL ORDER BY name",
     )
     .bind(site_id)
     .fetch_all(db)
@@ -90,6 +90,26 @@ pub async fn site_database_specs(
 
     let mut specs = Vec::new();
     let mut unavailable = Vec::new();
+
+    // GH #225: a database on an external server has no container by design, so
+    // it must not land in the "not fully provisioned" bucket below. Its spec
+    // carries `remote`, and the agent dumps it with a client container.
+    let external: Vec<crate::services::db_target::DbRow> = sqlx::query_as(&format!(
+        "SELECT {} FROM databases d {} WHERE d.site_id = $1 AND d.external_server_id IS NOT NULL ORDER BY d.name",
+        crate::services::db_target::DB_TARGET_COLUMNS,
+        crate::services::db_target::DB_TARGET_JOINS,
+    ))
+    .bind(site_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("Could not resolve external databases for site {site_id}: {e}");
+        Vec::new()
+    });
+    for row in external {
+        let info = crate::services::db_target::DbInfo::from_row(row, jwt_secret);
+        specs.push(info.site_archive_spec());
+    }
 
     for (name, engine, db_user, password_enc, container_id) in rows {
         // Mirror the get_db_info guard (v2.19.0 H1): a row with an EMPTY

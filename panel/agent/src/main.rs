@@ -218,6 +218,7 @@ async fn main() {
         .merge(routes::ssl::router())
         .merge(routes::ssl_registry::router())
         .merge(routes::database::router())
+        .merge(routes::external_db::router())
         .merge(routes::files::router())
         .merge(routes::backups::router())
         .merge(routes::logs::router())

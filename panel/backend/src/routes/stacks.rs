@@ -822,6 +822,9 @@ pub async fn remove(
             // Not `unwrap_or_default`: a failed read is not "no databases", and the
             // cascade below deletes the only rows that name those containers.
             .map_err(|e| internal_error("remove stacks databases", e))?;
+    // GH #225: a database on an external server has no container, so it is
+    // skipped here and its row goes with the cascade. Its data stays on that
+    // server: deleting a site/stack never drops a remote database.
     for (container_id,) in owned_dbs {
         if let Some(cid) = container_id.filter(|c| !c.is_empty())
             && let Err(e) = agent.delete(&format!("/databases/{cid}")).await

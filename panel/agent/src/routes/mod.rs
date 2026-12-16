@@ -5,6 +5,7 @@ pub mod cms;
 pub mod database_backup;
 pub mod crons;
 pub mod database;
+pub mod external_db;
 pub mod deploy;
 pub mod diagnostics;
 pub mod telemetry;

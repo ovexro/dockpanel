@@ -1017,7 +1017,18 @@ pub async fn create_db_backup(
         "encryption_key": encryption_key,
     });
 
-    let result = agent.post_long("/db-backups/dump", Some(body), crate::services::agent::DB_RESTORE_TIMEOUT_SECS).await
+    // GH #225: a database on an external server is dumped by the agent's client
+    // container (`/external-db/dump`), never `docker exec`.
+    let (dump_path, body) = match crate::services::db_target::load(&state.db, &state.config.jwt_secret, db_id)
+        .await
+        .map_err(|e| internal_error("create db backup", e))?
+        .filter(|i| i.is_external())
+    {
+        Some(info) => info.dump_call(encryption_key.as_deref()),
+        None => ("/db-backups/dump", body),
+    };
+
+    let result = agent.post_long(dump_path, Some(body), crate::services::agent::DB_RESTORE_TIMEOUT_SECS).await
         .map_err(|e| agent_error("Database backup", e))?;
 
     let filename = result.get("filename").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1222,7 +1233,16 @@ pub async fn restore_db_backup(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid backup path"));
     }
 
-    let agent_path = format!("/db-backups/{}/restore/{}", backup.db_name, backup.filename);
+    // GH #225: restoring into a database on an external server goes through
+    // `/external-db/restore/…`, run on this host where the dump file lives.
+    let (agent_path, body) = match crate::services::db_target::load(&state.db, &state.config.jwt_secret, backup.database_id)
+        .await
+        .map_err(|e| internal_error("restore db backup", e))?
+        .filter(|i| i.is_external())
+    {
+        Some(info) => info.restore_call(&backup.filename, &user, encryption_key.as_deref()),
+        None => (format!("/db-backups/{}/restore/{}", backup.db_name, backup.filename), body),
+    };
     // `post` and not `post_long` was a 60-second budget on an operation the agent gives
     // 600 (agent/src/services/database_backup.rs), on both transports — the local client
     // times out at 60s and the remote reqwest client defaults to the same. Any restore of

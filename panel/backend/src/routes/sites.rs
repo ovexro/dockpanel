@@ -2145,6 +2145,9 @@ pub async fn remove(
     .await
     .unwrap_or_default();
 
+    // GH #225: a database on an external server has no container, so it is
+    // skipped here and its row goes with the cascade. Its data stays on that
+    // server: deleting a site/stack never drops a remote database.
     for (_, container_id) in &databases {
         let Some(container_id) = container_id.as_deref().filter(|c| !c.is_empty()) else {
             continue;

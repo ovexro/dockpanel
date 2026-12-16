@@ -370,6 +370,8 @@ async fn verify_postgres_restore(
     password: &str,
     checks: &mut Vec<VerificationCheck>,
 ) -> bool {
+    // At least the dump's own PostgreSQL major (GH #225: external servers).
+    let scratch_image = crate::services::external_db::pg_scratch_image(backup_path).await;
     // Start temp PostgreSQL container. Bootstrap credential via --env-file,
     // not `-e KEY=value`: see `DockerEnvFile`.
     let run_env_file = match DockerEnvFile::new(&[
@@ -390,7 +392,7 @@ async fn verify_postgres_restore(
     let start_ok = safe_command("docker")
         .arg("run").arg("-d").arg("--name").arg(container_name)
         .arg("--env-file").arg(run_env_file.path())
-        .args(["--memory=256m", "postgres:16-alpine"])
+        .arg("--memory=256m").arg(&scratch_image)
         .output()
         .await
         .map(|o| o.status.success())

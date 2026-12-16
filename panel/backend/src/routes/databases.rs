@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::auth::{AuthUser, ServerScope};
 use crate::error::{internal_error, err, agent_error, paginate, require_admin, ApiError};
 use crate::services::agent::AgentError;
+use crate::services::db_target::{DbInfo, DbRow, DbTarget, DB_TARGET_COLUMNS, DB_TARGET_JOINS};
 use crate::AppState;
 
 /// Hard per-account cap on total databases, independent of any reseller quota.
@@ -68,6 +69,20 @@ pub struct CreateDbRequest {
     pub stack_id: Option<Uuid>,
     pub name: String,
     pub engine: Option<String>,
+    /// GH #225: put the database on a registered external server instead of in a
+    /// container. Admin only.
+    #[serde(default)]
+    pub external_server_id: Option<Uuid>,
+    /// `"provisioned"` (create database + login on the server with its admin
+    /// login) or `"linked"` (an existing database, by its own login).
+    #[serde(default)]
+    pub external_mode: Option<String>,
+    /// Linked mode only: the existing database's login.
+    #[serde(default)]
+    pub db_user: Option<String>,
+    /// Linked mode only: that login's password.
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(serde::Serialize, sqlx::FromRow)]
@@ -81,6 +96,11 @@ pub struct Database {
     pub container_id: Option<String>,
     pub port: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// GH #225: set when the database lives on an external server.
+    pub external_server_id: Option<Uuid>,
+    pub external_mode: Option<String>,
+    pub external_server_name: Option<String>,
+    pub external_host: Option<String>,
 }
 
 /// GET /api/databases — List all databases for the current user.
@@ -101,10 +121,12 @@ pub async fn list(
     // owner across the two joins and COALESCE picks whichever is present — one
     // query covers site-owned and stack-owned databases without a UNION.
     let dbs: Vec<Database> = sqlx::query_as(
-        "SELECT d.id, d.site_id, d.stack_id, d.name, d.engine, d.db_user, d.container_id, d.port, d.created_at \
+        "SELECT d.id, d.site_id, d.stack_id, d.name, d.engine, d.db_user, d.container_id, d.port, d.created_at, \
+         d.external_server_id, d.external_mode, eds.name AS external_server_name, eds.host AS external_host \
          FROM databases d \
          LEFT JOIN sites s ON d.site_id = s.id \
          LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+         LEFT JOIN external_db_servers eds ON d.external_server_id = eds.id \
          WHERE (COALESCE(s.user_id, st.user_id) = $1 OR EXISTS (SELECT 1 FROM users u, servers sv \
          WHERE u.id = $1 AND u.role = 'admin' AND sv.id = COALESCE(s.server_id, st.server_id) \
          AND (sv.is_local OR sv.user_id = u.id))) \
@@ -239,7 +261,10 @@ pub async fn create(
         ));
     }
 
-    if is_reserved_db_name(&body.name) {
+    // A LINKED database is one that already exists on someone else's server —
+    // managed services often hand out `postgres` itself — so the reserved-name
+    // rule, which protects container bootstrap identities, does not apply to it.
+    if body.external_mode.as_deref() != Some("linked") && is_reserved_db_name(&body.name) {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "Database name is reserved (system/admin name)",
@@ -264,6 +289,10 @@ pub async fn create(
             StatusCode::CONFLICT,
             "Database name already exists for this owner",
         ));
+    }
+
+    if body.external_server_id.is_some() {
+        return create_external(&state, &claims, &body, owner_server_id, &agent).await;
     }
 
     let engine = body.engine.as_deref().unwrap_or("postgres");
@@ -293,7 +322,8 @@ pub async fn create(
     let db_record: Database = match sqlx::query_as(
         "INSERT INTO databases (site_id, stack_id, name, engine, db_user, db_password_enc, container_id, port) \
          VALUES ($1, $2, $3, $4, $5, $6, '', $7) \
-         RETURNING id, site_id, stack_id, name, engine, db_user, container_id, port, created_at",
+         RETURNING id, site_id, stack_id, name, engine, db_user, container_id, port, created_at, \
+         external_server_id, external_mode, NULL::text AS external_server_name, NULL::text AS external_host",
     )
     .bind(body.site_id)
     .bind(body.stack_id)
@@ -365,6 +395,193 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(db_record)))
 }
 
+/// Create a database on a registered external server (GH #225), in one of two
+/// modes:
+///
+/// - `provisioned`: the agent signs in with the server's admin login and creates
+///   database `name` and a login `name` that owns only it. Nothing is adopted: an
+///   existing name on the server is a refusal, and a failure undoes only what
+///   that call created.
+/// - `linked`: an existing database, by its own login. The login is proved with
+///   a `SELECT 1` from the owner's host before the row is kept.
+///
+/// Every call runs on the OWNER's host (`agent` was resolved from the site or
+/// stack row), which also proves the server is reachable from where the app runs.
+async fn create_external(
+    state: &AppState,
+    claims: &crate::auth::Claims,
+    body: &CreateDbRequest,
+    owner_server_id: Option<Uuid>,
+    agent: &crate::services::agent::AgentHandle,
+) -> Result<(StatusCode, Json<Database>), ApiError> {
+    use crate::routes::external_db_servers::{admin_payload, agent_target, EXTERNAL_SERVER_CALLER_PREDICATE};
+
+    require_admin(&claims.role)?;
+    let eds_id = body.external_server_id.ok_or_else(|| err(StatusCode::BAD_REQUEST, "external_server_id is required"))?;
+
+    let eds: Option<(Option<Uuid>, Option<String>, String, String, String, i32, String, bool, Option<String>)> =
+        sqlx::query_as(&format!(
+            "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
+             (eds.admin_password_enc IS NOT NULL), eds.server_version \
+             FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id \
+             WHERE eds.id = $2 AND {EXTERNAL_SERVER_CALLER_PREDICATE}"
+        ))
+        .bind(claims.sub)
+        .bind(eds_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("resolve external server", e))?;
+    let (pinned_to, pinned_name, server_name, engine, host, port, tls_mode, has_admin, version) =
+        eds.ok_or_else(|| err(StatusCode::NOT_FOUND, "External database server not found"))?;
+
+    // A server pinned to one host is reachable (and was verified) from that host
+    // only. Using it for a site elsewhere would send its credentials to a machine
+    // nobody checked.
+    if let Some(pin) = pinned_to {
+        if owner_server_id != Some(pin) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                &format!(
+                    "\"{server_name}\" is only usable from {}. Pick a site or stack on that server, \
+                     or register the database server for any server.",
+                    pinned_name.as_deref().unwrap_or("its pinned server")
+                ),
+            ));
+        }
+    }
+
+    if let Some(e) = body.engine.as_deref() {
+        if e != engine {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                &format!("\"{server_name}\" is a {engine} server, not {e}"),
+            ));
+        }
+    }
+
+    let mode = body.external_mode.as_deref().unwrap_or("provisioned");
+    let target = agent_target(&engine, &host, port, &tls_mode, version.as_deref());
+
+    let (db_user, password, agent_path, agent_body) = match mode {
+        "provisioned" => {
+            if !has_admin {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("\"{server_name}\" has no admin login, so DockPanel cannot create databases on it. Link an existing database instead."),
+                ));
+            }
+            let admin = admin_payload(state, eds_id)
+                .await?
+                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "This server has no admin login"))?;
+            let password = uuid::Uuid::new_v4().to_string().replace('-', "");
+            let agent_body = serde_json::json!({
+                "target": target,
+                "admin": admin,
+                "name": body.name,
+                "password": password,
+            });
+            (body.name.clone(), password, "/external-db/provision", agent_body)
+        }
+        "linked" => {
+            let user = body.db_user.as_deref().map(str::trim).unwrap_or("");
+            let password = body.password.as_deref().unwrap_or("");
+            let login_ok = !user.is_empty()
+                && user.len() <= 63
+                && user.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+            if !login_ok {
+                return Err(err(StatusCode::BAD_REQUEST, "Database user must be letters, digits, _ - . (max 63)"));
+            }
+            if password.is_empty() || password.len() > 128 || password.contains(['\n', '\r', '\0']) {
+                return Err(err(StatusCode::BAD_REQUEST, "Database password is required (max 128 characters, one line)"));
+            }
+            let agent_body = crate::routes::external_db_servers::linked_check_body(
+                &target, user, password, &body.name,
+            );
+            (user.to_string(), password.to_string(), "/external-db/query", agent_body)
+        }
+        _ => return Err(err(StatusCode::BAD_REQUEST, "external_mode must be provisioned or linked")),
+    };
+
+    let encrypted_password = crate::services::secrets_crypto::encrypt_credential(&password, &state.config.jwt_secret)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
+
+    let reserved_quota = reserve_reseller_db_slot(state, claims.sub).await?;
+
+    // Row first, like the container path: the partial unique index claims the
+    // name on this server before anything is created remotely.
+    let row: (Uuid, chrono::DateTime<chrono::Utc>) = match sqlx::query_as(
+        "INSERT INTO databases (site_id, stack_id, name, engine, db_user, db_password_enc, \
+         container_id, port, external_server_id, external_mode) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8) RETURNING id, created_at",
+    )
+    .bind(body.site_id)
+    .bind(body.stack_id)
+    .bind(&body.name)
+    .bind(&engine)
+    .bind(&db_user)
+    .bind(&encrypted_password)
+    .bind(eds_id)
+    .bind(mode)
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
+            if e.to_string().contains("idx_databases_external_provisioned_name") {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    &format!("DockPanel already provisioned a database named \"{}\" on \"{server_name}\"", body.name),
+                ));
+            }
+            return Err(internal_error("create external database", e));
+        }
+    };
+
+    if let Err(e) = agent.post(agent_path, Some(agent_body)).await {
+        let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row.0).execute(&state.db).await;
+        if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
+        let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
+        return Err(sql_or_agent_error(what, e));
+    }
+
+    crate::services::activity::log_activity_on_server(
+        &state.db, claims.sub, &claims.email, "database.create",
+        Some("database"), Some(&body.name), Some(&format!("external:{server_name} ({mode})")),
+        None, owner_server_id, claims.key_id,
+    ).await;
+    tracing::info!("External database {mode}: {} on {server_name} ({engine})", body.name);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(Database {
+            id: row.0,
+            site_id: body.site_id,
+            stack_id: body.stack_id,
+            name: body.name.clone(),
+            engine,
+            db_user,
+            container_id: None,
+            port: None,
+            created_at: row.1,
+            external_server_id: Some(eds_id),
+            external_mode: Some(mode.to_string()),
+            external_server_name: Some(server_name),
+            external_host: Some(host),
+        }),
+    ))
+}
+
+/// An agent refusal from an external server (422 — name taken, wrong password,
+/// no privilege) keeps its own sentence; anything else is an agent fault.
+fn sql_or_agent_error(context: &str, e: AgentError) -> ApiError {
+    match e {
+        AgentError::Status(code, _) if (400..500).contains(&code) => sql_error(e),
+        other => agent_error(context, other),
+    }
+}
+
 /// GET /api/databases/{id}/credentials — Get database connection details.
 pub async fn credentials(
     State(state): State<AppState>,
@@ -390,6 +607,16 @@ pub async fn credentials(
 
     let (name, engine, password_enc, port, container_id) =
         row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
+
+    // GH #225: a database on an external server connects to that server, as its
+    // own login, with the server's TLS mode.
+    if let Some(info) = crate::services::db_target::load(&state.db, &state.config.jwt_secret, id)
+        .await
+        .map_err(|e| internal_error("credentials", e))?
+        .filter(|i| i.is_external())
+    {
+        return Ok(Json(external_credentials(&state, &info).await));
+    }
 
     // Decrypt password (with legacy plaintext fallback for pre-encryption records)
     let password = crate::services::secrets_crypto::decrypt_credential_or_legacy(&password_enc, &state.config.jwt_secret);
@@ -417,11 +644,80 @@ pub async fn credentials(
     })))
 }
 
+/// Connection details for an external database.
+async fn external_credentials(state: &AppState, info: &DbInfo) -> serde_json::Value {
+    let DbTarget::External { server_name, mode, host, port, tls_mode, .. } = &info.target else {
+        return serde_json::json!({});
+    };
+    let (name, user, password) = (&info.name, &info.db_user, &info.password);
+    // Userinfo is percent-encoded: a linked login's password can hold anything.
+    let enc = |v: &str| -> String {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let connection_string = match info.engine.as_str() {
+        "postgres" => format!(
+            "postgresql://{}:{}@{url_host}:{port}/{name}?sslmode={tls_mode}",
+            enc(user), enc(password)
+        ),
+        _ => {
+            let ssl = match tls_mode.as_str() {
+                "disable" => "DISABLED",
+                "require" => "REQUIRED",
+                "verify-full" => "VERIFY_IDENTITY",
+                _ => "PREFERRED",
+            };
+            format!("mysql://{}:{}@{url_host}:{port}/{name}?ssl-mode={ssl}", enc(user), enc(password))
+        }
+    };
+
+    // A container in a stack cannot reach the HOST's loopback. Say so where the
+    // operator copies the address from, instead of at the app's first timeout.
+    let is_loopback = host == "localhost"
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+    let owned_by_stack: bool = sqlx::query_scalar("SELECT stack_id IS NOT NULL FROM databases WHERE id = $1")
+        .bind(info.id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(false);
+    let warning = (is_loopback && owned_by_stack).then(|| {
+        "This server is on the host's loopback address, which containers cannot reach. \
+         Register it by the host's bridge or LAN address for Docker apps."
+    });
+
+    serde_json::json!({
+        "host": host,
+        "port": port,
+        "database": name,
+        "username": user,
+        "password": password,
+        "engine": info.engine,
+        "connection_string": connection_string,
+        "internal_host": host,
+        "external": { "server_name": server_name, "mode": mode, "tls_mode": tls_mode },
+        "warning": warning,
+    })
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct RemoveQuery {
+    /// GH #225: for a database DockPanel provisioned on an external server, also
+    /// drop it (and its login) there. Admin only; off unless asked for.
+    #[serde(default)]
+    pub drop_remote: bool,
+}
+
 /// DELETE /api/databases/{id} — Delete a database and its container.
 pub async fn remove(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
+    Query(opts): Query<RemoveQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Verify ownership through site — and take the host from the same row while we
     // are here. The join to `sites` was already carrying the ownership term; the
@@ -454,8 +750,53 @@ pub async fn remove(
     let agent =
         crate::helpers::agent_for_site_server(&state, owner_server_id, &owner_label).await?;
 
+    // GH #225: an external database is unlinked by default — its data lives on a
+    // server DockPanel does not own. Dropping it there is a separate, explicit,
+    // admin-only choice, and only for a database DockPanel itself provisioned.
+    let external = crate::services::db_target::load(&state.db, &state.config.jwt_secret, id)
+        .await
+        .map_err(|e| internal_error("remove databases", e))?
+        .filter(|i| i.is_external());
+    let mut remote_dropped = false;
+    if let Some(info) = &external {
+        let DbTarget::External { server_id, server_name, mode, remote, .. } = &info.target else {
+            unreachable!("filtered to external above");
+        };
+        if opts.drop_remote {
+            require_admin(&claims.role)?;
+            if mode != "provisioned" {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "This database was linked, not created by DockPanel, so it is only unlinked — \
+                     drop it on its server yourself if you mean to",
+                ));
+            }
+            let admin = crate::routes::external_db_servers::admin_payload(&state, *server_id)
+                .await?
+                .ok_or_else(|| err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("\"{server_name}\" has no admin login stored, so DockPanel cannot drop the database there"),
+                ))?;
+            // Drop first; keep the row if the server refused, so the operator
+            // still sees what is there.
+            agent
+                .post("/external-db/drop", Some(serde_json::json!({
+                    "target": remote, "admin": admin, "name": name,
+                })))
+                .await
+                .map_err(|e| sql_or_agent_error("Dropping the database on its server", e))?;
+            remote_dropped = true;
+            crate::services::security_hardening::audit_log(
+                &state.db, "database.remote_dropped", Some(&claims.email), None,
+                Some("database"), Some(&name), Some(server_name), None, "warning", claims.key_id,
+            ).await;
+        }
+    } else if opts.drop_remote {
+        return Err(err(StatusCode::BAD_REQUEST, "drop_remote applies only to databases on an external server"));
+    }
+
     // Remove container via agent (must succeed before DB deletion)
-    if let Some(cid) = &container_id {
+    if let Some(cid) = container_id.as_ref().filter(|c| !c.is_empty()) {
         let agent_path = format!("/databases/{cid}");
         agent.delete(&agent_path).await
             .map_err(|e| agent_error("Database removal", e))?;
@@ -478,7 +819,22 @@ pub async fn remove(
 
     tracing::info!("Database deleted: {name}");
 
-    Ok(Json(serde_json::json!({ "ok": true, "name": name })))
+    if let Some(info) = &external {
+        crate::services::activity::log_activity_on_server(
+            &state.db, claims.sub, &claims.email,
+            if remote_dropped { "database.delete" } else { "database.unlink" },
+            Some("database"), Some(&name),
+            Some(if remote_dropped { "dropped on its external server" } else { "unlinked; external data left in place" }),
+            None, info.owner_server_id, claims.key_id,
+        ).await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "name": name,
+        "external": external.is_some(),
+        "remote_dropped": remote_dropped,
+    })))
 }
 
 /// Remove a database's dump directory, but only once nothing else can claim it.
@@ -576,30 +932,28 @@ async fn get_db_info(
     state: &AppState,
     id: Uuid,
     user_id: Uuid,
-) -> Result<(String, String, String, i32, Option<Uuid>), ApiError> {
+) -> Result<DbInfo, ApiError> {
     // Admin-widened to match create()/list() — see the v2.216.0 audit note on list().
     // This is the shared chokepoint for tables/table_schema/query/table_indexes/
     // foreign_keys/schema_overview/update_pitr_config/pitr_restore/reset_password/
     // dumps/import — one fix here covers all 11 callers.
     // LEFT JOIN both owner tables + COALESCE, same pattern as list() — see its comment.
-    let row: Option<(String, String, String, Option<i32>, Option<String>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT d.name, d.engine, d.db_password_enc, d.port, d.container_id, \
-         COALESCE(s.server_id, st.server_id) \
-         FROM databases d \
-         LEFT JOIN sites s ON d.site_id = s.id \
-         LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+    // `DB_TARGET_JOINS` adds the external server (GH #225), so each caller learns
+    // from this one row whether it talks to a container or to a remote server.
+    let row: Option<DbRow> = sqlx::query_as(&format!(
+        "SELECT {DB_TARGET_COLUMNS} FROM databases d {DB_TARGET_JOINS} \
          WHERE d.id = $1 AND (COALESCE(s.user_id, st.user_id) = $2 OR EXISTS (SELECT 1 FROM users u, servers sv \
          WHERE u.id = $2 AND u.role = 'admin' AND sv.id = COALESCE(s.server_id, st.server_id) \
-         AND (sv.is_local OR sv.user_id = u.id)))",
-    )
+         AND (sv.is_local OR sv.user_id = u.id)))"
+    ))
     .bind(id)
     .bind(user_id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| internal_error("remove databases", e))?;
+    .map_err(|e| internal_error("get database", e))?;
 
-    let (name, engine, password_enc, port, container_id, site_server_id) =
-        row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
+    let row = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
+    let info = DbInfo::from_row(row, &state.config.jwt_secret);
     // Security (H1, v2.19.0): every exec/reset path resolves the target container by
     // the (per-site, NON-unique) name `dockpanel-db-{name}`. create() inserts the row
     // with an EMPTY container_id and only fills it after the agent confirms the
@@ -608,13 +962,51 @@ async fn get_db_info(
     // Docker's global name uniqueness guarantees a row with a NON-EMPTY container_id
     // owns its uniquely-named container, so refusing to operate on an empty container_id
     // closes the cross-tenant reset/query race for every get_db_info caller at once.
-    if container_id.as_deref().unwrap_or("").is_empty() {
-        return Err(err(StatusCode::NOT_FOUND, "Database not found"));
+    //
+    // An external row has no container by design and never resolves a container
+    // name, so the guard is about container rows only.
+    if let DbTarget::Container { container_id } = &info.target {
+        if container_id.is_empty() {
+            return Err(err(StatusCode::NOT_FOUND, "Database not found"));
+        }
     }
-    let port = port.unwrap_or(5432);
-    // Decrypt password for agent use (with legacy plaintext fallback)
-    let password = crate::services::secrets_crypto::decrypt_credential_or_legacy(&password_enc, &state.config.jwt_secret);
-    Ok((name, engine, password, port, site_server_id))
+    Ok(info)
+}
+
+/// `(agent path, body)` for one SQL statement against this database.
+///
+/// A container row keeps the `/databases/query` body exactly as every handler
+/// built it inline (`user` is the database name, as it always was). An external
+/// row goes to `/external-db/query` as its own login.
+fn query_call(info: &DbInfo, sql: &str) -> (&'static str, serde_json::Value) {
+    if let Some(body) = info.external_query_body(sql) {
+        return ("/external-db/query", body);
+    }
+    let container = format!("dockpanel-db-{}", info.name);
+    (
+        "/databases/query",
+        serde_json::json!({
+            "container": container,
+            "engine": info.engine,
+            "user": info.name,
+            "password": info.password,
+            "database": info.name,
+            "sql": sql,
+        }),
+    )
+}
+
+/// PITR settings describe a container this panel runs. An external server keeps
+/// its own WAL/binlog policy, so the toggle would be a promise about nothing.
+fn refuse_pitr_for_external(info: &DbInfo) -> Result<(), ApiError> {
+    if info.is_external() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Point-in-time settings do not apply to a database on an external server — \
+             use that server's own tooling",
+        ));
+    }
+    Ok(())
 }
 
 /// GET /api/databases/{id}/tables — List tables in the database.
@@ -623,9 +1015,9 @@ pub async fn tables(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     let sql = match engine.as_str() {
         "mysql" | "mariadb" => {
@@ -644,18 +1036,10 @@ pub async fn tables(
         }
     };
 
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "password": password,
-        "database": name,
-        "sql": sql,
-    });
+    let (path, agent_body) = query_call(&info, &sql);
 
     agent
-        .post("/databases/query", Some(agent_body))
+        .post(path, Some(agent_body))
         .await
         .map(Json)
         .map_err(sql_error)
@@ -690,9 +1074,9 @@ pub async fn table_schema(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid table name"));
     }
 
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     // Interpolated, not bound. `29d959b` rewrote these two statements to use `?`/`$1`
     // for injection safety and sent the values under a `"params"` key — but the agent
@@ -717,18 +1101,10 @@ pub async fn table_schema(
         ),
     };
 
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "password": password,
-        "database": name,
-        "sql": sql,
-    });
+    let (path, agent_body) = query_call(&info, &sql);
 
     agent
-        .post("/databases/query", Some(agent_body))
+        .post(path, Some(agent_body))
         .await
         .map(Json)
         .map_err(sql_error)
@@ -756,28 +1132,20 @@ pub async fn query(
         ));
     }
 
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let name = info.name.clone();
     // The host comes from the site's row, never from the caller's server switcher. This
     // request body carries the tenant's DECRYPTED database password to the agent, which
     // puts it in a `docker exec -e MYSQL_PWD=…` child process; sent to a machine the
     // database does not run on, the credential is disclosed to that host — and the query
     // either runs against a same-named container belonging to someone else or fails with a
     // "not found" that reads like an ordinary error.
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "password": password,
-        "database": name,
-        "sql": body.sql,
-    });
+    let (path, agent_body) = query_call(&info, &body.sql);
 
     agent
-        .post("/databases/query", Some(agent_body))
+        .post(path, Some(agent_body))
         .await
         .map(Json)
         .map_err(sql_error)
@@ -793,9 +1161,9 @@ pub async fn table_indexes(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid table name"));
     }
 
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     let sql = match engine.as_str() {
         "mysql" | "mariadb" => format!(
@@ -814,17 +1182,9 @@ pub async fn table_indexes(
         ),
     };
 
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "password": password,
-        "database": name,
-        "sql": sql,
-    });
+    let (path, agent_body) = query_call(&info, &sql);
 
-    agent.post("/databases/query", Some(agent_body)).await.map(Json).map_err(sql_error)
+    agent.post(path, Some(agent_body)).await.map(Json).map_err(sql_error)
 }
 
 /// GET /api/databases/{id}/foreign-keys — Get all foreign key relationships.
@@ -833,9 +1193,9 @@ pub async fn foreign_keys(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     let sql = match engine.as_str() {
         "mysql" | "mariadb" =>
@@ -863,17 +1223,9 @@ pub async fn foreign_keys(
              ORDER BY tc.table_name, kcu.column_name".to_string(),
     };
 
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "password": password,
-        "database": name,
-        "sql": sql,
-    });
+    let (path, agent_body) = query_call(&info, &sql);
 
-    agent.post("/databases/query", Some(agent_body)).await.map(Json).map_err(sql_error)
+    agent.post(path, Some(agent_body)).await.map(Json).map_err(sql_error)
 }
 
 /// GET /api/databases/{id}/schema-overview — Full schema overview for visual browser.
@@ -883,13 +1235,12 @@ pub async fn schema_overview(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
     // Both halves of the join below go through this one handle, so it has to be the
     // site's own host — otherwise the two concurrent queries carry the decrypted
     // password to a foreign machine twice over.
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
-    let container = format!("dockpanel-db-{name}");
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     // Execute all queries concurrently
     let tables_sql = match engine.as_str() {
@@ -926,15 +1277,11 @@ pub async fn schema_overview(
              WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public'".to_string(),
     };
 
+    let (tables_path, tables_body) = query_call(&info, &tables_sql);
+    let (fk_path, fk_body) = query_call(&info, &fk_sql);
     let (tables_res, fk_res) = tokio::join!(
-        agent.post("/databases/query", Some(serde_json::json!({
-            "container": &container, "engine": &engine, "user": &name,
-            "password": &password, "database": &name, "sql": &tables_sql,
-        }))),
-        agent.post("/databases/query", Some(serde_json::json!({
-            "container": &container, "engine": &engine, "user": &name,
-            "password": &password, "database": &name, "sql": &fk_sql,
-        })))
+        agent.post(tables_path, Some(tables_body)),
+        agent.post(fk_path, Some(fk_body))
     );
 
     let tables = tables_res.map_err(sql_error)?;
@@ -1094,8 +1441,9 @@ pub async fn update_pitr_config(
     // Ownership + container-readiness check (get_db_info also enforces the H1 guard).
     // No agent call on this path — the handler only persists the intent flag (see the
     // note below), so the server id this now returns has nothing to dispatch.
-    let (name, _engine, _password, _port, _site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    refuse_pitr_for_external(&info)?;
+    let name = info.name.clone();
     let enabled = body.pitr_enabled.unwrap_or(false);
     let hours = body.retention_hours.unwrap_or(24).max(1).min(720);
 
@@ -1140,7 +1488,8 @@ pub async fn pitr_restore(
     Json(_body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Ownership + container-readiness check (get_db_info also enforces the H1 guard).
-    let _ = get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    refuse_pitr_for_external(&info)?;
 
     // Honesty (v2.19.0): point-in-time restore was never functional and used to LIE.
     // The postgres branch only wrote a WAL restore-point marker (pg_create_restore_point
@@ -1164,8 +1513,8 @@ pub async fn reset_password(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Fetch current db info with ownership check (returns decrypted old password)
-    let (name, engine, old_password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine, old_password) = (info.name.clone(), info.engine.clone(), info.password.clone());
 
     // The host MUST come from the site's row here, and this is the handler where taking
     // it from the request header did the most damage. Container names are
@@ -1182,23 +1531,30 @@ pub async fn reset_password(
     // authenticate at all — and it now authenticates AS THE TENANT with this password, so
     // the value below is load-bearing rather than decorative. See the note on
     // `services::database::reset_password` in the agent crate for the measurement.
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     // Generate a new random password (same pattern as create())
     let new_password = uuid::Uuid::new_v4().to_string().replace('-', "");
 
     // Reset password in the actual database container via the agent
-    let container = format!("dockpanel-db-{name}");
-    let agent_body = serde_json::json!({
-        "container": container,
-        "engine": engine,
-        "user": name,
-        "old_password": old_password,
-        "new_password": new_password,
-    });
+    // An external database changes its own login's password on its server
+    // (`/external-db/reset-password`); a container one keeps its route.
+    let (reset_path, agent_body) = match info.external_reset_body(&new_password) {
+        Some(body) => ("/external-db/reset-password", body),
+        None => {
+            let container = format!("dockpanel-db-{name}");
+            ("/databases/reset-password", serde_json::json!({
+                "container": container,
+                "engine": engine,
+                "user": name,
+                "old_password": old_password,
+                "new_password": new_password,
+            }))
+        }
+    };
 
     agent
-        .post("/databases/reset-password", Some(agent_body))
+        .post(reset_path, Some(agent_body))
         .await
         .map_err(|e| agent_error("Database password reset", e))?;
 
@@ -1272,9 +1628,9 @@ pub async fn dumps(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_admin(&claims.role)?;
 
-    let (name, engine, _password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
-    let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine) = (info.name.clone(), info.engine.clone());
+    let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     let listing = agent
         .get(&format!("/db-backups/{name}/list"))
@@ -1381,8 +1737,9 @@ pub async fn import(
         ));
     }
 
-    let (name, engine, password, _port, site_server_id) =
-        get_db_info(&state, id, claims.sub).await?;
+    let info = get_db_info(&state, id, claims.sub).await?;
+    let (name, engine, password) = (info.name.clone(), info.engine.clone(), info.password.clone());
+    let site_server_id = info.owner_server_id;
 
     // The same rule the listing shows, ENFORCED. A caller that posts a filename the UI
     // greyed out gets the same sentence the UI displayed, rather than a failure from
@@ -1397,12 +1754,21 @@ pub async fn import(
     // answers.
     let agent = crate::helpers::agent_for_site_server(&state, site_server_id, &name).await?;
 
-    let agent_body = serde_json::json!({
-        "container_name": format!("dockpanel-db-{name}"),
-        "db_type": engine,
-        "user": name,
-        "password": password,
-    });
+    // An external database restores through `/external-db/restore/…`, run on
+    // the owner's host where the dump file lives.
+    let (agent_path, agent_body) = if info.is_external() {
+        info.restore_call(filename, &name, None)
+    } else {
+        (
+            format!("/db-backups/{name}/restore/{filename}"),
+            serde_json::json!({
+                "container_name": format!("dockpanel-db-{name}"),
+                "db_type": engine,
+                "user": name,
+                "password": password,
+            }),
+        )
+    };
 
     // ⛔ The timeout is taken HERE rather than read off the error that comes back, and
     // that is not a style choice. `AgentError::Request` is minted for a URI that would
@@ -1414,7 +1780,6 @@ pub async fn import(
     // `Elapsed` here is unambiguous on both transports. The inner budget is deliberately
     // larger so the inner clock can never be the one that fires.
     let budget = crate::services::agent::DB_RESTORE_TIMEOUT_SECS;
-    let agent_path = format!("/db-backups/{name}/restore/{filename}");
     let call = agent.post_long(&agent_path, Some(agent_body), budget + 60);
 
     let result = match tokio::time::timeout(std::time::Duration::from_secs(budget), call).await {

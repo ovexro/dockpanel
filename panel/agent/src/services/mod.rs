@@ -12,6 +12,7 @@ pub mod compose;
 pub mod crontab;
 pub mod cpu_sampler;
 pub mod database;
+pub mod external_db;
 pub mod database_backup;
 pub mod deploy;
 pub mod diagnostics;

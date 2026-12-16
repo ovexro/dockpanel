@@ -391,6 +391,8 @@ async fn run_postgres_drill(
     password: &str,
     start: std::time::Instant,
 ) -> DrillResult {
+    // At least the dump's own PostgreSQL major (GH #225: external servers).
+    let scratch_image = crate::services::external_db::pg_scratch_image(backup_path).await;
     // 1. Spin temp postgres. Credential via --env-file, not `-e KEY=value`:
     //    see `DockerEnvFile`.
     let run_env_file = match DockerEnvFile::new(&[
@@ -405,7 +407,7 @@ async fn run_postgres_drill(
         .arg("run").arg("-d").arg("--name").arg(container_name)
         .arg("--network").arg("none")
         .arg("--env-file").arg(run_env_file.path())
-        .args(["--memory=256m", "--cpus=1.0", "postgres:16-alpine"])
+        .args(["--memory=256m", "--cpus=1.0"]).arg(&scratch_image)
         .output()
         .await
         .map(|o| o.status.success())

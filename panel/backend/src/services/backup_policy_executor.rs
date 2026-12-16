@@ -591,12 +591,23 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
                 "password": password,
                 "encryption_key": encryption_key,
             });
+            // GH #225: a database on an external server is dumped by the agent's
+            // client container (`/external-db/dump`), never `docker exec`.
+            let (dump_path, body) = match crate::services::db_target::load(db, jwt_secret, *db_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|i| i.is_external())
+            {
+                Some(info) => info.dump_call(encryption_key.as_deref()),
+                None => ("/db-backups/dump", body),
+            };
 
-            let mut result = agent.post_long("/db-backups/dump", Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+            let mut result = agent.post_long(dump_path, Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             // Retry once on failure
             if result.is_err() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                result = agent.post_long("/db-backups/dump", Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
+                result = agent.post_long(dump_path, Some(body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;
             }
             match result {
                 Ok(resp) => {

@@ -184,6 +184,7 @@
 |---------|-------------|---------|----------|
 | **Visual Schema Browser** | Tables, columns, indexes, foreign key relationships in one view | `routes/databases.rs` | `Databases.tsx` |
 | **Point-in-Time Recovery** | Retention config only. ⚠ **No WAL archiving and no restore** — see §Withdrawn Claims | `routes/databases.rs` | `Databases.tsx` |
+| **External database servers** (GH #225) | Register a PostgreSQL/MySQL/MariaDB server DockPanel did not create, check it from the server that will use it, then create a database and scoped login on it or link an existing one for a site or stack. SQL browser, password reset, import, backups, restore, verification and drills work on it through a short-lived client container. Admin-only. Deleting unlinks unless an admin asks to drop it on the server | `routes/external_db_servers.rs`, `routes/databases.rs`, `services/db_target.rs`, agent `services/external_db.rs` | `Databases.tsx`, `ExternalDbServers.tsx` |
 | **Standalone DB provisioning for Docker Stacks** (GH #64) | A database can be owned by a Docker Stack instead of a Site — for a containerised app with no site to attach a database to. The container joins the stack's own private network (not the shared, ICC-disabled site-DB bridge), so it is directly reachable by name from that stack's own containers. Admin-only, since Stacks are. Deleting the stack removes its databases too. | `routes/databases.rs`, `routes/stacks.rs`, agent `services/database.rs` | `Databases.tsx` |
 
 ## Withdrawn Claims
@@ -242,10 +243,10 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
-| HTTP routes | 836 (543 backend + 293 agent) | derived | every commit |
-| Regression-pin assertions | 5291 (200 suites) | derived | every commit |
+| HTTP routes | 846 (546 backend + 300 agent) | derived | every commit |
+| Regression-pin assertions | 5328 (201 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 147 | derived | every commit |
+| DB migrations | 148 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of

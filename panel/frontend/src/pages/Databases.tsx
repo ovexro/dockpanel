@@ -2,10 +2,12 @@ import { useState, useEffect, useRef, useCallback, FormEvent } from "react";
 import { api, ApiError } from "../api";
 import { formatDate } from "../utils/format";
 import { useAuth } from "../context/AuthContext";
+import ExternalDbServers, { ExternalDbServer } from "../components/ExternalDbServers";
 
 interface Site {
   id: string;
   domain: string;
+  server_id?: string | null;
 }
 
 // A Docker Stack a database can be provisioned against instead of a Site
@@ -14,6 +16,7 @@ interface Site {
 interface Stack {
   id: string;
   name: string;
+  server_id?: string | null;
 }
 
 interface Database {
@@ -26,6 +29,11 @@ interface Database {
   container_id: string | null;
   port: number | null;
   created_at: string;
+  // GH #225: set when the database lives on an external server.
+  external_server_id?: string | null;
+  external_mode?: "provisioned" | "linked" | null;
+  external_server_name?: string | null;
+  external_host?: string | null;
 }
 
 interface Credentials {
@@ -37,6 +45,8 @@ interface Credentials {
   engine: string;
   connection_string: string;
   internal_host: string;
+  external?: { server_name: string; mode: string; tls_mode: string };
+  warning?: string | null;
 }
 
 interface QueryResult {
@@ -911,6 +921,15 @@ export default function Databases() {
   const [engine, setEngine] = useState("postgres");
   const [submitting, setSubmitting] = useState(false);
 
+  // GH #225: where the database lives. "" = a DockPanel container.
+  const [externalServers, setExternalServers] = useState<ExternalDbServer[]>([]);
+  const [showExternal, setShowExternal] = useState(false);
+  const [location, setLocation] = useState("");
+  const [externalMode, setExternalMode] = useState<"provisioned" | "linked">("provisioned");
+  const [linkUser, setLinkUser] = useState("");
+  const [linkPassword, setLinkPassword] = useState("");
+  const [dropRemote, setDropRemote] = useState(false);
+
   // Delete state
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -952,6 +971,11 @@ export default function Databases() {
       setDatabases(dbs);
       setSites(sitesData);
       setStacks(stacksData);
+      if (isAdmin) {
+        setExternalServers(
+          await api.get<ExternalDbServer[]>("/external-db-servers").catch(() => [] as ExternalDbServer[]),
+        );
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load data");
     } finally {
@@ -970,15 +994,25 @@ export default function Databases() {
     setSuccessMsg("");
     setSubmitting(true);
     try {
+      const ext = externalServers.find((x) => x.id === location);
       await api.post("/databases", {
         site_id: ownerType === "site" ? siteId : undefined,
         stack_id: ownerType === "stack" ? stackId : undefined,
         name: dbName,
-        engine,
+        engine: ext ? ext.engine : engine,
+        external_server_id: ext ? ext.id : undefined,
+        external_mode: ext ? externalMode : undefined,
+        db_user: ext && externalMode === "linked" ? linkUser : undefined,
+        password: ext && externalMode === "linked" ? linkPassword : undefined,
       });
       setShowForm(false);
-      setSuccessMsg(`Database "${dbName}" created`);
+      setSuccessMsg(
+        ext
+          ? `Database "${dbName}" ${externalMode === "linked" ? "linked" : "created"} on ${ext.name}`
+          : `Database "${dbName}" created`,
+      );
       setDbName("");
+      setLinkPassword("");
       fetchData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create database");
@@ -995,9 +1029,20 @@ export default function Databases() {
     setDeletingId(id);
     setSuccessMsg("");
     try {
-      await api.delete(`/databases/${id}`);
+      const db = databases.find((d) => d.id === id);
+      const drop = !!db?.external_server_id && db.external_mode === "provisioned" && dropRemote;
+      const res = await api.delete<{ external?: boolean; remote_dropped?: boolean }>(
+        `/databases/${id}${drop ? "?drop_remote=true" : ""}`,
+      );
       setConfirmDeleteId(null);
-      setSuccessMsg("Database deleted");
+      setDropRemote(false);
+      setSuccessMsg(
+        res?.external
+          ? res.remote_dropped
+            ? "Database deleted from its external server and from DockPanel"
+            : "Database unlinked. Its data is still on the external server"
+          : "Database deleted",
+      );
       if (credentialsId === id) {
         setCredentialsId(null);
         setCredentials(null);
@@ -1123,6 +1168,15 @@ export default function Databases() {
               className="px-3 py-1.5 bg-dark-800 border border-dark-600 rounded-lg text-sm text-dark-100 placeholder-dark-400 focus:outline-none focus:border-dark-400"
             />
           )}
+          {isAdmin && (
+            <button
+              onClick={() => setShowExternal(!showExternal)}
+              aria-pressed={showExternal}
+              className="px-4 py-2 text-sm text-dark-200 border border-dark-600 rounded-lg hover:text-dark-50 hover:border-dark-400 transition-colors"
+            >
+              External servers
+            </button>
+          )}
           <button
             onClick={() => setShowForm(!showForm)}
             className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 transition-colors"
@@ -1150,6 +1204,14 @@ export default function Databases() {
             &times;
           </button>
         </div>
+      )}
+
+      {isAdmin && showExternal && (
+        <ExternalDbServers
+          onChanged={() =>
+            api.get<ExternalDbServer[]>("/external-db-servers").then(setExternalServers).catch(() => {})
+          }
+        />
       )}
 
       {/* Create form */}
@@ -1186,6 +1248,77 @@ export default function Databases() {
               ))}
             </div>
           )}
+          {isAdmin && externalServers.length > 0 && (() => {
+            const ownerServer =
+              ownerType === "site"
+                ? sites.find((x) => x.id === siteId)?.server_id
+                : stacks.find((x) => x.id === stackId)?.server_id;
+            // A server pinned to one host is only offered for sites/stacks on it.
+            const usable = externalServers.filter(
+              (x) => !x.server_id || !ownerServer || x.server_id === ownerServer,
+            );
+            const chosen = externalServers.find((x) => x.id === location);
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label htmlFor="db-location" className="block text-sm font-medium text-dark-100 mb-1">
+                    Where
+                  </label>
+                  <select
+                    id="db-location"
+                    value={location}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setLocation(id);
+                      const x = externalServers.find((y) => y.id === id);
+                      setExternalMode(x && x.has_admin_credentials && x.can_provision !== false ? "provisioned" : "linked");
+                    }}
+                    className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm bg-dark-800"
+                  >
+                    <option value="">New DockPanel container</option>
+                    {usable.map((x) => (
+                      <option key={x.id} value={x.id}>
+                        {x.name} ({engineLabels[x.engine] ?? x.engine}, {x.host})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {chosen && (
+                  <div className="md:col-span-2">
+                    <span className="block text-sm font-medium text-dark-100 mb-1">On {chosen.name}</span>
+                    <div className="flex gap-2" role="radiogroup" aria-label="External database mode">
+                      {(["provisioned", "linked"] as const).map((m) => {
+                        const blocked = m === "provisioned" && !chosen.has_admin_credentials;
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            role="radio"
+                            aria-checked={externalMode === m}
+                            disabled={blocked}
+                            title={blocked ? "This server has no admin login, so DockPanel cannot create databases on it" : undefined}
+                            onClick={() => setExternalMode(m)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-40 ${
+                              externalMode === m
+                                ? "bg-rust-500/10 text-rust-400 border-rust-500/30"
+                                : "text-dark-300 border-dark-600 hover:text-dark-100"
+                            }`}
+                          >
+                            {m === "provisioned" ? "Create a new database" : "Link an existing database"}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-xs text-dark-300 mt-1">
+                      {externalMode === "provisioned"
+                        ? "DockPanel creates the database and a user that can only reach it."
+                        : "Enter the existing database's name and its own login. DockPanel checks the login first."}
+                    </p>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {ownerType === "site" ? (
               <div>
@@ -1242,10 +1375,12 @@ export default function Databases() {
                     </option>
                   ))}
                 </select>
-                <p className="text-xs text-dark-300 mt-1">
-                  Reachable from the stack's own containers at this database's name — no
-                  extra networking to configure.
-                </p>
+                {!location && (
+                  <p className="text-xs text-dark-300 mt-1">
+                    Reachable from the stack's own containers at this database's name — no
+                    extra networking to configure.
+                  </p>
+                )}
               </div>
             )}
             <div>
@@ -1265,6 +1400,39 @@ export default function Databases() {
               />
               <p className="text-xs text-dark-300 mt-1">Letters, numbers and underscores — must start with a letter or a number</p>
             </div>
+            {location ? (
+              externalMode === "linked" && (
+                <div className="space-y-2">
+                  <div>
+                    <label htmlFor="db-link-user" className="block text-sm font-medium text-dark-100 mb-1">
+                      Database user
+                    </label>
+                    <input
+                      id="db-link-user"
+                      required
+                      autoComplete="off"
+                      value={linkUser}
+                      onChange={(e) => setLinkUser(e.target.value)}
+                      className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="db-link-pw" className="block text-sm font-medium text-dark-100 mb-1">
+                      Password
+                    </label>
+                    <input
+                      id="db-link-pw"
+                      type="password"
+                      required
+                      autoComplete="new-password"
+                      value={linkPassword}
+                      onChange={(e) => setLinkPassword(e.target.value)}
+                      className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm"
+                    />
+                  </div>
+                </div>
+              )
+            ) : (
             <div>
               <label htmlFor="db-engine" className="block text-sm font-medium text-dark-100 mb-1">
                 Engine
@@ -1280,6 +1448,7 @@ export default function Databases() {
               </select>
               <p className="text-xs text-dark-300 mt-1">MySQL, MariaDB, or PostgreSQL</p>
             </div>
+            )}
           </div>
           <div className="flex gap-3">
             <button
@@ -1374,7 +1543,16 @@ export default function Databases() {
                       {getOwnerLabel(db)}
                     </td>
                     <td className="px-5 py-4 text-sm text-dark-200 font-mono hidden sm:table-cell">
-                      {db.port || "\u2014"}
+                      {db.external_server_id ? (
+                        <span
+                          className="inline-block whitespace-nowrap px-1.5 py-0.5 rounded bg-accent-500/10 text-accent-400 text-xs font-sans"
+                          title={`${db.external_mode === "linked" ? "Linked" : "Created"} on ${db.external_host ?? "an external server"}`}
+                        >
+                          External · {db.external_server_name}
+                        </span>
+                      ) : (
+                        db.port || "\u2014"
+                      )}
                     </td>
                     <td className="px-5 py-4 text-sm text-dark-200 hidden lg:table-cell">
                       {formatDate(db.created_at)}
@@ -1402,6 +1580,7 @@ export default function Databases() {
                             Import
                           </button>
                         )}
+                        {!db.external_server_id && (
                         <button
                           onClick={async () => {
                             try {
@@ -1429,6 +1608,7 @@ export default function Databases() {
                         >
                           PITR
                         </button>
+                        )}
                         <button
                           onClick={() => handleResetPassword(db.id)}
                           disabled={resettingPw === db.id}
@@ -1449,7 +1629,22 @@ export default function Databases() {
                         </button>
                         {confirmDeleteId === db.id ? (
                           <>
-                            <span className="text-xs text-danger-400">Sure?</span>
+                            {db.external_server_id ? (
+                              db.external_mode === "provisioned" && isAdmin ? (
+                                <label className="flex items-center gap-1 text-xs text-danger-400 whitespace-nowrap">
+                                  <input
+                                    type="checkbox"
+                                    checked={dropRemote}
+                                    onChange={(e) => setDropRemote(e.target.checked)}
+                                  />
+                                  Also drop it on {db.external_server_name}
+                                </label>
+                              ) : (
+                                <span className="text-xs text-danger-400">Unlink only. Data stays on {db.external_server_name}.</span>
+                              )
+                            ) : (
+                              <span className="text-xs text-danger-400">Sure?</span>
+                            )}
                             <button
                               onClick={() => handleDelete(db.id)}
                               disabled={deletingId === db.id}
@@ -1458,7 +1653,10 @@ export default function Databases() {
                               {deletingId === db.id ? "..." : "Yes"}
                             </button>
                             <button
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                setDropRemote(false);
+                              }}
                               className="px-2 py-1 bg-dark-600 text-dark-100 rounded text-xs hover:bg-dark-500"
                             >
                               No
@@ -1564,8 +1762,24 @@ export default function Databases() {
                       here is the whole fix: the field was inviting a connection
                       attempt that cannot succeed, and then saying nothing when it
                       failed. GitHub #107. */}
+                  {credentials.warning && (
+                    <div role="alert" className="mb-4 bg-warn-500/10 text-warn-400 text-xs px-3 py-2 rounded-lg border border-warn-500/20">
+                      {credentials.warning}
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                    {[
+                    {(credentials.external
+                      ? [
+                          // GH #225: an external server is reached at its own address.
+                          { label: "Host", value: credentials.host, key: "host",
+                            hint: `The ${credentials.external.server_name} server. Sites and containers connect to it directly.` },
+                          { label: "Port", value: String(credentials.port), key: "port" },
+                          { label: "Database", value: credentials.database, key: "database" },
+                          { label: "Username", value: credentials.username, key: "username" },
+                          { label: "Password", value: credentials.password, key: "password" },
+                          { label: "TLS", value: credentials.external.tls_mode, key: "tls_mode" },
+                        ]
+                      : [
                       { label: "Host", value: credentials.host, key: "host",
                         hint: "From a shell on this server. The port is published on the host's loopback only, so this will not work from inside another container or from off-box." },
                       { label: "Port", value: String(credentials.port), key: "port" },
@@ -1574,7 +1788,7 @@ export default function Databases() {
                       { label: "Password", value: credentials.password, key: "password" },
                       { label: "Internal Host", value: credentials.internal_host, key: "internal_host",
                         hint: "The Docker container's name — for docker exec, docker logs and the CLI. It is not a hostname you can connect to." },
-                    ].map((field: { label: string; value: string; key: string; hint?: string }) => (
+                    ]).map((field: { label: string; value: string; key: string; hint?: string }) => (
                       <div key={field.key}>
                         <label className="block text-xs font-medium text-dark-200 mb-1">
                           {field.label}

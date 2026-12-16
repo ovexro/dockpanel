@@ -10,7 +10,7 @@ const BACKUP_DIR: &str = "/var/backups/dockpanel/databases";
 /// the directory was created at the umask with no chmod, so its protection rested on
 /// a parent directory that only `setup.sh` locks down. A chmod that fails is an
 /// error: no dump is taken into a directory that stays open.
-fn create_dump_dir(dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn create_dump_dir(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -19,7 +19,7 @@ fn create_dump_dir(dir: &std::path::Path) -> Result<(), String> {
 
 /// Open a dump file owner-only FROM CREATION, so the data is never readable at the
 /// umask while it streams in.
-fn dump_open_options() -> std::fs::OpenOptions {
+pub(crate) fn dump_open_options() -> std::fs::OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true).mode(0o600);
@@ -35,7 +35,7 @@ fn is_safe_filename(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-fn backup_dir(db_name: &str) -> PathBuf {
+pub(crate) fn backup_dir(db_name: &str) -> PathBuf {
     PathBuf::from(format!("{BACKUP_DIR}/{db_name}"))
 }
 
@@ -624,7 +624,7 @@ pub(crate) fn client_failure_text(out: &std::process::Output) -> String {
 /// "corrupt archive" hid the client's real error. Blame the archive when gunzip
 /// failed for its own reasons (truncated/corrupt data, exit 1), or when the client
 /// reported success yet gunzip did not finish (the import was partial).
-fn archive_to_blame(gunzip: std::process::ExitStatus, client_ok: bool) -> bool {
+pub(crate) fn archive_to_blame(gunzip: std::process::ExitStatus, client_ok: bool) -> bool {
     use std::os::unix::process::ExitStatusExt;
     const SIGPIPE: i32 = 13;
     if gunzip.success() {

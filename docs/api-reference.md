@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 836 REST endpoints (543 backend + 293 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 846 REST endpoints (546 backend + 300 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -193,6 +193,14 @@ Create a MySQL or PostgreSQL database in a Docker container.
 
 **Engines**: `postgres`, `mysql`, `mariadb`
 
+**External server** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login. `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
+
+```json
+{ "site_id": "uuid", "name": "shop", "external_server_id": "uuid", "external_mode": "provisioned" }
+```
+
+`DELETE /api/databases/{id}` only unlinks an external database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
+
 ### `GET /api/databases`
 List all databases.
 
@@ -203,11 +211,21 @@ Execute SQL query.
 { "sql": "SELECT * FROM users LIMIT 10" }
 ```
 
+### External database servers (admin only, #225)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/external-db-servers` | List registered servers. The admin password is never returned (`has_admin_credentials` says whether one is stored) |
+| POST | `/api/external-db-servers` | Register one. Body: `name`, `engine` (`postgres`/`mysql`/`mariadb`), `host`, `port`, `tls_mode` (`disable`/`prefer`/`require`/`verify-full`), optional `server_id` (only this DockPanel server may use it), optional `admin_user` + `admin_password`, `maintenance_db` (PostgreSQL), `user_host` (MySQL/MariaDB) |
+| PUT | `/api/external-db-servers/{id}` | Edit. Send `"admin_password": "********"` or leave it out to keep the stored one; `clear_admin_credentials: true` removes the login. Host and port are locked while databases use the server |
+| DELETE | `/api/external-db-servers/{id}` | Remove. Refused (409) while databases use it |
+| POST | `/api/external-db-servers/{id}/test` | Check reachability, sign-in and create rights from the server(s) that will use it |
+
 ### Other database endpoints
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| DELETE | `/api/databases/{id}` | Delete database + container |
+| DELETE | `/api/databases/{id}` | Delete database + container (external: unlink, or `?drop_remote=true` to drop it on its server) |
 | GET | `/api/databases/{id}/credentials` | Connection string |
 | GET | `/api/databases/{id}/tables` | List tables |
 | GET | `/api/databases/{id}/tables/{table}` | Table schema |

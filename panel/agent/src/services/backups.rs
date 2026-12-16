@@ -270,6 +270,13 @@ pub struct DbSpec {
     pub user: String,
     #[serde(default)]
     pub password: String,
+    /// GH #225: the database lives on an external server, reached by a client
+    /// container instead of `docker exec`. The panel sets `container_name` to a
+    /// `dockpanel-extdb-` name nothing ever creates, so an agent that predates
+    /// this field fails the `docker exec` and reports the database missing —
+    /// it never dumps a container that merely shares the name.
+    #[serde(default)]
+    pub remote: Option<crate::services::external_db::RemoteTarget>,
 }
 
 /// A database that could not be dumped or restored, and why. Never swallowed —
@@ -373,7 +380,10 @@ fn make_staging(tag: &str) -> Result<PathBuf, String> {
 /// Dump one database and move it into the archive payload, reusing the hardened
 /// per-engine dump paths rather than re-implementing them.
 async fn stage_one_dump(spec: &DbSpec, dest_dir: &Path) -> Result<ManifestDb, String> {
-    let info = match spec.db_type.as_str() {
+    let info = if let Some(target) = &spec.remote {
+        target.validate()?;
+        crate::services::external_db::dump(target, &spec.db_name, &spec.user, &spec.password).await?
+    } else { match spec.db_type.as_str() {
         "mysql" | "mariadb" => {
             database_backup::dump_mysql(&spec.container_name, &spec.db_name, &spec.user, &spec.password).await?
         }
@@ -384,7 +394,7 @@ async fn stage_one_dump(spec: &DbSpec, dest_dir: &Path) -> Result<ManifestDb, St
             database_backup::dump_mongo(&spec.container_name, &spec.db_name).await?
         }
         other => return Err(format!("Unsupported database engine '{other}'")),
-    };
+    } };
 
     // dump_* writes into the per-database backup tree; move it into the archive
     // payload so it does not also surface as a standalone database backup.
@@ -1889,7 +1899,14 @@ async fn restore_inner(
             continue;
         };
 
-        let outcome = match spec.db_type.as_str() {
+        let outcome = if let Some(target) = &spec.remote {
+            match target.validate() {
+                Ok(()) => crate::services::external_db::restore(
+                    target, &spec.db_name, &spec.user, &spec.password, dump_str,
+                ).await,
+                Err(e) => Err(e),
+            }
+        } else { match spec.db_type.as_str() {
             "mysql" | "mariadb" => {
                 database_backup::restore_mysql(
                     &spec.container_name, &spec.db_name, &spec.user, &spec.password, dump_str,
@@ -1904,7 +1921,7 @@ async fn restore_inner(
                 database_backup::restore_mongo(&spec.container_name, &spec.db_name, dump_str).await
             }
             other => Err(format!("Unsupported database engine '{other}'")),
-        };
+        } };
 
         match outcome {
             Ok(()) => report.databases_restored.push(entry.db_name.clone()),
@@ -2079,6 +2096,7 @@ mod db_payload_tests {
             db_type: db_type.to_string(),
             user: "pinuser".into(),
             password: "pinpass".into(),
+            remote: None,
         }
     }
 

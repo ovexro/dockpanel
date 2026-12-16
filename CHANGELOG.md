@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — external database servers as database sources (#225)
+
+An admin can register a PostgreSQL, MySQL or MariaDB server that DockPanel did not create, such as a separate database host or a managed service, under **Databases → External servers**. Registration stores the host, port, TLS mode and an optional admin login (encrypted, never shown again, and covered by the credential re-key sweep). **Test** checks the server from the DockPanel server that will use it, or from every online server when it is shared. It reports whether that server can reach it, sign in, and create databases.
+
+When creating a database for a site or a stack, an admin can now choose a registered server instead of a new container:
+
+- **Create a new database** signs in with the admin login and creates the database and a login that can only reach it. A name that already exists on the server is refused, never taken over, and a failed create removes only what it made.
+- **Link an existing database** stores that database's own login after checking it works, for managed services where no admin login is available.
+
+The SQL browser, schema viewer, password reset, dump import, manual and scheduled database backups, site backups, restore, verification and restore drills all work on external databases. They run the engine's own client in a short-lived container on the owner's server, with credentials passed in an env-file and never on the command line. Verification and drills now restore a PostgreSQL dump into a scratch server at least as new as the `pg_dump` that wrote it.
+
+Deleting an external database only unlinks it unless an admin ticks **Also drop it on the server**, which is offered only for databases DockPanel created. Deleting a site or stack never drops a remote database. A server's host and port cannot change while databases use it, and it cannot be removed until they are gone.
+
+New routes: `GET/POST /api/external-db-servers`, `PUT/DELETE /api/external-db-servers/{id}`, `POST /api/external-db-servers/{id}/test`, and new agent routes under `/external-db/`. `POST /api/databases` accepts `external_server_id`, `external_mode` (`provisioned` or `linked`), `db_user` and `password`, and `DELETE /api/databases/{id}` accepts `?drop_remote=true`. Migration `20261216000000_external_database_servers.sql` adds the `external_db_servers` table and two columns on `databases`. An agent from before this release answers 404 for external operations, and a site backup reports an external database as missing rather than dumping a local container with the same name, so the panel and agents should be upgraded together.
+
 ### Fixed — a password-protected site lost its protection when it was renamed
 
 The rename moved the site's nginx auth include to the new name but left its body alone, and that body names the site's htpasswd file by path. After the rename the include pointed at a file that no longer existed, so nginx could not open it and the site answered 403 to the correct password (found on a test server by renaming a site that had password protection and a certificate). The auth include is now rewritten as it moves, through the same journal as the rest of the rename, so a failed rename also puts its original body back.
