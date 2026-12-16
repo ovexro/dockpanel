@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a site recreated after deleting a disabled one was not served (#227)
+
+Disabling a site parks its nginx configuration next to the maintenance page, and deleting the site removed only the maintenance page. A new site on the same domain found the parked file, saved its own configuration into it and left nginx without any: the panel showed the site as active and nothing answered for it. Deleting a site also left its redirect rules and its password file behind, so a later site of that name got the earlier rules back when a redirect was added, and the earlier users could sign in again when password protection was switched on. Deleting now removes all four files, and creating a site (new, clone, staging or import) first clears any that an older version left. A site left broken this way could not be deleted either ("No config found"); it can now, and creating it again repairs it. An imported site that gets no web configuration (Node.js or Python) is not cleared at import.
+
 ### Fixed — a password-protected site lost its protection when it was renamed
 
 The rename moved the site's nginx auth include to the new name but left its body alone, and that body names the site's htpasswd file by path. After the rename the include pointed at a file that no longer existed, so nginx could not open it and the site answered 403 to the correct password (found on a test server by renaming a site that had password protection and a certificate). The auth include is now rewritten as it moves, through the same journal as the rest of the rename, so a failed rename also puts its original body back.

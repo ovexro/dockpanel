@@ -256,6 +256,46 @@ pub fn vhost_paths(domain: &str) -> (String, String) {
     vhost_paths_for(domain, std::path::Path::new("/etc/nginx/sites-enabled").is_dir())
 }
 
+/// The files a site keeps outside its vhost that are found again by domain name
+/// alone: the parked body of a disabled site, its redirect rules, its password
+/// rule and its htpasswd file. Left behind, the parked body keeps a recreated
+/// site offline, and the password file gives the new site the old one's users as
+/// soon as protection is switched on.
+pub fn domain_leftovers(domain: &str) -> [String; 4] {
+    let (_, parked) = vhost_paths(domain);
+    [
+        parked,
+        format!("/etc/nginx/redirects/{domain}.conf"),
+        format!("/etc/nginx/auth/{domain}.conf"),
+        format!("/etc/nginx/htpasswd/{domain}"),
+    ]
+}
+
+/// Remove [`domain_leftovers`]. The caller has validated `domain`.
+pub fn remove_domain_leftovers(domain: &str) -> Result<(), String> {
+    remove_present(&domain_leftovers(domain))
+}
+
+/// Remove each file that exists. Every path is tried; the failures are named.
+fn remove_present(paths: &[String]) -> Result<(), String> {
+    let failed: Vec<String> = paths
+        .iter()
+        .filter_map(|path| match std::fs::remove_file(path) {
+            Ok(()) => {
+                tracing::info!("Removed {path}");
+                None
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("{path}: {e}")),
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
 /// Where a freshly rendered vhost for `domain` must be written on this box.
 pub fn vhost_target(domain: &str) -> VhostTarget {
     let (in_service, parked) = vhost_paths(domain);
@@ -1633,6 +1673,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn everything_a_site_leaves_behind_is_listed_under_its_own_name() {
+        let listed = domain_leftovers("a.example");
+        assert!(listed[0].ends_with("/a.example.conf.disabled"));
+        assert_eq!(listed[1], "/etc/nginx/redirects/a.example.conf");
+        assert_eq!(listed[2], "/etc/nginx/auth/a.example.conf");
+        assert_eq!(listed[3], "/etc/nginx/htpasswd/a.example");
+    }
+
+    #[test]
+    fn leftovers_are_removed_and_a_missing_one_is_not_a_failure() {
+        let dir = scratch("leftovers");
+        let present = dir.join("present").display().to_string();
+        let missing = dir.join("missing").display().to_string();
+        let stuck = dir.join("stuck").display().to_string();
+        std::fs::write(&present, "x").unwrap();
+
+        assert_eq!(remove_present(&[present.clone(), missing]), Ok(()));
+        assert!(!std::path::Path::new(&present).exists());
+
+        // A directory cannot be removed as a file: it is named, and the rest still go.
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(&present, "x").unwrap();
+        let err = remove_present(&[stuck.clone(), present.clone()]).unwrap_err();
+        assert!(err.contains(&stuck));
+        assert!(!std::path::Path::new(&present).exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

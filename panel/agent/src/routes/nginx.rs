@@ -102,10 +102,19 @@ fn document_root_is_allowed(root: &str) -> bool {
     root.starts_with("/var/www/") && !root.contains("..")
 }
 
+#[derive(Deserialize)]
+struct PutSiteQuery {
+    /// The panel sets this when it creates a site. The domain has no owner at that
+    /// point, so nothing kept on disk under its name belongs to the new one.
+    #[serde(default)]
+    new_site: bool,
+}
+
 /// PUT /nginx/sites/:domain — Create or update site nginx config.
 async fn put_site(
     State(state): State<AppState>,
     Path(domain): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<PutSiteQuery>,
     Json(mut config): Json<SiteConfig>,
 ) -> Result<Json<NginxResponse>, (StatusCode, Json<NginxResponse>)> {
     // Validate domain format
@@ -300,6 +309,20 @@ async fn put_site(
         }
     }
 
+    // Before the render, which reads the body it replaces: a parked file left by an
+    // earlier site of this name would take the write and leave the new one offline.
+    if query.new_site
+        && let Err(e) = services::nginx::remove_domain_leftovers(&domain)
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(NginxResponse {
+                success: false,
+                message: format!("Could not clear what an earlier site of this name left behind: {e}"),
+            }),
+        ));
+    }
+
     // Render nginx config from template
     let rendered = match services::nginx::render_site_config(&state.templates, &domain, &config) {
         Ok(c) => c,
@@ -488,7 +511,11 @@ async fn delete_site(
 
     let config_path = format!("{}/{domain}.conf", services::nginx::sites_dir());
 
-    if !std::path::Path::new(&config_path).exists() {
+    // A site can have a parked body and nothing in service (#227: it was written
+    // into one an earlier delete had left). It still has to be deletable.
+    let in_service = std::path::Path::new(&config_path).exists();
+    let (_, parked) = services::nginx::vhost_paths(&domain);
+    if !in_service && !std::path::Path::new(&parked).exists() {
         return Err((
             StatusCode::NOT_FOUND,
             Json(NginxResponse {
@@ -498,7 +525,7 @@ async fn delete_site(
         ));
     }
 
-    if let Err(e) = std::fs::remove_file(&config_path) {
+    if in_service && let Err(e) = std::fs::remove_file(&config_path) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(NginxResponse {
@@ -520,6 +547,12 @@ async fn delete_site(
     }
 
     // Clean up all associated resources (best-effort, don't fail the delete)
+    // The parked body of a disabled site, the redirect rules and the password
+    // files. The next site on this name would otherwise inherit them.
+    if let Err(e) = services::nginx::remove_domain_leftovers(&domain) {
+        tracing::warn!("Failed to remove leftover files for {domain}: {e}");
+    }
+
     // FastCGI cache directory
     let cache_dir = format!(
         "/var/cache/nginx/fastcgi/{}",

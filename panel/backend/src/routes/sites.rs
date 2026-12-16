@@ -585,7 +585,8 @@ pub async fn create(
     let site_slot_reserved = reserve_reseller_site_slot(&state, claims.sub).await?;
 
     // Call agent to create nginx config
-    let agent_path = format!("/nginx/sites/{}", body.domain);
+    // new_site: the agent drops whatever an earlier site of this name left on disk.
+    let agent_path = format!("/nginx/sites/{}?new_site=true", body.domain);
     match agent.put(&agent_path, agent_body).await {
         Ok(_) => {
             emit_step(&logs, site_id, "nginx", "Configuring web server", "done", None);
@@ -3042,7 +3043,7 @@ pub async fn clone_site(
     nginx_body["waf_enabled"] = serde_json::json!(source.waf_enabled);
     nginx_body["waf_mode"] = serde_json::json!(source.waf_mode);
 
-    agent.put(&format!("/nginx/sites/{target_domain}"), nginx_body).await
+    agent.put(&format!("/nginx/sites/{target_domain}?new_site=true"), nginx_body).await
         .map_err(|e| agent_error("Nginx config", e))?;
 
     activity::log_activity(&state.db, claims.sub, &claims.email, "site.clone",
