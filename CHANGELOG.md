@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.266.0]
+
 ### Added — PowerDNS DNSSEC management and registrar DS / DNSKEY export
 
 - PowerDNS zones now support DNSSEC in the DNS page and API (`GET` and `PUT /api/dns/zones/{id}/dnssec`): administrators can view DNSSEC status, enable DNSSEC (ECDSA P-256 CSK with RFC 9276 NSEC3 `1 0 0 -` and `api_rectify` enabled so subsequent record edits stay signed), or disable it behind a confirmation prompt warning to remove registrar DS records first.
