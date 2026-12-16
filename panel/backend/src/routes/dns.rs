@@ -1293,6 +1293,9 @@ fn parse_pdns_cryptokeys(raw: &[serde_json::Value]) -> Vec<PublicDnssecKey> {
                     arr.iter()
                         .filter_map(|d| d.as_str().map(|s| s.trim().to_string()))
                         .filter(|s| !s.is_empty())
+                        // PowerDNS also returns a SHA-1 (digest type 1) DS, and
+                        // lists it first. RFC 8624 forbids it for delegation.
+                        .filter(|s| s.split_whitespace().nth(2) != Some("1"))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2425,6 +2428,7 @@ mod tests {
             "bits": 256,
             "dnskey": "257 3 13 AAAA1111BBBB2222CCCC3333==",
             "ds": [
+                "64849 13 1 0123456789abcdef0123456789abcdef01234567",
                 "64849 13 2 e5629e72f394b97b2d0addbbf7f11aa17f3f37c853609a6cbe238a49ec70f4ae",
                 "64849 13 4 ed1f7b18370d22a2134c05d02b26713788f0d669eb4cdbe4543198fa00d71d5ad5f3d9b5e73d1a9a96722c25ca6d457d"
             ],
@@ -2445,6 +2449,7 @@ mod tests {
         assert_eq!(k.key_tag, Some(64849));
         assert_eq!(k.public_key, "AAAA1111BBBB2222CCCC3333==");
         assert_eq!(k.ds.len(), 2);
+        assert!(k.ds.iter().all(|d| !d.starts_with("64849 13 1 ")), "SHA-1 DS offered");
 
         let zone = serde_json::json!({
             "dnssec": true,
