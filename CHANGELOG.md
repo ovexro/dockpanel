@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — webmail from the Mail page could not log in when the mail domain was not the mail server's name (#226)
+
+The Mail page installed Roundcube with the selected mail domain as its IMAP and SMTP server. Behind a web proxy that name does not carry mail ports, so login timed out, and the certificate Dovecot and Postfix serve is the panel's, so it did not match either. The webmail now uses the panel's domain when the panel has a certificate, reaches it on the same machine without going through public DNS, and the Mail page has a field to set another name. An existing webmail keeps its old settings: remove it and install it again.
+
 ### Fixed — a site recreated after deleting a disabled one was not served (#227)
 
 Disabling a site parks its nginx configuration next to the maintenance page, and deleting the site removed only the maintenance page. A new site on the same domain found the parked file, saved its own configuration into it and left nginx without any: the panel showed the site as active and nothing answered for it. Deleting a site also left its redirect rules and its password file behind, so a later site of that name got the earlier rules back when a redirect was added, and the earlier users could sign in again when password protection was switched on. Deleting now removes all four files, and creating a site (new, clone, staging or import) first clears any that an older version left. A site left broken this way could not be deleted either ("No config found"); it can now, and creating it again repairs it. An imported site that gets no web configuration (Node.js or Python) is not cleared at import.

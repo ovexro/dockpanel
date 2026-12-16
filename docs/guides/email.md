@@ -217,6 +217,14 @@ set up and needs no second DNS record.
 > unaffected, and any desktop or phone mail client works normally against the same account. If you
 > hit this, deploy Roundcube on its own domain as described above.
 
+**Mail server name.** The webmail connects to the mail server on the same machine and checks its
+certificate against the name in this field. It is filled in with the panel's domain when the panel
+has a Let's Encrypt certificate, because Postfix and Dovecot serve that certificate; otherwise with
+the selected mail domain. Change it if your mail server's certificate is for another name, such as
+`mail.example.com`. The name does not need a public DNS record pointing straight at the server, so a
+proxied domain is fine. To change it later, remove the webmail and install it again; mailbox data is
+not affected.
+
 ## Spam Filter (Rspamd)
 
 Rspamd provides spam filtering, greylisting, and DKIM verification for incoming mail.

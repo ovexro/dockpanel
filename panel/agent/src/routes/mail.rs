@@ -1761,6 +1761,15 @@ async fn remove_webmail_nginx() {
 async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<serde_json::Value>, ApiErr> {
     let domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("localhost");
     let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(8888) as u16;
+    // Absent means "as before" (a saved name, else the automatic one); an empty
+    // string clears the saved name.
+    let requested = body.get("mail_host").and_then(|v| v.as_str()).map(str::trim);
+    if requested.is_some_and(|h| !h.is_empty() && !super::is_valid_domain(h)) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid mail server name"));
+    }
+    if domain != "localhost" && !super::is_valid_domain(domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
 
     tracing::info!("Installing Roundcube webmail on port {port}...");
 
@@ -1799,19 +1808,29 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     crate::services::host_env::selinux_label_path(&webmail_db, "container_file_t").await;
 
     let panel_host = panel_server_name();
+    let automatic = panel_tls_paths().and(panel_host.clone());
+    let saved = saved_webmail_mail_host();
+    let mail_host = webmail_mail_host(requested, saved.as_deref(), automatic.as_deref(), domain);
     let mut args: Vec<String> = vec![
         "run".into(), "-d".into(),
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
         "-v".into(), crate::services::host_env::format_docker_bind(&webmail_db, ROUNDCUBE_CONTAINER_DB_DIR),
-        "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{domain}"),
+        "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{mail_host}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
-        "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{domain}"),
+        "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{mail_host}"),
         "-e".into(), "ROUNDCUBEMAIL_SMTP_PORT=587".into(),
         "-e".into(), "ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE=25M".into(),
         "-e".into(), "ROUNDCUBEMAIL_PROXY_WHITELIST=127.0.0.1".into(),
     ];
+    // The mail server is this machine. Resolving its name to the host inside the
+    // container keeps IMAP and SMTP off public DNS (a proxied name does not carry
+    // 993 or 587) while TLS still checks the certificate against the name.
+    if mail_host != "localhost" {
+        args.push("--add-host".into());
+        args.push(format!("{mail_host}:host-gateway"));
+    }
     if let Some(host) = panel_host.as_deref() {
         args.push("-e".into());
         args.push(format!("ROUNDCUBEMAIL_TRUSTED_HOSTS={host}"));
@@ -1849,10 +1868,58 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Roundcube deploy failed: {}", &stderr[..200.min(stderr.len())])));
     }
 
+    // Remembered only after a successful run, so a later reinstall reuses it.
+    if let Some(name) = requested {
+        let keep = (!name.is_empty() && Some(name) != automatic.as_deref()).then_some(name);
+        if let Err(e) = save_webmail_mail_host(keep) {
+            tracing::warn!("Could not save the webmail mail server name: {e}");
+        }
+    }
+
     write_webmail_nginx(port).await?;
 
     tracing::info!("Roundcube webmail deployed on port {port}, panel-vhost /webmail/ proxy active");
     Ok(Json(serde_json::json!({ "ok": true, "port": port })))
+}
+
+/// Where the administrator's choice of webmail mail server name is kept: beside
+/// the webmail database, which also outlives the container.
+fn webmail_mail_host_file() -> String {
+    format!("{}/roundcube/mail-host", crate::services::docker_apps::APP_DATA_DIR)
+}
+
+fn saved_webmail_mail_host() -> Option<String> {
+    let name = std::fs::read_to_string(webmail_mail_host_file()).ok()?;
+    let name = name.trim();
+    super::is_valid_domain(name).then(|| name.to_string())
+}
+
+fn save_webmail_mail_host(name: Option<&str>) -> std::io::Result<()> {
+    let file = webmail_mail_host_file();
+    match name {
+        Some(name) => std::fs::write(file, name),
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// The name Roundcube uses for IMAP and SMTP. A hosted mail domain is only the
+/// last resort: the certificate Dovecot and Postfix serve is the panel host's
+/// (`panel_tls_paths`), and the domain itself may sit behind a web proxy.
+fn webmail_mail_host(
+    requested: Option<&str>,
+    saved: Option<&str>,
+    automatic: Option<&str>,
+    domain: &str,
+) -> String {
+    let chosen = match requested {
+        Some("") => None,
+        Some(name) => Some(name),
+        None => saved,
+    };
+    chosen.or(automatic).unwrap_or(domain).to_string()
 }
 
 /// Extract `(installed, running, port)` from a Roundcube container inspect response.
@@ -1904,6 +1971,10 @@ async fn webmail_status(State(state): State<AppState>) -> Json<serde_json::Value
         "installed": installed,
         "running": running,
         "port": port,
+        // What an install would use with no name given; null leaves the caller
+        // to offer the mail domain.
+        "mail_host": saved_webmail_mail_host()
+            .or_else(|| panel_tls_paths().and(panel_server_name())),
     }))
 }
 
@@ -2820,6 +2891,18 @@ pub async fn heal_postfix_submissions() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webmail_mail_host_precedence() {
+        use super::webmail_mail_host as pick;
+        let panel = Some("panel.example.com");
+        assert_eq!(pick(None, None, panel, "example.com"), "panel.example.com");
+        assert_eq!(pick(None, Some("mx.example.com"), panel, "example.com"), "mx.example.com");
+        assert_eq!(pick(Some("mail.example.com"), Some("mx.example.com"), panel, "example.com"), "mail.example.com");
+        // An emptied field goes back to automatic, not to the saved name.
+        assert_eq!(pick(Some(""), Some("mx.example.com"), panel, "example.com"), "panel.example.com");
+        assert_eq!(pick(None, None, None, "example.com"), "example.com");
+    }
+
     use super::*;
 
     /// The regression this helper exists for: between s268 and s270 the value

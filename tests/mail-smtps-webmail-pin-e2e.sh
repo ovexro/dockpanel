@@ -158,5 +158,25 @@ done
 [ "$DOC_DRIFT" -eq 0 ] && ok "README.md, docs/getting-started.md, and docs/testing.md no longer claim RHEL mail refusal"
 
 echo
+echo "── §3 Webmail reaches the mail server by its certificate name (#226) ──"
+INSTALL_FN=$(fn_body_of "$AGENT_MAIL_CODE" webmail_install)
+if has "$INSTALL_FN" 'ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{mail_host}' \
+   && has "$INSTALL_FN" 'ROUNDCUBEMAIL_SMTP_SERVER=tls://{mail_host}'; then
+  ok "webmail_install points IMAP and SMTP at the chosen mail server name"
+else
+  bad "webmail_install does not use the chosen mail server name for IMAP and SMTP"
+fi
+if has "$INSTALL_FN" '"--add-host"' && has "$INSTALL_FN" '{mail_host}:host-gateway'; then
+  ok "the name resolves to this host inside the container, not through public DNS"
+else
+  bad "webmail_install does not map the mail server name to host-gateway"
+fi
+if has "$INSTALL_FN" 'panel_tls_paths().and(panel_host.clone())'; then
+  ok "the automatic name is the one on the certificate Dovecot and Postfix serve"
+else
+  bad "webmail_install does not default to the certificate's name"
+fi
+
+echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
