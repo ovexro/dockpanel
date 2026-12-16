@@ -23,12 +23,12 @@
  */
 
 export const measurements = {
-  /** Published release assets, linux/amd64, v2.240.0. Verified by the GitHub API. */
+  /** Published release assets, linux/amd64; the release each was read from is in the register. */
   binary: {
-    api: 25,
+    api: 26,
     agent: 20,
     cli: 3.9,
-    mcp: 6.1,
+    mcp: 6.6,
     total: 57,
   },
 
