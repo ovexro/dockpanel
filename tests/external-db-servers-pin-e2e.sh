@@ -161,7 +161,7 @@ hasf "$DB" 'tokio::spawn(fut).await' && [ "$N" -ge 3 ] \
 ES=$(code "$B/routes/external_db_servers.rs")
 hasf "$ES" 'user_host != current.user_host' \
   && ok "the login host part is locked while databases use the server" || bad "user_host can change under provisioned logins"
-hasf "$DB" 'is also linked by' && hasf "$DB" 'd.external_server_id = $1 AND d.name = $2 AND d.id <> $3' \
+hasf "$DB" 'is also linked by' && hasf "$DB" 'WHERE me.id = $1) AND d.name = $2 AND d.id <> $3' \
   && ok "drop on server is refused while another row links the same database" || bad "drop on server ignores other links"
 hasf "$XS" '--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}' \
   && ok "MySQL verify-full names a CA bundle" || bad "MySQL VERIFY_IDENTITY runs with no CA (ERROR 2026)"
@@ -179,6 +179,16 @@ for f in backup_verify.rs backup_drill.rs; do
   hasf "$(code "$A/services/$f")" 'external_db::mysql_scratch(backup_path)' \
     && ok "$f restores a mysqldump file into MySQL, not MariaDB" || bad "$f restores mysqldump files into mariadb:11"
 done
+
+echo "── 10. merge review fixes ──"
+hasf "$XS" 'my_grant_target(name, literal_grants)' && hasf "$XS" "SHOW GLOBAL VARIABLES LIKE 'partial_revokes';" \
+  && ok "a MySQL grant cannot match a neighbouring database" || bad "the grant treats _ in a database name as a wildcard"
+hasf "$XS" 'a.push("--binary-mode".to_string());' \
+  && ok "mysql / mariadb clients cannot be re-pointed with connect" || bad "SQL can move the host-network client with connect"
+hasf "$XS" 'if in_preamble && bare == PG17_TIMEOUT_LINE' || hasf "$XS" 'in_preamble && bare == PG17_TIMEOUT_LINE' \
+  && ok "a dump restores into a PostgreSQL older than pg_dump 17" || bad "SET transaction_timeout fails every restore before PostgreSQL 17"
+hasf "$ES" 'let repointed = host != current.host || port != current.port;' \
+  && ok "a stored admin password does not follow a new host" || bad "a host change keeps the stored admin password"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

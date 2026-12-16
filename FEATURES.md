@@ -243,8 +243,8 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
-| HTTP routes | 838 (545 backend + 293 agent) | derived | every commit |
-| Regression-pin assertions | 5336 (204 suites) | derived | every commit |
+| HTTP routes | 848 (548 backend + 300 agent) | derived | every commit |
+| Regression-pin assertions | 5399 (205 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
 | DB migrations | 148 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |

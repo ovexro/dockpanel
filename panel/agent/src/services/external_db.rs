@@ -249,8 +249,12 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
     // The client runs on the host's network, and the SQL it is given can be a
     // tenant's own (the SQL browser) or a file they uploaded (import). Turn off
     // the client's shell commands: `system` / `\!` in mysql, and in mariadb
-    // `\!` plus file access (`--sandbox`).
+    // `\!` plus file access (`--sandbox`). Neither switch covers `connect` /
+    // `\r`, which would re-point the client at any host this server can reach;
+    // `--binary-mode` turns every client command off except the `DELIMITER`
+    // that dumps with triggers and routines need.
     if matches!(tool, Tool::Shell) {
+        a.push("--binary-mode".to_string());
         a.push(if t.engine == "mysql" {
             "--system-command=OFF".to_string()
         } else {
@@ -618,13 +622,32 @@ struct Created {
     database: bool,
 }
 
+/// The database part of a MySQL / MariaDB `GRANT ... ON db.*` is a LIKE-style
+/// pattern: an unescaped `_` or `%` also grants every other database it
+/// matches (`shop_prod` reaches `shop1prod`). Under MySQL's `partial_revokes`
+/// the name is literal and the escape itself would be part of it, so the caller
+/// says which rule the server applies.
+fn my_grant_target(name: &str, literal_grants: bool) -> String {
+    if literal_grants {
+        return my_ident(name);
+    }
+    my_ident(
+        &name
+            .replace('\\', "\\\\")
+            .replace('_', "\\_")
+            .replace('%', "\\%"),
+    )
+}
+
 /// The statements that create database `name` owned by a new login `name`.
 /// Each entry is (sql, must_succeed). Pure, so the quoting can be tested.
+/// `literal_grants` is the server's `partial_revokes` (see [`my_grant_target`]).
 pub fn provision_sql(
     t: &RemoteTarget,
     name: &str,
     password: &str,
     user_host: &str,
+    literal_grants: bool,
 ) -> Vec<(String, bool)> {
     if t.is_pg() {
         let id = pg_ident(name);
@@ -666,7 +689,13 @@ pub fn provision_sql(
                 ),
                 true,
             ),
-            (format!("GRANT ALL PRIVILEGES ON {db}.* TO {acct};"), true),
+            (
+                format!(
+                    "GRANT ALL PRIVILEGES ON {}.* TO {acct};",
+                    my_grant_target(name, literal_grants)
+                ),
+                true,
+            ),
         ]
     }
 }
@@ -706,9 +735,23 @@ pub async fn provision(
     } else {
         None
     };
+    // `SHOW` needs no privilege and returns nothing on a server without the
+    // variable (MariaDB). A server that cannot answer it gets no grant at all.
+    let literal_grants = !t.is_pg()
+        && run_sql(
+            t,
+            &admin.user,
+            &admin.password,
+            None,
+            "SHOW GLOBAL VARIABLES LIKE 'partial_revokes';",
+            ADMIN_TIMEOUT_SECS,
+        )
+        .await
+        .map_err(|e| format!("Could not create the database on {}: {e}", t.host))?
+        .ends_with("\tON");
     let mut created = Created::default();
 
-    for (i, (sql, required)) in provision_sql(t, name, password, &admin.user_host)
+    for (i, (sql, required)) in provision_sql(t, name, password, &admin.user_host, literal_grants)
         .iter()
         .enumerate()
     {
@@ -1228,6 +1271,7 @@ async fn pump_pg_restricted(
     let mut reader = BufReader::new(src);
     let mut line = Vec::with_capacity(8192);
     let mut in_copy = false;
+    let mut in_preamble = true;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).await? == 0 {
@@ -1240,9 +1284,13 @@ async fn pump_pg_restricted(
             }
         } else if is_restrict_line(bare) {
             continue;
+        } else if in_preamble && bare == PG17_TIMEOUT_LINE {
+            dst.write_all(PG17_TIMEOUT_ANY_SERVER).await?;
+            continue;
         } else if bare.starts_with(b"COPY ") && bare.ends_with(b"FROM stdin;") {
             in_copy = true;
         }
+        in_preamble = in_preamble && is_preamble_line(bare);
         dst.write_all(&line).await?;
     }
     drop(reader);
@@ -1251,6 +1299,23 @@ async fn pump_pg_restricted(
         dst.write_all(b"\nCOMMIT;\n").await?;
     }
     dst.shutdown().await
+}
+
+/// `pg_dump` 17 and newer opens every dump with this setting, which a server
+/// older than 17 does not know: under `ON_ERROR_STOP` the whole restore fails.
+const PG17_TIMEOUT_LINE: &[u8] = b"SET transaction_timeout = 0;";
+/// The same setting where the server has it, and nothing where it does not.
+const PG17_TIMEOUT_ANY_SERVER: &[u8] = b"SELECT pg_catalog.set_config(name, '0', false) \
+    FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout';\n";
+
+/// The comment, blank and `SET` lines a dump starts with. Only there is a line
+/// certainly a statement of its own rather than part of a function body or a
+/// string literal.
+fn is_preamble_line(bare: &[u8]) -> bool {
+    bare.is_empty()
+        || bare.starts_with(b"--")
+        || bare.starts_with(b"SET ")
+        || bare.starts_with(b"SELECT pg_catalog.set_config(")
 }
 
 fn trim_eol(line: &[u8]) -> &[u8] {
@@ -1401,7 +1466,12 @@ mod tests {
 
     #[test]
     fn shell_clients_have_their_shell_commands_off() {
-        let cases = [("mysql", "--system-command=OFF"), ("mariadb", "--sandbox")];
+        let cases = [
+            ("mysql", "--system-command=OFF"),
+            ("mariadb", "--sandbox"),
+            ("mysql", "--binary-mode"),
+            ("mariadb", "--binary-mode"),
+        ];
         for (engine, flag) in cases {
             let t = my(engine);
             assert!(connection_args(&t, Tool::Shell).iter().any(|a| a == flag));
@@ -1424,6 +1494,28 @@ mod tests {
                 e.contains("backslash commands are not allowed"),
                 "{sql}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn a_mysql_grant_never_matches_a_neighbour() {
+        assert_eq!(my_grant_target("shop_prod", false), "`shop\\_prod`");
+        // Under partial_revokes the name is literal, escape and all.
+        assert_eq!(my_grant_target("shop_prod", true), "`shop_prod`");
+        let sql = |literal| provision_sql(&my("mysql"), "shop_prod", "pw", "%", literal);
+        assert!(sql(false)[2].0.contains("ON `shop\\_prod`.*"));
+        assert!(sql(true)[2].0.contains("ON `shop_prod`.*"));
+        // Only the grant is a pattern; the database keeps its own name.
+        assert!(sql(false)[0].0.starts_with("CREATE DATABASE `shop_prod` "));
+    }
+
+    #[test]
+    fn only_the_dump_preamble_is_rewritten() {
+        for line in ["", "-- Dumped by pg_dump", "SET row_security = off;", "SELECT pg_catalog.set_config('search_path', '', false);"] {
+            assert!(is_preamble_line(line.as_bytes()), "{line}");
+        }
+        for line in ["CREATE TABLE t (", "DROP TABLE IF EXISTS t;", "    SET transaction_timeout = 0;"] {
+            assert!(!is_preamble_line(line.as_bytes()), "{line}");
         }
     }
 
@@ -1512,7 +1604,7 @@ mod tests {
 
     #[test]
     fn provisioning_sql_is_quoted_and_never_adopts() {
-        let stmts = provision_sql(&pg(), "shop", "pa'ss", "%");
+        let stmts = provision_sql(&pg(), "shop", "pa'ss", "%", false);
         assert!(
             stmts[0]
                 .0
@@ -1525,7 +1617,7 @@ mod tests {
         );
         assert!(!stmts.iter().any(|(s, _)| s.contains("IF NOT EXISTS")));
 
-        let stmts = provision_sql(&my("mariadb"), "shop", "a\\b'c", "10.0.%");
+        let stmts = provision_sql(&my("mariadb"), "shop", "a\\b'c", "10.0.%", false);
         assert!(stmts[0].0.starts_with("CREATE DATABASE `shop`"));
         assert!(
             stmts[1]
@@ -1610,8 +1702,10 @@ mod tests {
     }
 
     // ── live tests ────────────────────────────────────────────────────────
-    // Need Docker and three throwaway servers on the host:
-    //   docker run -d --rm --name dp225-pg    -e POSTGRES_PASSWORD=adminpw      -p 127.0.0.1:55432:5432 postgres:17-alpine
+    // Need Docker and three throwaway servers on the host. PostgreSQL is older
+    // than the client on purpose: restoring a newer pg_dump's file into it is
+    // the case that breaks.
+    //   docker run -d --rm --name dp225-pg    -e POSTGRES_PASSWORD=adminpw      -p 127.0.0.1:55432:5432 postgres:16-alpine
     //   docker run -d --rm --name dp225-mysql -e MYSQL_ROOT_PASSWORD=adminpw    -p 127.0.0.1:53306:3306 mysql:8.4
     //   docker run -d --rm --name dp225-maria -e MARIADB_ROOT_PASSWORD=adminpw  -p 127.0.0.1:53307:3306 mariadb:11
     // Run: cargo test external_db::tests::live -- --ignored --test-threads=1
@@ -1778,6 +1872,32 @@ mod tests {
 
         drop_database(&t, &admin, name).await.unwrap();
         assert!(query(&t, name, "N3w-pass", name, "SELECT 1").await.is_err());
+
+        // A MySQL grant is a pattern: the login for `dp225_app` must not reach
+        // the neighbour `dp225xapp`, which an unescaped `_` matches.
+        if !t.is_pg() {
+            let root = |sql: &'static str| run_sql(&t, &admin.user, &admin.password, None, sql, 30);
+            root("CREATE DATABASE IF NOT EXISTS dp225xapp; CREATE TABLE IF NOT EXISTS dp225xapp.items (id INT);")
+                .await
+                .unwrap();
+            provision(&t, &admin, name, pw).await.unwrap();
+            query(&t, name, pw, name, "CREATE TABLE own (id INT)")
+                .await
+                .unwrap();
+            assert!(
+                query(&t, name, pw, name, "SELECT * FROM dp225xapp.items")
+                    .await
+                    .is_err(),
+                "{engine}: the login reached a neighbouring database"
+            );
+            // `connect` would re-point the client at another host.
+            let Err(e) = query(&t, name, pw, name, "connect dp225_app 192.0.2.1").await else {
+                panic!("{engine}: connect was accepted");
+            };
+            assert!(e.contains("ERROR 1064"), "{engine}: {e}");
+            drop_database(&t, &admin, name).await.unwrap();
+            root("DROP DATABASE dp225xapp;").await.unwrap();
+        }
 
         // Half-way failure: something with the name already exists, but not
         // the thing created first. The run must fail and undo only its own

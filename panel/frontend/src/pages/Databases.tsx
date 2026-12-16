@@ -1640,7 +1640,7 @@ export default function Databases() {
                                   Also drop it on {db.external_server_name}
                                 </label>
                               ) : (
-                                <span className="text-xs text-danger-400">Unlink only. Data stays on {db.external_server_name}.</span>
+                                <span className="text-xs text-danger-400">Unlink only. Data stays on {db.external_server_name}; local backups are deleted.</span>
                               )
                             ) : (
                               <span className="text-xs text-danger-400">Sure?</span>

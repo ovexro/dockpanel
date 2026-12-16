@@ -508,6 +508,11 @@ async fn create_external(
                     &format!("\"{server_name}\" has no admin login, so DockPanel cannot create databases on it. Link an existing database instead."),
                 ));
             }
+            // MySQL caps a user name at 32 characters, and the login is named
+            // like the database. Say so here instead of creating and undoing.
+            if engine == "mysql" && body.name.len() > 32 {
+                return Err(err(StatusCode::BAD_REQUEST, "On a MySQL server the database name can be at most 32 characters"));
+            }
             let admin = admin_payload(state, eds_id)
                 .await?
                 .ok_or_else(|| err(StatusCode::BAD_REQUEST, "This server has no admin login"))?;
@@ -851,11 +856,14 @@ pub async fn remove(
                 ))?;
             // Another panel row (a link from another stack or host) using the
             // same database on this server would be left pointing at nothing.
+            // Matched by host and port: the same server may be registered twice.
             let shared: Vec<(String,)> = sqlx::query_as(
                 "SELECT COALESCE(s.domain, st.name, '?') FROM databases d \
                  LEFT JOIN sites s ON d.site_id = s.id \
                  LEFT JOIN docker_stacks st ON d.stack_id = st.id \
-                 WHERE d.external_server_id = $1 AND d.name = $2 AND d.id <> $3",
+                 WHERE d.external_server_id IN (SELECT o.id FROM external_db_servers o \
+                 JOIN external_db_servers me ON lower(o.host) = lower(me.host) AND o.port = me.port \
+                 WHERE me.id = $1) AND d.name = $2 AND d.id <> $3",
             )
             .bind(server_id)
             .bind(&name)

@@ -446,6 +446,20 @@ pub async fn update(
     .await
     .map_err(|e| internal_error("update external_db_server", e))?;
 
+    // A kept password must not follow the server to a new address: that would
+    // hand it to whatever answers there, to an admin who never knew it.
+    let repointed = host != current.host || port != current.port;
+    if repointed
+        && !body.clear_admin_credentials
+        && stored.1.is_some()
+        && matches!(body.admin_password.as_deref(), None | Some(MASK))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "The host or port changed: enter the admin password again",
+        ));
+    }
+
     let mut credentials_changed = false;
     let (admin_user, admin_password_enc) = if body.clear_admin_credentials {
         credentials_changed = stored.0.is_some();
