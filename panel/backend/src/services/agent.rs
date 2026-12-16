@@ -118,6 +118,13 @@ pub const DRILL_TIMEOUT_SECS: u64 = 420;
 /// cut at 300s by the `TimeoutLayer`, use `DB_RESTORE_TIMEOUT_SECS` there.
 pub const BACKUP_OP_TIMEOUT_SECS: u64 = 660;
 
+/// Test, provision, drop and password reset on an external database server
+/// (GH #225). Must exceed the agent's worst case — a bounded 240s client-image
+/// pull plus six 60s statements (a failed provision and its undo) is 600s — so
+/// the panel never gives up on a change the agent then completes, which would
+/// leave a database or password on the server that the panel does not record.
+pub const EXTERNAL_DB_ADMIN_TIMEOUT_SECS: u64 = 720;
+
 /// Effectively-disabled total timeout for streamed remote requests.
 ///
 /// reqwest only offers a *total* per-request timeout, and the client default

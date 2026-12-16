@@ -94,7 +94,10 @@ pub async fn site_database_specs(
     // GH #225: a database on an external server has no container by design, so
     // it must not land in the "not fully provisioned" bucket below. Its spec
     // carries `remote`, and the agent dumps it with a client container.
-    let external: Vec<crate::services::db_target::DbRow> = sqlx::query_as(&format!(
+    //
+    // A failed read is not "no external databases": it is reported as an
+    // unavailable entry, so the archive counts as partial and never as complete.
+    let external: Vec<crate::services::db_target::DbRow> = match sqlx::query_as(&format!(
         "SELECT {} FROM databases d {} WHERE d.site_id = $1 AND d.external_server_id IS NOT NULL ORDER BY d.name",
         crate::services::db_target::DB_TARGET_COLUMNS,
         crate::services::db_target::DB_TARGET_JOINS,
@@ -102,10 +105,17 @@ pub async fn site_database_specs(
     .bind(site_id)
     .fetch_all(db)
     .await
-    .unwrap_or_else(|e| {
-        tracing::warn!("Could not resolve external databases for site {site_id}: {e}");
-        Vec::new()
-    });
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("Could not resolve external databases for site {site_id}: {e}");
+            unavailable.push((
+                "external databases".to_string(),
+                "the site's external databases could not be read, so they were not backed up".to_string(),
+            ));
+            Vec::new()
+        }
+    };
     for row in external {
         let info = crate::services::db_target::DbInfo::from_row(row, jwt_secret);
         specs.push(info.site_archive_spec());

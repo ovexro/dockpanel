@@ -567,9 +567,14 @@ pub async fn restore_mysql(
             // Fail the restore if decompression did not complete cleanly — a truncated
             // .gz that ends on a statement boundary otherwise imports partially and the
             // mysql client exits 0 (EOF-as-success).
-            let gunzip_status = gunzip_child.wait().await
+            // Wait on both at once, so the client's stdout/stderr pipes are
+            // drained while gunzip still feeds it (waiting on gunzip first
+            // deadlocks once the client's output fills the 64KB pipe).
+            let (gunzip_status, docker_output) =
+                tokio::join!(gunzip_child.wait(), docker_child.wait_with_output());
+            let gunzip_status = gunzip_status
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
-            let docker_output = docker_child.wait_with_output().await
+            let docker_output = docker_output
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
             if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("MySQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());
@@ -689,9 +694,14 @@ pub async fn restore_postgres(
             // A truncated/corrupt .gz makes gunzip exit non-zero while psql sees a clean
             // EOF at a statement boundary and exits 0 — the classic EOF-as-success trap.
             // Fail the restore if decompression did not complete cleanly.
-            let gunzip_status = gunzip_child.wait().await
+            // Wait on both at once, so the client's stdout/stderr pipes are
+            // drained while gunzip still feeds it (waiting on gunzip first
+            // deadlocks once the client's output fills the 64KB pipe).
+            let (gunzip_status, docker_output) =
+                tokio::join!(gunzip_child.wait(), docker_child.wait_with_output());
+            let gunzip_status = gunzip_status
                 .map_err(|e| format!("gunzip wait error: {e}"))?;
-            let docker_output = docker_child.wait_with_output().await
+            let docker_output = docker_output
                 .map_err(|e| format!("docker exec wait error: {e}"))?;
             if archive_to_blame(gunzip_status, docker_output.status.success()) {
                 return Err("PostgreSQL restore failed: backup decompression error (truncated/corrupt archive)".to_string());

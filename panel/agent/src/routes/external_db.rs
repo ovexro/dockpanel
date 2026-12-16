@@ -47,6 +47,19 @@ fn check_login(user: &str, password: &str) -> Result<(), ApiErr> {
     Ok(())
 }
 
+/// Run a remote change as its own task, so a dropped request cannot stop it
+/// between two statements.
+async fn detached<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, ApiErr> {
+    tokio::spawn(fut).await.map_err(|e| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The operation stopped unexpectedly: {e}"),
+        )
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct TestRequest {
     target: RemoteTarget,
@@ -83,9 +96,14 @@ async fn provision(Json(req): Json<ProvisionRequest>) -> Result<Json<serde_json:
     check_login(&req.name, &req.password)?;
     // 422: the server refused (name taken, no privilege) — an answer the
     // operator can act on, which the panel only passes through for a 4xx.
-    external_db::provision(&req.target, &req.admin, &req.name, &req.password)
-        .await
-        .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // Detached: if the caller goes away mid-way, provisioning still runs to
+    // the end — including undoing a partial create — instead of stopping
+    // between statements and leaving half-made objects behind.
+    detached(async move {
+        external_db::provision(&req.target, &req.admin, &req.name, &req.password).await
+    })
+    .await?
+    .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
@@ -103,8 +121,8 @@ async fn drop_db(Json(req): Json<DropRequest>) -> Result<Json<serde_json::Value>
     if !is_valid_name(&req.name) || req.name.len() > 63 {
         return Err(bad("Invalid database name"));
     }
-    external_db::drop_database(&req.target, &req.admin, &req.name)
-        .await
+    detached(async move { external_db::drop_database(&req.target, &req.admin, &req.name).await })
+        .await?
         .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(Json(serde_json::json!({ "success": true })))
 }
@@ -168,14 +186,17 @@ async fn reset_password(Json(req): Json<ResetRequest>) -> Result<Json<serde_json
     if !is_valid_login(&req.database) {
         return Err(bad("Invalid database name"));
     }
-    external_db::reset_password(
-        &req.target,
-        &req.user,
-        &req.database,
-        &req.old_password,
-        &req.new_password,
-    )
-    .await
+    detached(async move {
+        external_db::reset_password(
+            &req.target,
+            &req.user,
+            &req.database,
+            &req.old_password,
+            &req.new_password,
+        )
+        .await
+    })
+    .await?
     .map_err(|e| fail(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(Json(serde_json::json!({ "success": true })))
 }

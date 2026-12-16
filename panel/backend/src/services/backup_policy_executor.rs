@@ -547,9 +547,9 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
         // stack-owned database (site_id IS NULL for those rows since v2.242.0's
         // standalone-DB-for-stacks ship), so they got zero backup coverage,
         // scheduled or manual, with no error anywhere in the chain.
-        let databases: Vec<(Uuid, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
+        let databases: Vec<(Uuid, String, String, String, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
             "SELECT d.id, d.name, d.engine, d.db_user, d.db_password_enc, \
-             COALESCE(s.server_id, st.server_id) \
+             COALESCE(s.server_id, st.server_id), d.external_server_id \
              FROM databases d \
              LEFT JOIN sites s ON d.site_id = s.id \
              LEFT JOIN docker_stacks st ON d.stack_id = st.id \
@@ -558,7 +558,7 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
         .bind(policy.user_id)
         .fetch_all(db).await.unwrap_or_default();
 
-        for (db_id, db_name, engine, user, password_enc, db_server_id) in &databases {
+        for (db_id, db_name, engine, user, password_enc, db_server_id, external_server_id) in &databases {
             let Some(db_server_id) = *db_server_id else {
                 failures += 1;
                 tracing::warn!(
@@ -593,14 +593,33 @@ async fn execute_policy(db: &PgPool, agents: &AgentRegistry, policy: &PolicyRow,
             });
             // GH #225: a database on an external server is dumped by the agent's
             // client container (`/external-db/dump`), never `docker exec`.
-            let (dump_path, body) = match crate::services::db_target::load(db, jwt_secret, *db_id)
-                .await
-                .ok()
-                .flatten()
-                .filter(|i| i.is_external())
-            {
-                Some(info) => info.dump_call(encryption_key.as_deref()),
-                None => ("/db-backups/dump", body),
+            // Which path to take comes from the row itself: a failed lookup of
+            // the external target is a failure, never a fall-back to
+            // `docker exec` into a same-named container on this host.
+            let (dump_path, body) = if external_server_id.is_some() {
+                match crate::services::db_target::load(db, jwt_secret, *db_id).await {
+                    Ok(Some(info)) if info.is_external() => info.dump_call(encryption_key.as_deref()),
+                    Ok(_) => {
+                        failures += 1;
+                        tracing::warn!(
+                            "Policy '{}': skipping database {db_name} — its external \
+                             server could not be resolved.",
+                            policy.name
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        tracing::warn!(
+                            "Policy '{}': skipping database {db_name} — could not \
+                             load its external server ({e}).",
+                            policy.name
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                ("/db-backups/dump", body)
             };
 
             let mut result = agent.post_long(dump_path, Some(body.clone()), crate::services::agent::BACKUP_OP_TIMEOUT_SECS).await;

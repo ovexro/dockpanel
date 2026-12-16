@@ -343,7 +343,7 @@ pub async fn create(
     .fetch_one(&state.db)
     .await
     .map_err(|e| {
-        if e.to_string().contains("idx_eds_user_name") {
+        if e.to_string().contains("idx_eds_name") {
             err(
                 StatusCode::CONFLICT,
                 "An external database server with this name already exists",
@@ -516,7 +516,7 @@ pub async fn update(
     .execute(&state.db)
     .await
     .map_err(|e| {
-        if e.to_string().contains("idx_eds_user_name") {
+        if e.to_string().contains("idx_eds_name") {
             err(
                 StatusCode::CONFLICT,
                 "An external database server with this name already exists",
@@ -699,7 +699,7 @@ pub async fn test_connection(
                 .server_name
                 .clone()
                 .unwrap_or_else(|| "pinned server".into());
-            let r = agent.post("/external-db/test", Some(body.clone())).await;
+            let r = agent.post_long("/external-db/test", Some(body.clone()), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS).await;
             results.push((host_name, r.map_err(|e| describe(&e))));
         }
         None => {
@@ -711,7 +711,7 @@ pub async fn test_connection(
                 ));
             }
             for m in &fleet {
-                let r = m.agent.post("/external-db/test", Some(body.clone())).await;
+                let r = m.agent.post_long("/external-db/test", Some(body.clone()), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS).await;
                 results.push((m.name.clone(), r.map_err(|e| describe(&e))));
             }
         }

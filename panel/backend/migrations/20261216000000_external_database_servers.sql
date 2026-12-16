@@ -6,7 +6,11 @@
 -- to the one DockPanel host that may use it; NULL means any host may.
 CREATE TABLE IF NOT EXISTS external_db_servers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- The admin who registered it, for the record only: servers are shared by
+    -- every admin. SET NULL, not CASCADE: deleting that admin must not take the
+    -- server away from other users' databases (whose FK below is NO ACTION, so a
+    -- cascade would make the user delete fail).
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     server_id UUID REFERENCES servers(id) ON DELETE CASCADE,
     name VARCHAR(100) NOT NULL,
     engine VARCHAR(20) NOT NULL CHECK (engine IN ('postgres', 'mysql', 'mariadb')),
@@ -31,7 +35,7 @@ CREATE TABLE IF NOT EXISTS external_db_servers (
     CONSTRAINT chk_eds_admin_pair CHECK ((admin_user IS NULL) = (admin_password_enc IS NULL))
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_eds_user_name ON external_db_servers(user_id, name);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_eds_name ON external_db_servers(name);
 CREATE INDEX IF NOT EXISTS idx_eds_server_id ON external_db_servers(server_id);
 
 -- NO ACTION (the default), not RESTRICT: deleting a fleet server cascades its

@@ -31,6 +31,11 @@ use crate::services::database_backup::{
 const ADMIN_TIMEOUT_SECS: u64 = 60;
 const PROBE_TIMEOUT_SECS: u64 = 30;
 const DUMP_TIMEOUT_SECS: u64 = 600;
+/// Longest a client-image pull may take. Bounded so the panel's budget for
+/// test / provision / drop / reset (`EXTERNAL_DB_ADMIN_TIMEOUT_SECS` in the
+/// backend) always covers the agent's worst case: a pull plus six 60-second
+/// statements (four provision steps, then a two-step undo) is 600 seconds.
+const PULL_TIMEOUT_SECS: u64 = 240;
 
 /// Where an external database server is and how to talk to it. No credential.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
@@ -40,8 +45,9 @@ pub struct RemoteTarget {
     pub port: u16,
     #[serde(default = "default_tls")]
     pub tls_mode: String,
-    /// The server's major version, when a test has learned it. Picks the
-    /// PostgreSQL client image (`pg_dump` must be at least the server major).
+    /// The server's major version, when a test has learned it. Only used to
+    /// refuse a PostgreSQL server newer than `PG_CLIENT_MAJOR` in plain words;
+    /// the client image never depends on it (it may be unknown or stale).
     #[serde(default)]
     pub server_major: Option<u32>,
 }
@@ -148,20 +154,33 @@ impl AdminLogin {
     }
 }
 
+/// The newest PostgreSQL client DockPanel ships for external servers.
+pub const PG_CLIENT_MAJOR: u32 = 19;
+
 /// The client image for a target.
 ///
-/// PostgreSQL: `pg_dump` refuses a server newer than itself and reads older ones
-/// fine, so the client tracks the server major, clamped to 16..=18. 16 is the
-/// floor because `PGSSLROOTCERT=system` (verify-full against the public CA
-/// bundle) needs a 16+ libpq.
+/// PostgreSQL: always the newest client. `pg_dump` refuses a server NEWER than
+/// itself but reads every older one (and writes output that older servers
+/// accept), so following the newest client needs no stored server version —
+/// a version that is unknown (no admin login was ever tested) or stale (the
+/// server was upgraded in place) can never pick a client too old to dump.
 pub fn client_image(t: &RemoteTarget) -> String {
     match t.engine.as_str() {
-        "postgres" => {
-            let major = t.server_major.unwrap_or(17).clamp(16, 18);
-            format!("postgres:{major}-alpine")
-        }
+        "postgres" => format!("postgres:{PG_CLIENT_MAJOR}-alpine"),
         "mysql" => "mysql:8.4".to_string(),
         _ => "mariadb:11".to_string(),
+    }
+}
+
+/// Refuse up front, in plain words, a PostgreSQL server newer than the client.
+fn check_pg_client_supports(t: &RemoteTarget) -> Result<(), String> {
+    match t.server_major {
+        Some(m) if t.is_pg() && m > PG_CLIENT_MAJOR => Err(format!(
+            "This server runs PostgreSQL {m}, newer than the newest client DockPanel ships \
+             (PostgreSQL {PG_CLIENT_MAJOR}), so it cannot be dumped or restored yet. \
+             Update DockPanel."
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -227,6 +246,17 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
     if !matches!(tool, Tool::Dump) {
         a.push("--connect-timeout=10".to_string());
     }
+    // The client runs on the host's network, and the SQL it is given can be a
+    // tenant's own (the SQL browser) or a file they uploaded (import). Turn off
+    // the client's shell commands: `system` / `\!` in mysql, and in mariadb
+    // `\!` plus file access (`--sandbox`).
+    if matches!(tool, Tool::Shell) {
+        a.push(if t.engine == "mysql" {
+            "--system-command=OFF".to_string()
+        } else {
+            "--sandbox".to_string()
+        });
+    }
     if t.engine == "mysql" {
         let mode = match t.tls_mode.as_str() {
             "disable" => "DISABLED",
@@ -268,7 +298,10 @@ pub fn client_command(
     if interactive {
         cmd.arg("-i");
     }
+    // No capabilities and no privilege gain: a database client needs neither,
+    // and on the host's network NET_RAW alone would let it sniff host traffic.
     cmd.args(["--network", "host", "--memory=256m", "--cpus=1.0"])
+        .args(["--cap-drop=ALL", "--security-opt=no-new-privileges"])
         .args(["--label", "dockpanel.external_db_client=true"])
         .arg("--env-file")
         .arg(env_file.path())
@@ -297,12 +330,19 @@ pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
         None,
         None,
     );
-    while let Some(r) = pull.next().await {
-        if let Err(e) = r {
-            return Err(format!("Could not pull the {image} client image: {e}"));
+    let drain = async {
+        while let Some(r) = pull.next().await {
+            if let Err(e) = r {
+                return Err(format!("Could not pull the {image} client image: {e}"));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(PULL_TIMEOUT_SECS), drain)
+        .await
+        .map_err(|_| {
+            format!("Pulling the {image} client image took longer than {PULL_TIMEOUT_SECS}s")
+        })?
 }
 
 /// Run SQL as `login` over stdin and return what the client printed.
@@ -507,6 +547,15 @@ pub async fn test(t: &RemoteTarget, admin: Option<&AdminLogin>) -> Result<TestRe
             Some(true) => "Connected; the admin login can create databases and users".to_string(),
             _ => "Connected; the admin login cannot create databases and users (link existing databases instead)".to_string(),
         };
+        if t.is_pg() {
+            let probe = RemoteTarget {
+                server_major: report.server_major,
+                ..t.clone()
+            };
+            if let Err(e) = check_pg_client_supports(&probe) {
+                report.message = format!("{}. Warning: {e}", report.message);
+            }
+        }
     }
     Ok(report)
 }
@@ -731,6 +780,13 @@ pub async fn query(
     database: &str,
     sql: &str,
 ) -> Result<QueryResult, String> {
+    // `psql -c` runs a string that starts with a backslash as a meta-command,
+    // and `\!` is a shell on the host's network. SQL never starts with one.
+    if t.is_pg() && sql.trim_start().starts_with('\\') {
+        return Err(
+            "psql backslash commands are not allowed here; send SQL statements only".to_string(),
+        );
+    }
     ensure_client_image(t).await?;
     let start = std::time::Instant::now();
     let env_file = make_env_file(t, Some(password))?;
@@ -828,6 +884,7 @@ pub async fn dump(
     if !is_valid_login(user) {
         return Err("Invalid username".into());
     }
+    check_pg_client_supports(t)?;
     ensure_client_image(t).await?;
 
     let dest_dir = dump_dir(db_name);
@@ -963,6 +1020,7 @@ pub async fn restore(
     if !is_valid_login(user) {
         return Err("Invalid username".into());
     }
+    check_pg_client_supports(t)?;
     ensure_client_image(t).await?;
 
     let mut gunzip = safe_command("gunzip")
@@ -981,6 +1039,7 @@ pub async fn restore(
     if t.is_pg() {
         cmd.args([
             "-X",
+            "-q",
             "-v",
             "ON_ERROR_STOP=1",
             "--single-transaction",
@@ -992,26 +1051,60 @@ pub async fn restore(
     } else {
         cmd.args(["-u", user, db_name]);
     }
-    let client = cmd
-        .stdin(
-            gunzip_stdout
-                .into_owned_fd()
-                .map_err(|_| "Failed to get fd")?,
+    // PostgreSQL: psql runs every backslash command in its input, and `\!`
+    // starts a shell — inside a client container on the HOST's network. The
+    // dump may be a file the tenant uploaded. So the stream goes through
+    // `pump_pg_restricted`, which opens it with `\restrict <random key>`: psql
+    // then refuses every backslash command (and stops, ON_ERROR_STOP) except
+    // `\unrestrict` with a key the file cannot know.
+    // MySQL / MariaDB: the client's own switches (`client_command`) turn
+    // their shell commands off, so the file is piped straight in.
+    let (mut pg_pump_src, mysql_stdin) = if t.is_pg() {
+        (Some(gunzip_stdout), None)
+    } else {
+        (
+            None,
+            Some(
+                gunzip_stdout
+                    .into_owned_fd()
+                    .map_err(|_| "Failed to get fd")?,
+            ),
         )
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start the restore client: {e}"))?;
+    };
+    let mut client = match mysql_stdin {
+        Some(fd) => cmd.stdin(fd),
+        None => cmd.stdin(std::process::Stdio::piped()),
+    }
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .map_err(|e| format!("Failed to start the restore client: {e}"))?;
+    let pump_ends = (pg_pump_src.take(), client.stdin.take());
+    let pump = async move {
+        match pump_ends {
+            (Some(src), Some(dst)) => pump_pg_restricted(src, dst).await,
+            _ => Ok(()),
+        }
+    };
 
     let result = tokio::time::timeout(Duration::from_secs(DUMP_TIMEOUT_SECS), async {
-        let gunzip_status = gunzip
-            .wait()
-            .await
-            .map_err(|e| format!("gunzip wait error: {e}"))?;
-        let out = client
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("restore wait error: {e}"))?;
+        // All at once: the client's output is drained while gunzip still
+        // feeds it. Waiting on gunzip first deadlocks once psql's command tags
+        // or NOTICEs fill the 64KB pipe — psql blocks writing, gunzip blocks
+        // writing to psql, and gunzip never exits.
+        let (gunzip_status, out, pumped) =
+            tokio::join!(gunzip.wait(), client.wait_with_output(), pump);
+        let gunzip_status = gunzip_status.map_err(|e| format!("gunzip wait error: {e}"))?;
+        let out = out.map_err(|e| format!("restore wait error: {e}"))?;
+        // A write error after the client exited (it stopped on an error) is
+        // that error's echo; the client's own failure is reported below.
+        if let Err(e) = pumped
+            && out.status.success()
+        {
+            return Err(format!(
+                "Restore failed: could not feed the dump to the client: {e}"
+            ));
+        }
         if archive_to_blame(gunzip_status, out.status.success()) {
             return Err(
                 "Restore failed: backup decompression error (truncated/corrupt archive)"
@@ -1041,6 +1134,58 @@ pub async fn restore(
         t.host
     );
     Ok(())
+}
+
+/// Feed a plain SQL dump to psql in restricted mode (see `restore`).
+///
+/// The stream starts with `\restrict <key>`, the key random and never stored.
+/// A real `pg_dump` (17.6+) brackets its output with its own `\restrict` /
+/// `\unrestrict` lines, which psql would reject while restricted, so those two
+/// line shapes are left out — only outside COPY data, whose rows are not
+/// commands (and escape their backslashes). Dropping them gives the file no
+/// power: anything else it sends that starts with a backslash still stops the
+/// restore.
+async fn pump_pg_restricted(
+    src: tokio::process::ChildStdout,
+    mut dst: tokio::process::ChildStdin,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    dst.write_all(format!("\\restrict {key}\n").as_bytes())
+        .await?;
+    let mut reader = BufReader::new(src);
+    let mut line = Vec::with_capacity(8192);
+    let mut in_copy = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).await? == 0 {
+            break;
+        }
+        let bare = trim_eol(&line);
+        if in_copy {
+            if bare == b"\\." {
+                in_copy = false;
+            }
+        } else if is_restrict_line(bare) {
+            continue;
+        } else if bare.starts_with(b"COPY ") && bare.ends_with(b"FROM stdin;") {
+            in_copy = true;
+        }
+        dst.write_all(&line).await?;
+    }
+    dst.shutdown().await
+}
+
+fn trim_eol(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// `\restrict KEY` / `\unrestrict KEY`, as pg_dump writes them.
+fn is_restrict_line(bare: &[u8]) -> bool {
+    bare.strip_prefix(b"\\restrict ")
+        .or_else(|| bare.strip_prefix(b"\\unrestrict "))
+        .is_some_and(|k| !k.is_empty() && k.iter().all(u8::is_ascii_alphanumeric))
 }
 
 /// The PostgreSQL major that wrote a gzipped dump, from its
@@ -1081,7 +1226,10 @@ pub async fn pg_scratch_image(dump_gz_path: &str) -> String {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-    format!("postgres:{}-alpine", major.unwrap_or(16).clamp(16, 18))
+    format!(
+        "postgres:{}-alpine",
+        major.unwrap_or(16).clamp(16, PG_CLIENT_MAJOR)
+    )
 }
 
 #[cfg(test)]
@@ -1124,15 +1272,64 @@ mod tests {
     }
 
     #[test]
-    fn pg_client_tracks_server_major_within_bounds() {
+    fn shell_clients_have_their_shell_commands_off() {
+        let cases = [("mysql", "--system-command=OFF"), ("mariadb", "--sandbox")];
+        for (engine, flag) in cases {
+            let t = my(engine);
+            assert!(connection_args(&t, Tool::Shell).iter().any(|a| a == flag));
+            // Dump / ping tools do not take (or need) it.
+            assert!(!connection_args(&t, Tool::Dump).iter().any(|a| a == flag));
+        }
+    }
+
+    #[tokio::test]
+    async fn psql_meta_commands_are_refused_before_anything_runs() {
+        for sql in [
+            "\\! id",
+            "  \\! curl http://169.254.169.254/",
+            "\\copy t to '/x'",
+        ] {
+            let Err(e) = query(&pg(), "app", "pw", "app", sql).await else {
+                panic!("{sql} was not refused");
+            };
+            assert!(
+                e.contains("backslash commands are not allowed"),
+                "{sql}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn restrict_lines_are_recognised_exactly() {
+        assert!(is_restrict_line(b"\\restrict THEQbU9zygqq0RXUh98"));
+        assert!(is_restrict_line(b"\\unrestrict abc123"));
+        assert!(!is_restrict_line(b"\\restrict "));
+        assert!(!is_restrict_line(b"\\restrict a b"));
+        assert!(!is_restrict_line(b"\\! id"));
+        assert!(!is_restrict_line(b"\\\\restrict x"));
+        assert_eq!(trim_eol(b"abc\r\n"), b"abc");
+    }
+
+    #[test]
+    fn pg_client_is_always_the_newest() {
         let mut t = pg();
-        assert_eq!(client_image(&t), "postgres:17-alpine");
-        t.server_major = Some(12);
-        assert_eq!(client_image(&t), "postgres:16-alpine");
-        t.server_major = Some(25);
-        assert_eq!(client_image(&t), "postgres:18-alpine");
+        for m in [None, Some(12), Some(16), Some(18), Some(19), Some(25)] {
+            t.server_major = m;
+            assert_eq!(
+                client_image(&t),
+                format!("postgres:{PG_CLIENT_MAJOR}-alpine")
+            );
+        }
+        // A server newer than the client is refused in plain words, not by a
+        // pg_dump version-mismatch error mid-backup.
+        t.server_major = Some(PG_CLIENT_MAJOR + 1);
+        assert!(
+            check_pg_client_supports(&t)
+                .unwrap_err()
+                .contains("newer than")
+        );
         t.server_major = None;
-        assert_eq!(client_image(&t), "postgres:17-alpine");
+        assert!(check_pg_client_supports(&t).is_ok());
         assert_eq!(client_image(&my("mysql")), "mysql:8.4");
         assert_eq!(client_image(&my("mariadb")), "mariadb:11");
     }
@@ -1336,14 +1533,38 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 pg_major_from_header(&String::from_utf8_lossy(&head.stdout)),
-                t.server_major
+                Some(PG_CLIENT_MAJOR)
             );
             assert_eq!(
                 pg_scratch_image(file.to_str().unwrap()).await,
-                "postgres:17-alpine"
+                format!("postgres:{PG_CLIENT_MAJOR}-alpine")
             );
         }
         std::fs::remove_file(&file).ok();
+
+        // A dump that tries a psql shell escape is stopped, and its later
+        // statements never run (restricted mode + ON_ERROR_STOP).
+        if t.is_pg() {
+            let evil = dump_dir(name).join("evil.sql.gz");
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "printf 'SELECT 1;\\n\\\\! id\\nDELETE FROM items;\\n' | gzip > {}",
+                    evil.display()
+                ))
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let e = restore(&t, name, name, pw, evil.to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert!(e.contains("restricted"), "{e}");
+            assert_eq!(count(&t, name, pw, name).await.unwrap(), "3");
+            std::fs::remove_file(&evil).ok();
+            // And the SQL browser refuses a meta-command outright.
+            assert!(query(&t, name, pw, name, "\\! id").await.is_err());
+        }
 
         // The login changes its own password; the old one stops working.
         reset_password(&t, name, name, pw, "N3w-pass")

@@ -118,6 +118,37 @@ grep -q '("external_db_servers", "id", "admin_password_enc")' "$B/services/crede
 has "$EC" 'state\.agents\.for_server|online_fleet' \
   && ok "the connection test runs from the host(s) that will use the server" || bad "the test dispatches without a host"
 
+echo "── 8. review fixes ──"
+XS=$(code "$A/services/external_db.rs")
+hasf "$XS" '"--system-command=OFF"' && hasf "$XS" '"--sandbox"' \
+  && ok "mysql / mariadb clients run with their shell commands off" || bad "client shell commands are on"
+hasf "$XS" '"--cap-drop=ALL"' && ok "the host-network client has no capabilities" || bad "client keeps capabilities"
+hasf "$XS" 'sql.trim_start().starts_with' && ok "the SQL browser refuses psql meta-commands" || bad "psql meta-commands reach psql -c"
+hasf "$XS" 'pump_pg_restricted(src, dst)' && hasf "$XS" 'restrict {key}' \
+  && ok "a PostgreSQL restore runs psql in restricted mode" || bad "restore feeds the dump to an unrestricted psql"
+hasf "$XS" 'tokio::join!(gunzip.wait(), client.wait_with_output()' \
+  && ok "restore drains the client while gunzip runs" || bad "restore waits on gunzip first (pipe deadlock)"
+hasf "$XS" '"postgres" => format!("postgres:{PG_CLIENT_MAJOR}-alpine")' \
+  && ok "the PostgreSQL client is the newest, never a stored (stale) version" || bad "client image follows the stored server version"
+PE=$(code "$B/services/backup_policy_executor.rs")
+if hasf "$PE" 'let (dump_path, body) = if external_server_id.is_some() {' && ! hasf "$PE" '.filter(|i| i.is_external())'; then
+  ok "a failed external lookup in a policy run is a failure, not docker exec"
+else
+  bad "policy executor falls back to a container dump on a lookup error"
+fi
+DB=$(code "$B/routes/databases.rs")
+has "$DB" 'post_long\(agent_path, .*EXTERNAL_DB_ADMIN_TIMEOUT_SECS' \
+  && ok "provision / link wait the agent's full worst case" || bad "provision uses the 60s agent call"
+hasf "$DB" 'IS NOT DISTINCT FROM $2 LIMIT 1' \
+  && ok "a database name is unique per host (shared dump folder)" || bad "same-named databases can share a host's dump folder"
+hasf "$DB" 'body.external_server_id.is_some() && body.external_mode.as_deref() == Some("linked")' \
+  && ok "only a real linked request skips the reserved-name rule" || bad "external_mode alone skips the reserved-name rule"
+grep -q 'user_id UUID REFERENCES users(id) ON DELETE SET NULL' "$MIG" \
+  && ok "deleting the registering admin keeps the server" || bad "external_db_servers.user_id cascades (user delete fails)"
+SB=$(code "$B/routes/backups.rs")
+hasf "$SB" "the site's external databases could not be read" \
+  && ok "a failed external read makes a site backup partial, not complete" || bad "a failed external read is silently 'no databases'"
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

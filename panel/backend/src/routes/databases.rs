@@ -264,7 +264,19 @@ pub async fn create(
     // A LINKED database is one that already exists on someone else's server —
     // managed services often hand out `postgres` itself — so the reserved-name
     // rule, which protects container bootstrap identities, does not apply to it.
-    if body.external_mode.as_deref() != Some("linked") && is_reserved_db_name(&body.name) {
+    // External fields only mean anything together: a mode with no server would
+    // otherwise skip the reserved-name rule and fall through to the container path.
+    if body.external_server_id.is_none()
+        && (body.external_mode.is_some() || body.db_user.is_some() || body.password.is_some())
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "external_mode, db_user and password apply only with external_server_id",
+        ));
+    }
+    let linked_external =
+        body.external_server_id.is_some() && body.external_mode.as_deref() == Some("linked");
+    if !linked_external && is_reserved_db_name(&body.name) {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "Database name is reserved (system/admin name)",
@@ -289,6 +301,32 @@ pub async fn create(
             StatusCode::CONFLICT,
             "Database name already exists for this owner",
         ));
+    }
+
+    // A name is also unique per HOST: dumps live in
+    // /var/backups/dockpanel/databases/{name}/ on the owner's host, so two
+    // databases of one name there (any owner, container or external) would see
+    // and restore each other's dumps. Docker's container names used to enforce
+    // this for container databases; an external one has no container.
+    {
+        let clash: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM databases d \
+             LEFT JOIN sites s ON d.site_id = s.id \
+             LEFT JOIN docker_stacks st ON d.stack_id = st.id \
+             WHERE d.name = $1 \
+             AND COALESCE(s.server_id, st.server_id) IS NOT DISTINCT FROM $2 LIMIT 1",
+        )
+        .bind(&body.name)
+        .bind(owner_server_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("create databases", e))?;
+        if clash.is_some() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "A database with this name already exists on this server. Pick another name.",
+            ));
+        }
     }
 
     if body.external_server_id.is_some() {
@@ -539,7 +577,13 @@ async fn create_external(
         }
     };
 
-    if let Err(e) = agent.post(agent_path, Some(agent_body)).await {
+    // post_long: the agent may pull its client image and run several admin
+    // statements; giving up early would delete this row while the agent goes on
+    // to create the database, leaving a name that can never be used again.
+    if let Err(e) = agent
+        .post_long(agent_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
+        .await
+    {
         let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row.0).execute(&state.db).await;
         if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
         let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
@@ -780,9 +824,9 @@ pub async fn remove(
             // Drop first; keep the row if the server refused, so the operator
             // still sees what is there.
             agent
-                .post("/external-db/drop", Some(serde_json::json!({
+                .post_long("/external-db/drop", Some(serde_json::json!({
                     "target": remote, "admin": admin, "name": name,
-                })))
+                })), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
                 .await
                 .map_err(|e| sql_or_agent_error("Dropping the database on its server", e))?;
             remote_dropped = true;
@@ -1553,10 +1597,16 @@ pub async fn reset_password(
         }
     };
 
-    agent
-        .post(reset_path, Some(agent_body))
-        .await
-        .map_err(|e| agent_error("Database password reset", e))?;
+    // An external reset may pull the client image first; a timeout here would
+    // leave the server on a password the panel never stored.
+    let reset = if info.is_external() {
+        agent
+            .post_long(reset_path, Some(agent_body), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
+            .await
+    } else {
+        agent.post(reset_path, Some(agent_body)).await
+    };
+    reset.map_err(|e| agent_error("Database password reset", e))?;
 
     // Encrypt the new password
     let encrypted = crate::services::secrets_crypto::encrypt_credential(&new_password, &state.config.jwt_secret)
