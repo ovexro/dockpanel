@@ -485,7 +485,8 @@ Add a DNS record.
 | DELETE | `/api/dns/zones/{id}/records/{record_id}` | Delete record |
 | POST | `/api/dns/propagation` | Check propagation |
 | POST | `/api/dns/health-check` | DNS health check |
-| GET | `/api/dns/zones/{id}/dnssec` | DNSSEC status |
+| GET | `/api/dns/zones/{id}/dnssec` | DNSSEC status and registrar DS/DNSKEY records (Cloudflare & PowerDNS) |
+| PUT | `/api/dns/zones/{id}/dnssec` | Enable or disable DNSSEC for a PowerDNS zone |
 | GET | `/api/dns/zones/{id}/changelog` | Record change history |
 | GET | `/api/dns/zones/{id}/analytics` | Query volume |
 

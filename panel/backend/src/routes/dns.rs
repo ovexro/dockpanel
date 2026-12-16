@@ -1234,7 +1234,194 @@ pub async fn dns_health_check(
     })))
 }
 
-// ── DNSSEC Status ───────────────────────────────────────────────────────
+// ── DNSSEC Status & Management ──────────────────────────────────────────
+
+#[derive(serde::Deserialize)]
+pub struct UpdateDnssecRequest {
+    pub enabled: bool,
+}
+
+/// Allow-listed public view of a PowerDNS cryptokey. `privatekey` is absent by
+/// construction so private key material can never be serialized to the client.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+struct PublicDnssecKey {
+    id: u64,
+    keytype: String,
+    active: bool,
+    published: bool,
+    flags: u16,
+    protocol: Option<u8>,
+    algorithm_id: Option<u8>,
+    algorithm: String,
+    bits: Option<u32>,
+    key_tag: Option<u16>,
+    public_key: String,
+    dnskey: String,
+    ds: Vec<String>,
+}
+
+fn parse_pdns_cryptokeys(raw: &[serde_json::Value]) -> Vec<PublicDnssecKey> {
+    raw.iter()
+        .filter_map(|v| {
+            let id = v.get("id").and_then(|x| x.as_u64())?;
+            let dnskey = v
+                .get("dnskey")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut parts = dnskey.splitn(4, char::is_whitespace);
+            let parsed_flags = parts.next().and_then(|s| s.parse::<u16>().ok());
+            let protocol = parts.next().and_then(|s| s.parse::<u8>().ok());
+            let algorithm_id = parts.next().and_then(|s| s.parse::<u8>().ok());
+            let public_key = parts
+                .next()
+                .map(|s| s.split_whitespace().collect::<String>())
+                .unwrap_or_default();
+
+            let flags = v
+                .get("flags")
+                .and_then(|x| x.as_u64())
+                .and_then(|x| u16::try_from(x).ok())
+                .or(parsed_flags)
+                .unwrap_or(0);
+
+            let ds: Vec<String> = v
+                .get("ds")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| d.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let key_tag = ds
+                .first()
+                .and_then(|d| d.split_whitespace().next())
+                .and_then(|t| t.parse::<u16>().ok());
+
+            Some(PublicDnssecKey {
+                id,
+                keytype: v
+                    .get("keytype")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
+                published: v.get("published").and_then(|x| x.as_bool()).unwrap_or(false),
+                flags,
+                protocol,
+                algorithm_id,
+                algorithm: v
+                    .get("algorithm")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                bits: v
+                    .get("bits")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|x| u32::try_from(x).ok()),
+                key_tag,
+                public_key,
+                dnskey,
+                ds,
+            })
+        })
+        .collect()
+}
+
+fn build_pdns_dnssec_response(
+    zone_json: &serde_json::Value,
+    keys_raw: &[serde_json::Value],
+) -> serde_json::Value {
+    let keys = parse_pdns_cryptokeys(keys_raw);
+    let zone_dnssec = zone_json
+        .get("dnssec")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let active = zone_dnssec || keys.iter().any(|k| k.active);
+    let primary_key = keys
+        .iter()
+        .find(|k| k.active && !k.ds.is_empty())
+        .or_else(|| keys.iter().find(|k| k.active))
+        .or_else(|| keys.first());
+
+    serde_json::json!({
+        "supported": true,
+        "manageable": true,
+        "provider": "powerdns",
+        "status": if active { "active" } else { "disabled" },
+        "active": active,
+        "nsec3param": zone_json.get("nsec3param").and_then(|v| v.as_str()).unwrap_or(""),
+        "api_rectify": zone_json.get("api_rectify").and_then(|v| v.as_bool()).unwrap_or(false),
+        "ds_record": primary_key.and_then(|k| k.ds.first()).cloned(),
+        "key_tag": primary_key.and_then(|k| k.key_tag),
+        "algorithm": primary_key.map(|k| k.algorithm.clone()).filter(|s| !s.is_empty()),
+        "keys": keys,
+    })
+}
+
+fn pdns_error_message(body_text: &str, fallback: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+async fn fetch_pdns_dnssec(
+    pdns_url: &str,
+    client: &reqwest::Client,
+    headers: &reqwest::header::HeaderMap,
+    domain: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let zone_fqdn = fqdn(domain);
+
+    let zone_resp = client
+        .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !zone_resp.status().is_success() {
+        let body = zone_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (get zone for dnssec): {body}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&body, "PowerDNS request failed"),
+        ));
+    }
+    let zone_json: serde_json::Value = zone_resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+
+    let keys_resp = client
+        .get(&format!(
+            "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/cryptokeys"
+        ))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !keys_resp.status().is_success() {
+        let body = keys_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (get cryptokeys): {body}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&body, "PowerDNS cryptokeys request failed"),
+        ));
+    }
+    let keys_raw: Vec<serde_json::Value> = keys_resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+
+    Ok(build_pdns_dnssec_response(&zone_json, &keys_raw))
+}
 
 /// GET /api/dns/zones/{id}/dnssec — Get DNSSEC status for a zone.
 pub async fn dnssec_status(
@@ -1245,44 +1432,230 @@ pub async fn dnssec_status(
     require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
-    if zone.provider != "cloudflare" {
-        return Ok(Json(serde_json::json!({
+    match zone.provider.as_str() {
+        "powerdns" => {
+            let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+            let (client, headers) = pdns_client(&pdns_key)?;
+            let data = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+            Ok(Json(data))
+        }
+        "cloudflare" => {
+            let token = zone.cf_api_token.as_deref().unwrap_or("");
+            let (client, headers) = cf_client(token, zone.cf_api_email.as_deref())?;
+
+            let resp = client
+                .get(&format!(
+                    "{CF_API}/zones/{}/dnssec",
+                    zone.cf_zone_id.as_deref().unwrap_or("")
+                ))
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| upstream_error("Cloudflare API", e))?;
+
+            let data: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| upstream_error("Cloudflare response", e))?;
+            let result = data.get("result").cloned().unwrap_or(serde_json::json!({}));
+            let status = result
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+
+            Ok(Json(serde_json::json!({
+                "supported": true,
+                "manageable": false,
+                "provider": "cloudflare",
+                "status": status,
+                "active": status == "active",
+                "ds_record": result.get("ds").cloned(),
+                "key_tag": result.get("key_tag").cloned(),
+                "algorithm": result.get("algorithm").cloned(),
+            })))
+        }
+        _ => Ok(Json(serde_json::json!({
             "supported": false,
-            "message": "DNSSEC management only available for Cloudflare zones",
-        })));
+            "manageable": false,
+            "message": "DNSSEC is only available for Cloudflare and PowerDNS zones",
+        }))),
+    }
+}
+
+/// PUT /api/dns/zones/{id}/dnssec — Enable or disable DNSSEC for a PowerDNS zone.
+pub async fn update_dnssec(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateDnssecRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+    let zone = get_zone(&state, id, claims.sub).await?;
+
+    if zone.provider != "powerdns" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "DNSSEC toggling is currently supported for PowerDNS zones only",
+        ));
     }
 
-    let token = zone.cf_api_token.as_deref().unwrap_or("");
-    let (client, headers) = cf_client(token, zone.cf_api_email.as_deref())?;
+    let (pdns_url, pdns_key) = pdns_settings(&state).await?;
+    let (client, headers) = pdns_client(&pdns_key)?;
+    let zone_fqdn = fqdn(&zone.domain);
+    let zone_url = format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}");
 
-    let resp = client
-        .get(&format!(
-            "{CF_API}/zones/{}/dnssec",
-            zone.cf_zone_id.as_deref().unwrap_or("")
-        ))
-        .headers(headers)
+    if body.enabled {
+        // Preserve any operator-chosen NSEC3PARAM; default to RFC 9276 zero-iteration NSEC3.
+        let current = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        let existing_nsec3 = current
+            .get("nsec3param")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let nsec3param = if existing_nsec3.is_empty() {
+            "1 0 0 -"
+        } else {
+            existing_nsec3
+        };
+
+        let put_resp = client
+            .put(&zone_url)
+            .headers(headers.clone())
+            .json(&serde_json::json!({
+                "dnssec": true,
+                "nsec3param": nsec3param,
+                "api_rectify": true,
+            }))
+            .send()
+            .await
+            .map_err(|e| upstream_error("PowerDNS API", e))?;
+        if !put_resp.status().is_success() {
+            let status = put_resp.status();
+            let text = put_resp.text().await.unwrap_or_default();
+            tracing::warn!("PowerDNS error (enable dnssec on {}): {text}", zone.domain);
+            let code = if status == StatusCode::UNPROCESSABLE_ENTITY {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return Err(err(code, &pdns_error_message(&text, "PowerDNS rejected DNSSEC enable")));
+        }
+
+        // PowerDNS 4.9+/5.x auto-creates a CSK when dnssec flips false -> true;
+        // if an older backend left cryptokeys empty, create one ECDSA P-256 CSK.
+        let after = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        let has_active_key = after
+            .get("keys")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|k| k.get("active").and_then(|a| a.as_bool()).unwrap_or(false)));
+        if !has_active_key {
+            let key_resp = client
+                .post(&format!("{zone_url}/cryptokeys"))
+                .headers(headers.clone())
+                .json(&serde_json::json!({
+                    "keytype": "csk",
+                    "active": true,
+                    "published": true,
+                    "algorithm": "ecdsa256",
+                }))
+                .send()
+                .await
+                .map_err(|e| upstream_error("PowerDNS API", e))?;
+            if !key_resp.status().is_success() {
+                let text = key_resp.text().await.unwrap_or_default();
+                tracing::warn!("PowerDNS error (create cryptokey on {}): {text}", zone.domain);
+                return Err(err(
+                    StatusCode::BAD_GATEWAY,
+                    &pdns_error_message(&text, "PowerDNS failed to create DNSSEC key"),
+                ));
+            }
+        }
+    } else {
+        let put_resp = client
+            .put(&zone_url)
+            .headers(headers.clone())
+            .json(&serde_json::json!({
+                "dnssec": false,
+                "nsec3param": "",
+                "api_rectify": false,
+            }))
+            .send()
+            .await
+            .map_err(|e| upstream_error("PowerDNS API", e))?;
+        if !put_resp.status().is_success() {
+            let text = put_resp.text().await.unwrap_or_default();
+            tracing::warn!("PowerDNS error (disable dnssec on {}): {text}", zone.domain);
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                &pdns_error_message(&text, "PowerDNS failed to disable DNSSEC"),
+            ));
+        }
+
+        // Defensive cleanup for PowerDNS builds that retain cryptokeys after dnssec=false.
+        let remaining = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+        if let Some(keys) = remaining.get("keys").and_then(|v| v.as_array()) {
+            for key in keys {
+                if let Some(key_id) = key.get("id").and_then(|v| v.as_u64()) {
+                    let del_resp = client
+                        .delete(&format!("{zone_url}/cryptokeys/{key_id}"))
+                        .headers(headers.clone())
+                        .send()
+                        .await
+                        .map_err(|e| upstream_error("PowerDNS API", e))?;
+                    if !del_resp.status().is_success() && del_resp.status() != StatusCode::NOT_FOUND {
+                        let text = del_resp.text().await.unwrap_or_default();
+                        tracing::warn!("PowerDNS error (delete cryptokey {key_id} on {}): {text}", zone.domain);
+                        return Err(err(
+                            StatusCode::BAD_GATEWAY,
+                            &pdns_error_message(&text, "PowerDNS failed to remove DNSSEC key"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let rectify_resp = client
+        .put(&format!("{zone_url}/rectify"))
+        .headers(headers.clone())
         .send()
         .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, &e.to_string()))?;
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !rectify_resp.status().is_success() {
+        let text = rectify_resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (rectify {}): {text}", zone.domain);
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            &pdns_error_message(&text, "PowerDNS zone rectify failed"),
+        ));
+    }
 
-    let data: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, &e.to_string()))?;
-    let result = data.get("result").cloned().unwrap_or(serde_json::json!({}));
-    let status = result
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let action = if body.enabled {
+        "dns.dnssec.enable"
+    } else {
+        "dns.dnssec.disable"
+    };
+    let details = if body.enabled {
+        "DNSSEC enabled (NSEC3 + api_rectify)"
+    } else {
+        "DNSSEC disabled"
+    };
+    tracing::info!("{action} for PowerDNS zone {} by {}", zone.domain, claims.email);
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        action,
+        Some("dns_zone"),
+        Some(&zone.domain),
+        Some(details),
+        None,
+        claims.key_id,
+    )
+    .await;
 
-    Ok(Json(serde_json::json!({
-        "supported": true,
-        "status": status,
-        "active": status == "active",
-        "ds_record": result.get("ds").cloned(),
-        "key_tag": result.get("key_tag").cloned(),
-        "algorithm": result.get("algorithm").cloned(),
-    })))
+    let updated = fetch_pdns_dnssec(&pdns_url, &client, &headers, &zone.domain).await?;
+    Ok(Json(updated))
 }
 
 // ── DNS Changelog ───────────────────────────────────────────────────────
@@ -1655,7 +2028,7 @@ pub async fn cf_purge_cache(
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_dig_arg;
+    use super::{build_pdns_dnssec_response, is_safe_dig_arg, parse_pdns_cryptokeys, pdns_error_message};
 
     #[test]
     fn dig_arg_rejects_option_injection() {
@@ -1675,5 +2048,82 @@ mod tests {
         assert!(is_safe_dig_arg("example.com", true));
         assert!(is_safe_dig_arg("sub.example.com", false));
         assert!(is_safe_dig_arg("mail-1.example.com", false));
+    }
+
+    #[test]
+    fn parse_pdns_cryptokeys_extracts_registrar_fields_and_drops_privatekey() {
+        let raw = vec![serde_json::json!({
+            "id": 1,
+            "type": "Cryptokey",
+            "keytype": "csk",
+            "active": true,
+            "published": true,
+            "flags": 257,
+            "algorithm": "ECDSAP256SHA256",
+            "bits": 256,
+            "dnskey": "257 3 13 AAAA1111BBBB2222CCCC3333==",
+            "ds": [
+                "64849 13 2 e5629e72f394b97b2d0addbbf7f11aa17f3f37c853609a6cbe238a49ec70f4ae",
+                "64849 13 4 ed1f7b18370d22a2134c05d02b26713788f0d669eb4cdbe4543198fa00d71d5ad5f3d9b5e73d1a9a96722c25ca6d457d"
+            ],
+            "privatekey": "redacted-test-fixture-value"
+        })];
+
+        let parsed = parse_pdns_cryptokeys(&raw);
+        assert_eq!(parsed.len(), 1);
+        let k = &parsed[0];
+        assert_eq!(k.id, 1);
+        assert_eq!(k.keytype, "csk");
+        assert!(k.active && k.published);
+        assert_eq!(k.flags, 257);
+        assert_eq!(k.protocol, Some(3));
+        assert_eq!(k.algorithm_id, Some(13));
+        assert_eq!(k.algorithm, "ECDSAP256SHA256");
+        assert_eq!(k.bits, Some(256));
+        assert_eq!(k.key_tag, Some(64849));
+        assert_eq!(k.public_key, "AAAA1111BBBB2222CCCC3333==");
+        assert_eq!(k.ds.len(), 2);
+
+        let zone = serde_json::json!({
+            "dnssec": true,
+            "nsec3param": "1 0 0 -",
+            "api_rectify": true
+        });
+        let resp = build_pdns_dnssec_response(&zone, &raw);
+        let serialized = resp.to_string();
+        assert!(!serialized.contains("privatekey"), "privatekey field must never be serialized");
+        assert!(
+            !serialized.contains("redacted-test-fixture-value"),
+            "private key material leaked: {serialized}"
+        );
+        assert_eq!(resp["active"], true);
+        assert_eq!(resp["manageable"], true);
+        assert_eq!(resp["key_tag"], 64849);
+        assert_eq!(resp["nsec3param"], "1 0 0 -");
+        assert_eq!(resp["api_rectify"], true);
+    }
+
+    #[test]
+    fn build_pdns_dnssec_response_handles_disabled_zone() {
+        let zone = serde_json::json!({
+            "dnssec": false,
+            "nsec3param": "",
+            "api_rectify": false
+        });
+        let resp = build_pdns_dnssec_response(&zone, &[]);
+        assert_eq!(resp["supported"], true);
+        assert_eq!(resp["manageable"], true);
+        assert_eq!(resp["active"], false);
+        assert_eq!(resp["status"], "disabled");
+        assert_eq!(resp["keys"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn pdns_error_message_extracts_json_error_or_falls_back() {
+        assert_eq!(
+            pdns_error_message(r#"{"error":"Zone does not support DNSSEC"}"#, "fallback"),
+            "Zone does not support DNSSEC"
+        );
+        assert_eq!(pdns_error_message("not json", "fallback"), "fallback");
     }
 }
