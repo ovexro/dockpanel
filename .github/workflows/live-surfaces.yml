@@ -33,6 +33,13 @@ on:
     # arrive when nobody is looking.
     - cron: '15 7 * * *'
   workflow_dispatch:
+  # A release changes what the register's binary sizes are read from without
+  # changing a file here, so neither the push filter below nor anything else
+  # would look until the next morning — or until an unrelated push went red for
+  # it, which is how the v2.266.0 API binary outgrowing its row was found.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   # Also on any push that touches what the check reads or asserts, so a change to
   # the register or the site source is verified against the live world before it
   # has a day to sit there being wrong.
