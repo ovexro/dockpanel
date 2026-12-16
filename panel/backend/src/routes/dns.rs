@@ -1381,7 +1381,7 @@ async fn fetch_pdns_dnssec(
     let zone_fqdn = fqdn(domain);
 
     let zone_resp = client
-        .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .get(format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
         .headers(headers.clone())
         .send()
         .await
@@ -1400,7 +1400,7 @@ async fn fetch_pdns_dnssec(
         .map_err(|e| upstream_error("PowerDNS response", e))?;
 
     let keys_resp = client
-        .get(&format!(
+        .get(format!(
             "{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}/cryptokeys"
         ))
         .headers(headers.clone())
@@ -1444,7 +1444,7 @@ pub async fn dnssec_status(
             let (client, headers) = cf_client(token, zone.cf_api_email.as_deref())?;
 
             let resp = client
-                .get(&format!(
+                .get(format!(
                     "{CF_API}/zones/{}/dnssec",
                     zone.cf_zone_id.as_deref().unwrap_or("")
                 ))
@@ -1550,7 +1550,7 @@ pub async fn update_dnssec(
             .is_some_and(|arr| arr.iter().any(|k| k.get("active").and_then(|a| a.as_bool()).unwrap_or(false)));
         if !has_active_key {
             let key_resp = client
-                .post(&format!("{zone_url}/cryptokeys"))
+                .post(format!("{zone_url}/cryptokeys"))
                 .headers(headers.clone())
                 .json(&serde_json::json!({
                     "keytype": "csk",
@@ -1597,7 +1597,7 @@ pub async fn update_dnssec(
             for key in keys {
                 if let Some(key_id) = key.get("id").and_then(|v| v.as_u64()) {
                     let del_resp = client
-                        .delete(&format!("{zone_url}/cryptokeys/{key_id}"))
+                        .delete(format!("{zone_url}/cryptokeys/{key_id}"))
                         .headers(headers.clone())
                         .send()
                         .await
@@ -1616,7 +1616,7 @@ pub async fn update_dnssec(
     }
 
     let rectify_resp = client
-        .put(&format!("{zone_url}/rectify"))
+        .put(format!("{zone_url}/rectify"))
         .headers(headers.clone())
         .send()
         .await

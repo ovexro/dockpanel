@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — PowerDNS DNSSEC management and registrar DS / DNSKEY export
+
+- PowerDNS zones now support DNSSEC in the DNS page and API (`GET` and `PUT /api/dns/zones/{id}/dnssec`): administrators can view DNSSEC status, enable DNSSEC (ECDSA P-256 CSK with RFC 9276 NSEC3 `1 0 0 -` and `api_rectify` enabled so subsequent record edits stay signed), or disable it behind a confirmation prompt warning to remove registrar DS records first.
+- Active PowerDNS zones display copy-ready **DS records** (SHA-256 / SHA-384) and parsed **DNSKEY fields** (Flags, Algorithm, Key Tag, Public Key) for registrars such as DENIC/Netcup, without ever exposing private key material. Cloudflare zones also display their existing DS record in the same panel when active.
+
+### Added — PowerDNS per-zone AXFR and Secondary NS transfer management
+
+- Added `GET`/`PUT /api/dns/zones/{id}/pdns/transfers` to view and configure PowerDNS `ALLOW-AXFR-FROM` (IPv4/IPv6, CIDR, or `AUTO-NS`) and `ALSO-NOTIFY` (IPv4/IPv6 with optional port) zone metadata, plus `POST /api/dns/zones/{id}/pdns/notify` to queue an immediate DNS `NOTIFY` to secondary nameservers.
+- Added a collapsible **Zone Transfers (AXFR / Secondary NS)** panel to the DNS Management page for PowerDNS zones, with all updates and notifications recorded in the DNS Changelog.
+
+### Fixed — automatic security updates were reported as unconfigured on RPM hosts and stayed green after being disabled on Debian/Ubuntu
+
+- Diagnostics and `GET /api/auto-updates/status` only checked `/etc/apt/apt.conf.d/20auto-upgrades`, so AlmaLinux, Rocky, CentOS Stream, and Fedora servers running `dnf-automatic` always showed *"Automatic security updates not configured"* and `enabled: false`, and suggested installing Debian's `unattended-upgrades`. Both paths now share one check that recognizes `dnf-automatic-install.timer` as well as `dnf-automatic.timer` / `dnf5-automatic.timer` when `/etc/dnf/automatic.conf` sets `apply_updates = yes` under `[commands]`, and recommends `dnf-automatic` on RPM hosts.
+- On Debian and Ubuntu, the same check now reads `APT::Periodic::Unattended-Upgrade` instead of only testing file existence or any `"1"` substring, so disabling auto-updates (`"0"`) is reported honestly. Enabling or toggling `dnf-automatic` from Settings on RPM hosts remains out of scope.
+
+### Fixed — SSH brute-force diagnostics ignored log timestamps and active fail2ban protection
+
+- Diagnostics previously counted every `Failed password` / `Invalid user` line in the last 500 lines of the auth log regardless of age and without checking whether `fail2ban` was protecting SSH, causing public servers on port 22 with an active `sshd` jail to stay in `critical` (`-20` health points / "Degraded Performance") and offer a no-op "Restart fail2ban" button.
+- Failed SSH attempts are now bucketed into 15-minute and 1-hour windows (supporting both RFC 3339 and BSD syslog timestamps, with unrecognized timestamp formats counted conservatively in the 1-hour window) so resolved spikes clear automatically after an hour.
+- When `fail2ban-client status sshd` confirms the `sshd` jail is active, background noise (`≥ 10` in 1 hour) is reported as `info` with the currently banned count and no restart button, while an acute burst (`≥ 50` in 15 minutes) still surfaces as `warning`. If `fail2ban` or its `sshd` jail is inactive or unreachable, diagnostics fails safe to the existing `critical` (`≥ 25` in 15 minutes or `≥ 50` in 1 hour, with `restart-service:fail2ban`) and `warning` (`≥ 10` in 1 hour) findings.
+
 ## [2.265.4]
 
 ### Fixed — webmail from the Mail page could not log in when the mail domain was not the mail server's name (#226)
