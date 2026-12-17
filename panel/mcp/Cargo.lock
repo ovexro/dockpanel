@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "dockpanel-mcp"
-version = "2.267.1"
+version = "2.268.0"
 dependencies = [
  "axum",
  "reqwest",

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.268.0]
+
 ### Added — the start command and port of a Node.js or Python site can be changed
 
 - The site's page has an **Application** card: start command, port, **Save and restart**, whether the app is running, and what it printed when it is not. It is also how a node or python site brought in by the control-panel import gets served: a backup records neither setting, and until now there was no way to add them.
