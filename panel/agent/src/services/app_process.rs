@@ -2,7 +2,7 @@
 //!
 //! Creates a per-site systemd service that runs the app, proxied by nginx.
 
-use crate::safe_cmd::safe_command_sync;
+use crate::safe_cmd::{safe_command, safe_command_sync};
 
 use super::command_filter;
 
@@ -254,6 +254,103 @@ pub fn migrate_env_file_units() -> Result<usize, String> {
     Ok(changed.len())
 }
 
+/// A python app's packages live in the venv its owner makes in the site folder,
+/// so `gunicorn` and `python3` have to be looked up there first. A folder that
+/// does not exist is skipped by the lookup.
+fn unit_path_line(site_dir: &str, runtime: &str) -> String {
+    if runtime != "python" {
+        return String::new();
+    }
+    format!(
+        "Environment=PATH={site_dir}/venv/bin:/usr/local/sbin:/usr/local/bin:\
+         /usr/sbin:/usr/bin:/sbin:/bin\n"
+    )
+}
+
+/// The folders a package install writes to, directly under the site folder.
+fn dependency_dirs(runtime: &str) -> &'static [&'static str] {
+    match runtime {
+        "node" => &["node_modules", ".npm"],
+        "python" => &["venv"],
+        _ => &[],
+    }
+}
+
+/// What a site's app is doing now, and what it has said since its unit was last
+/// written.
+#[derive(serde::Serialize)]
+pub struct AppStatus {
+    /// `none` (no unit), `running` (up and answering on its port),
+    /// `not_listening` (up, nothing answers on the port) or `stopped`.
+    pub state: &'static str,
+    pub log: Vec<String>,
+}
+
+/// Longest `wait` in [`app_status`].
+const STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// `Type=simple` reports a start as soon as the process is forked, so a command
+/// that dies at once still "started". With `wait`, give the app time to answer
+/// or to die before saying which it did.
+pub async fn app_status(domain: &str, port: u16, wait: bool) -> AppStatus {
+    let Some(svc) = owned_service_name(domain) else {
+        return AppStatus { state: "none", log: Vec::new() };
+    };
+    let deadline = tokio::time::Instant::now() + if wait { STARTUP_WAIT } else { std::time::Duration::ZERO };
+    let mut first = true;
+    let state = loop {
+        let active = safe_command("systemctl")
+            .args(["is-active", &svc])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if active == "active" && port_answers(port).await {
+            break "running";
+        }
+        // Past the first look, anything but `active` is a process that exited.
+        let died = active != "active" && !first;
+        if died || tokio::time::Instant::now() >= deadline {
+            break if active == "active" { "not_listening" } else { "stopped" };
+        }
+        first = false;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    AppStatus { state, log: app_log(&svc).await }
+}
+
+async fn port_answers(port: u16) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
+/// The app's own output (not systemd's notes about it). Only since the unit was
+/// written: a unit name outlives a site, and an earlier site's log is not this
+/// owner's to read.
+async fn app_log(svc: &str) -> Vec<String> {
+    let since = std::fs::metadata(format!("/etc/systemd/system/{svc}.service"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let Some(since) = since else { return Vec::new() };
+    let since = format!("--since=@{}", since.as_secs());
+    let out = safe_command("journalctl")
+        .args(["-q", "--no-pager", "-o", "cat", "-n", "30", "-u", svc, "-t", svc, &since])
+        .output()
+        .await;
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.chars().take(500).collect())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Create and start a systemd service for an app.
 pub fn create_app_service(
     domain: &str,
@@ -321,6 +418,7 @@ pub fn create_app_service(
         Some(u) if u.name != web_user => (u.name, u.group),
         _ => (web_user.to_string(), web_user.to_string()),
     };
+    let path_line = unit_path_line(&site_dir, runtime);
     let unit = format!(
         r#"[Unit]
 Description=DockPanel App: {domain}
@@ -337,7 +435,7 @@ RestartSec=5
 Environment=PORT={port}
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
-
+{path_line}
 # Resource limits
 MemoryMax=512M
 CPUQuota=100%
@@ -400,6 +498,14 @@ WantedBy=multi-user.target
 
     // Create working directory if it doesn't exist
     std::fs::create_dir_all(&working_dir).ok();
+    // The site folder itself stays root's (an SFTP chroot needs that, and it keeps
+    // the app from moving a root-owned `.git`), so its owner cannot make these:
+    // make them here and the handover below gives them away.
+    for dir in dependency_dirs(runtime) {
+        if let Err(e) = std::fs::create_dir_all(format!("{site_dir}/{dir}")) {
+            tracing::warn!("Could not create {site_dir}/{dir}: {e}");
+        }
+    }
     // Set ownership — everything except `.git`, which stays root's. A git-deployed
     // Node/Python app runs this on every (re)create; handing `.git` to www-data
     // gives the app `config`/`hooks/` that `deploy.rs::clone_or_pull` runs as root
@@ -413,10 +519,20 @@ WantedBy=multi-user.target
         .output()
         .map_err(|e| format!("daemon-reload failed: {e}"))?;
 
-    safe_command_sync("systemctl")
-        .args(["enable", "--now", &svc])
-        .output()
-        .map_err(|e| format!("Failed to start service: {e}"))?;
+    // `restart`, not `enable --now`: the latter leaves a running unit alone, so a
+    // changed start command or port would be written and never applied.
+    for verb in ["enable", "restart"] {
+        let out = safe_command_sync("systemctl")
+            .args([verb, svc.as_str()])
+            .output()
+            .map_err(|e| format!("Failed to {verb} service: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl {verb} {svc}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
 
     tracing::info!("App service created and started: {svc} (port={port}, runtime={runtime})");
     Ok(())
@@ -471,6 +587,21 @@ pub fn remove_app_service(domain: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod path_line_tests {
+    use super::unit_path_line;
+
+    #[test]
+    fn only_python_looks_in_the_venv_first() {
+        let line = unit_path_line("/var/www/a.test", "python");
+        assert!(line.starts_with("Environment=PATH=/var/www/a.test/venv/bin:/usr/local/sbin:"));
+        assert!(line.ends_with(":/bin\n"));
+        // A space would split the line into a second variable.
+        assert!(!line.contains(' '));
+        assert_eq!(unit_path_line("/var/www/a.test", "node"), "");
+    }
+}
 
 #[cfg(test)]
 mod env_file_migration_tests {

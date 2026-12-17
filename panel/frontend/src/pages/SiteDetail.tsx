@@ -5,6 +5,7 @@ import { formatDate } from "../utils/format";
 import { statusColors, runtimeLabelsDetailed as runtimeLabels } from "../constants";
 import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequisite";
 import PhpVersionPicker from "../components/PhpVersionPicker";
+import SiteAppCard from "../components/SiteAppCard";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -13,6 +14,7 @@ interface Site {
   runtime: string;
   status: string;
   proxy_port: number | null;
+  app_command: string | null;
   php_version: string | null;
   ssl_enabled: boolean;
   ssl_expiry: string | null;
@@ -1025,7 +1027,7 @@ export default function SiteDetail() {
               </div>
             </dd>
           </div>
-          {site.proxy_port && (
+          {site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && (
             <div className="px-5 py-4 grid grid-cols-3">
               <dt className="text-sm font-medium text-dark-200">Proxy Port</dt>
               <dd className="text-sm text-dark-50 col-span-2 font-mono">{site.proxy_port}</dd>
@@ -1354,6 +1356,10 @@ export default function SiteDetail() {
           </div>
         </dl>
       </div>
+
+      {(site.runtime === "node" || site.runtime === "python") && (
+        <SiteAppCard key={site.id} site={site} onSaved={setSite} />
+      )}
 
       {/* Quick actions */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mt-6">

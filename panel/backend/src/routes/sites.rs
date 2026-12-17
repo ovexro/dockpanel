@@ -19,6 +19,7 @@ use crate::auth::Claims;
 use crate::auth::ServerScope;
 use crate::error::{internal_error, err, agent_error, paginate, ApiError};
 use crate::models::Site;
+use crate::services::agent::AgentError;
 
 /// `SELECT s.*` over [`crate::helpers::SITE_CALLER_PREDICATE`] — the full-row read
 /// used by every per-site handler in this module. Built once; the predicate itself
@@ -415,39 +416,8 @@ pub async fn create(
         ));
     }
 
-    // Validate app_command: reject shell injection, newlines, and non-whitelisted prefixes
     if let Some(ref cmd) = body.app_command {
-        if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
-        }
-        let forbidden = ['`', '$', '|', ';', '&', '<', '>', '\\', '!', '{', '}'];
-        if cmd.chars().any(|c| forbidden.contains(&c)) {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command contains forbidden characters"));
-        }
-        if cmd.contains("..") {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain '..'"));
-        }
-        if cmd.len() > 1024 {
-            return Err(err(StatusCode::BAD_REQUEST, "app_command too long"));
-        }
-        // Whitelist allowed command prefixes per runtime
-        if runtime == "node" {
-            let valid = cmd.starts_with("node ") || cmd.starts_with("npm ")
-                || cmd.starts_with("npx ") || cmd.starts_with("yarn ")
-                || cmd.starts_with("pnpm ") || !cmd.contains(' ');
-            if !valid {
-                return Err(err(StatusCode::BAD_REQUEST,
-                    "app_command for node must start with node/npm/npx/yarn/pnpm or be a bare filename"));
-            }
-        } else if runtime == "python" {
-            let valid = cmd.starts_with("python") || cmd.starts_with("gunicorn ")
-                || cmd.starts_with("uvicorn ") || cmd.starts_with("flask ")
-                || cmd.starts_with("django") || !cmd.contains(' ');
-            if !valid {
-                return Err(err(StatusCode::BAD_REQUEST,
-                    "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
-            }
-        }
+        validate_app_command(runtime, cmd)?;
     }
 
     if let Some(ref preset) = body.php_preset {
@@ -486,21 +456,7 @@ pub async fn create(
 
     // Auto-allocate port for node/python runtimes
     let effective_proxy_port = if (runtime == "node" || runtime == "python") && body.proxy_port.is_none() {
-        // Find the first free port in the 5000-5999 range, on THIS server. The
-        // uniqueness index behind it is `idx_sites_proxy_port_server`, scoped the
-        // same way; while it was global, this first-fit picked 5000 on every
-        // server whose own set was empty and the INSERT below rejected it as a
-        // duplicate domain.
-        let row: Option<(i32,)> = sqlx::query_as(
-            "SELECT s.port FROM generate_series(5000, 5999) AS s(port) \
-             WHERE s.port NOT IN (SELECT proxy_port FROM sites WHERE proxy_port IS NOT NULL AND server_id = $1) \
-             LIMIT 1"
-        )
-        .bind(server_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| internal_error("create sites", e))?;
-        row.map(|(p,)| p)
+        first_free_app_port(&mut tx, server_id).await?
     } else {
         body.proxy_port
     };
@@ -616,15 +572,8 @@ pub async fn create(
                 .await
                 .map_err(|e| internal_error("create sites", e))?;
 
-            // GAP 50: Block direct external access to proxy port (only allow localhost via nginx)
             if let Some(port) = effective_proxy_port {
-                let _ = agent.post("/security/firewall/rules", Some(serde_json::json!({
-                    "port": port as u16,
-                    "proto": "tcp",
-                    "action": "deny",
-                    "from": null
-                }))).await;
-                tracing::info!("Auto-firewall: blocked external access to port {port} for {}", body.domain);
+                block_app_port(&agent, port, &body.domain).await;
             }
 
             tracing::info!("Site created: {} ({})", body.domain, runtime);
@@ -1736,6 +1685,285 @@ pub async fn switch_runtime(
     Ok(Json(updated))
 }
 
+/// What a node or python site may be started with. The agent checks again before
+/// it writes the unit; its refusal reaches the operator as a bare reference, so
+/// this is the one that explains.
+fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
+    if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
+    }
+    // '%' is a systemd specifier.
+    let forbidden = ['`', '$', '|', ';', '&', '<', '>', '\\', '!', '{', '}', '%'];
+    if cmd.chars().any(|c| forbidden.contains(&c)) {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command contains forbidden characters"));
+    }
+    if cmd.contains("..") {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain '..'"));
+    }
+    if cmd.len() > 1024 {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command too long"));
+    }
+    // Whitelist allowed command prefixes per runtime
+    if runtime == "node" {
+        let valid = cmd.starts_with("node ") || cmd.starts_with("npm ")
+            || cmd.starts_with("npx ") || cmd.starts_with("yarn ")
+            || cmd.starts_with("pnpm ") || !cmd.contains(' ');
+        if !valid {
+            return Err(err(StatusCode::BAD_REQUEST,
+                "app_command for node must start with node/npm/npx/yarn/pnpm or be a bare filename"));
+        }
+    } else if runtime == "python" {
+        let valid = cmd.starts_with("python") || cmd.starts_with("gunicorn ")
+            || cmd.starts_with("uvicorn ") || cmd.starts_with("flask ")
+            || cmd.starts_with("django") || !cmd.contains(' ');
+        if !valid {
+            return Err(err(StatusCode::BAD_REQUEST,
+                "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
+        }
+    }
+    Ok(())
+}
+
+/// The first free port in the 5000-5999 range on THIS server. The uniqueness index behind
+/// it is `idx_sites_proxy_port_server`, scoped the same way; while it was global,
+/// this first-fit picked 5000 on every server whose own set was empty and the
+/// write that followed rejected it as a duplicate domain.
+async fn first_free_app_port(
+    db: &mut sqlx::PgConnection,
+    server_id: Uuid,
+) -> Result<Option<i32>, ApiError> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT s.port FROM generate_series(5000, 5999) AS s(port) \
+         WHERE s.port NOT IN (SELECT proxy_port FROM sites WHERE proxy_port IS NOT NULL AND server_id = $1) \
+         LIMIT 1",
+    )
+    .bind(server_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("allocate app port", e))?;
+    Ok(row.map(|(p,)| p))
+}
+
+/// GAP 50: the app behind a proxying site is reached through nginx only.
+async fn block_app_port(agent: &crate::services::agent::AgentHandle, port: i32, domain: &str) {
+    let _ = agent.post("/security/firewall/rules", Some(serde_json::json!({
+        "port": port as u16,
+        "proto": "tcp",
+        "action": "deny",
+        "from": null
+    }))).await;
+    tracing::info!("Auto-firewall: blocked external access to port {port} for {domain}");
+}
+
+async fn unblock_app_port(agent: &crate::services::agent::AgentHandle, port: i32) {
+    let Ok(status) = agent.get("/security/firewall").await else { return };
+    for number in deny_rule_numbers(&status, port) {
+        let _ = agent.delete(&format!("/security/firewall/rules/{number}")).await;
+        tracing::info!("Auto-firewall: removed deny rule for port {port}");
+    }
+}
+
+/// The numbers of the deny rules on `port`, highest first: the firewall renumbers
+/// what follows a deleted rule. The agent names a rule's target `to`; this used to
+/// look for `port`, matched nothing and left every rule behind.
+fn deny_rule_numbers(status: &serde_json::Value, port: i32) -> Vec<u64> {
+    let target = format!("{port}/tcp");
+    let mut numbers: Vec<u64> = status
+        .get("rules")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|rule| {
+            rule.get("to").and_then(|v| v.as_str()) == Some(target.as_str())
+                && rule
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("deny"))
+        })
+        .filter_map(|rule| rule.get("number").and_then(|v| v.as_u64()))
+        .collect();
+    numbers.sort_unstable_by(|a, b| b.cmp(a));
+    numbers
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateAppRequest {
+    pub app_command: String,
+    /// Keeps the site's port when absent; a site that has none is given one.
+    pub proxy_port: Option<i32>,
+}
+
+/// PUT /api/sites/{id}/app — set a node or python site's start command and port.
+///
+/// It is also the only way to get an imported one served: a control-panel backup
+/// records neither, so the import leaves the site with files and nothing else.
+pub async fn update_app(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateAppRequest>,
+) -> Result<Json<Site>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("update app", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if site.runtime != "node" && site.runtime != "python" {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    }
+    // Writing the unit starts the app, which a disabled site must not do.
+    if !site.enabled {
+        return Err(err(StatusCode::BAD_REQUEST, "Enable the site before changing its app"));
+    }
+    if site.status == "creating" {
+        return Err(err(StatusCode::CONFLICT, "The site is still being created"));
+    }
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let command = body.app_command.trim().to_string();
+    if command.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command is required"));
+    }
+    validate_app_command(&site.runtime, &command)?;
+
+    // Only a port the caller is changing is judged: the one the site already has
+    // was accepted when it was set.
+    let requested = body.proxy_port.filter(|p| Some(*p) != site.proxy_port);
+    if let Some(port) = requested
+        && !is_safe_proxy_port(port)
+    {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "proxy_port must be between 1024 and 65535 and not a reserved/system port"));
+    }
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+
+    let mut tx = state.db.begin().await.map_err(|e| internal_error("update app", e))?;
+    let port = match requested.or(site.proxy_port) {
+        Some(port) => port,
+        None => {
+            let server_id = site.server_id.ok_or_else(|| {
+                err(StatusCode::CONFLICT, "This site is not associated with a server")
+            })?;
+            first_free_app_port(&mut tx, server_id)
+                .await?
+                .ok_or_else(|| err(StatusCode::CONFLICT, "No free app port left on this server"))?
+        }
+    };
+
+    // Written before the agent is asked, so that the port index refuses a port
+    // another site has while nothing on disk has moved yet. Committed only if the
+    // agent succeeds.
+    let updated: Site = sqlx::query_as(
+        "UPDATE sites SET app_command = $1, proxy_port = $2, status = 'active', updated_at = NOW() \
+         WHERE id = $3 RETURNING *",
+    )
+    .bind(&command)
+    .bind(port)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("idx_sites_proxy_port_server") {
+            err(StatusCode::CONFLICT, "That port is already in use by another site on this server")
+        } else {
+            internal_error("update app", e)
+        }
+    })?;
+
+    let mut agent_body = build_nginx_body(&updated);
+    agent_body["app_command"] = serde_json::json!(command);
+    // A site that never had a command never had a web server config either, and
+    // whatever an earlier site of its name left on disk is not this one's.
+    let first_time = site.app_command.is_none();
+    let agent_path = if first_time {
+        format!("/nginx/sites/{}?new_site=true", site.domain)
+    } else {
+        format!("/nginx/sites/{}", site.domain)
+    };
+
+    if let Err(e) = agent.put(&agent_path, agent_body).await {
+        // The agent writes the unit before the vhost: put the old one back so the
+        // app that runs is the one the row still describes.
+        if let Some(ref previous) = site.app_command {
+            let mut old_body = build_nginx_body(&site);
+            old_body["app_command"] = serde_json::json!(previous);
+            if let Err(e) = agent.put(&format!("/nginx/sites/{}", site.domain), old_body).await {
+                tracing::warn!("Could not restore {}'s app after a failed change: {e}", site.domain);
+            }
+        }
+        return Err(agent_error("App update", e));
+    }
+
+    tx.commit().await.map_err(|e| internal_error("update app", e))?;
+
+    if site.proxy_port != Some(port) {
+        if let Some(old) = site.proxy_port {
+            unblock_app_port(&agent, old).await;
+        }
+        block_app_port(&agent, port, &site.domain).await;
+    }
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "site.app_update",
+        Some("site"),
+        Some(&site.domain),
+        Some(&format!("port {port}: {command}")),
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AppStatusQuery {
+    /// Set right after a change, to let the app come up or die first.
+    #[serde(default)]
+    pub wait: bool,
+}
+
+/// GET /api/sites/{id}/app — is the site's app up, and what did it say.
+pub async fn app_status(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AppStatusQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("app status", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if site.runtime != "node" && site.runtime != "python" {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    }
+    let (Some(_), Some(port)) = (site.app_command.as_ref(), site.proxy_port) else {
+        return Ok(Json(serde_json::json!({ "state": "unconfigured", "log": [] })));
+    };
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+    let path = format!("/nginx/sites/{}/app?port={port}&wait={}", site.domain, query.wait);
+    match agent.get(&path).await {
+        Ok(status) => Ok(Json(status)),
+        // An agent from before this route.
+        Err(AgentError::Status(404, _)) => Ok(Json(serde_json::json!({ "state": "unknown", "log": [] }))),
+        Err(e) => Err(agent_error("App status", e)),
+    }
+}
+
 /// GET /api/php/versions — List available PHP versions (proxy to agent).
 pub async fn php_versions(
     State(_state): State<AppState>,
@@ -2200,21 +2428,7 @@ pub async fn remove(
 
     // GAP 50: Remove firewall rule for proxy port on site deletion
     if let Some(port) = site.proxy_port {
-        // Get current firewall rules and find the matching rule number to delete
-        if let Ok(fw_status) = agent.get("/security/firewall").await {
-            if let Some(rules) = fw_status.get("rules").and_then(|v| v.as_array()) {
-                for rule in rules {
-                    let rule_port = rule.get("port").and_then(|v| v.as_str()).unwrap_or("");
-                    let rule_action = rule.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                    if rule_port == format!("{port}/tcp") && rule_action.to_lowercase().contains("deny") {
-                        if let Some(num) = rule.get("number").and_then(|v| v.as_u64()) {
-                            let _ = agent.delete(&format!("/security/firewall/rules/{num}")).await;
-                            tracing::info!("Auto-firewall: removed deny rule for port {port}");
-                        }
-                    }
-                }
-            }
-        }
+        unblock_app_port(&agent, port).await;
     }
 
     // Remove cron entries from system crontab before CASCADE deletes DB records
@@ -4886,5 +5100,21 @@ mod site_dir_pattern_tests {
     #[test]
     fn the_domain_is_one_whole_path_component() {
         assert_eq!(site_dir_pattern("a.test"), r"/var/www/a\.test($|[^A-Za-z0-9._-])");
+    }
+}
+
+#[cfg(test)]
+mod deny_rule_tests {
+    use super::deny_rule_numbers;
+
+    #[test]
+    fn only_this_ports_deny_rules_in_the_agents_shape() {
+        let status = serde_json::json!({ "rules": [
+            { "number": 1, "to": "5000/tcp", "action": "ALLOW IN", "from": "Anywhere" },
+            { "number": 2, "to": "5000/tcp", "action": "DENY IN", "from": "Anywhere" },
+            { "number": 3, "to": "50000/tcp", "action": "DENY IN", "from": "Anywhere" },
+            { "number": 4, "to": "5000/tcp", "action": "DENY IN", "from": "10.0.0.1" },
+        ]});
+        assert_eq!(deny_rule_numbers(&status, 5000), vec![4, 2]);
     }
 }

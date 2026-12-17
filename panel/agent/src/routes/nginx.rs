@@ -495,6 +495,25 @@ async fn put_site(
     }
 }
 
+#[derive(Deserialize)]
+struct AppStatusQuery {
+    port: u16,
+    /// Right after a start: wait for the app to answer or to die.
+    #[serde(default)]
+    wait: bool,
+}
+
+/// GET /nginx/sites/:domain/app — is a node/python site's app up, and what did it say.
+async fn app_status(
+    Path(domain): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<AppStatusQuery>,
+) -> Result<Json<services::app_process::AppStatus>, (StatusCode, String)> {
+    if !is_valid_domain(&domain) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid domain".into()));
+    }
+    Ok(Json(services::app_process::app_status(&domain, query.port, query.wait).await))
+}
+
 /// DELETE /nginx/sites/:domain — Remove site and all associated resources.
 async fn delete_site(
     Path(domain): Path<String>,
@@ -3166,6 +3185,7 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/sites/{domain}/rename", post(rename_site))
         .route("/nginx/sites/{domain}/disable", post(disable_site))
         .route("/nginx/sites/{domain}/enable", post(enable_site))
+        .route("/nginx/sites/{domain}/app", get(app_status))
         .route("/nginx/sites/{domain}/cache/purge", post(purge_cache))
         .route("/nginx/sites/{domain}/redis/enable", post(redis_enable))
         .route("/nginx/sites/{domain}/redis/disable", post(redis_disable))

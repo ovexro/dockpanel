@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — the start command and port of a Node.js or Python site can be changed
+
+- The site's page has an **Application** card: start command, port, **Save and restart**, whether the app is running, and what it printed when it is not. It is also how a node or python site brought in by the control-panel import gets served: a backup records neither setting, and until now there was no way to add them.
+- A Python site looks in `venv/bin` of the site folder first, so `gunicorn app:app` runs from the site's own virtual environment.
+- The panel makes `node_modules`, `.npm` or `venv` for the site's user, so packages can be installed from the site terminal. Before, the terminal could create nothing in the site folder: `npm install` and `python3 -m venv venv` failed with "permission denied" on every node or python site. Use `npm install --no-save`: the folder itself stays root's, so npm cannot add a lockfile to it.
+
+### Fixed
+
+- The control-panel import copied no files, and staging could not copy a site, on a server without `rsync`, which a Debian 13 cloud image does not have. The installer now installs it, and `update.sh` adds it to existing installs.
+- Deleting a site with an app or proxy port left the firewall rule that blocked the port behind: the panel looked for the wrong field in the firewall's answer. The rule is now removed.
+- A Python site could not make a virtual environment on Debian or Ubuntu: `python3-venv` was not installed. The installer and `update.sh` now install it.
+
 ## [2.267.1]
 
 ### Changed

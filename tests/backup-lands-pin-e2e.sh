@@ -596,5 +596,29 @@ else
 fi
 
 echo
+echo "§8 rsync is installed: control-panel import and staging copy files with it"
+
+# Anchored on the install lines themselves: a comment naming rsync must not pass.
+if hasE "$SETUP_SRC" 'pkg_install curl .*openssh-client gnupg .* rsync' \
+    && hasE "$SETUP_SRC" 'pkg_install curl .*openssh-clients .* rsync'; then
+  ok "setup.sh installs rsync on both families"
+else
+  bad "setup.sh does not install rsync: an import copies no files on a fresh Debian 13"
+fi
+
+if hasE "$(cat "$(dirname "$SETUP")/update.sh")" 'apt-get install -y rsync'; then
+  ok "update.sh adds rsync to an existing install"
+else
+  bad "existing installs never get rsync"
+fi
+
+if hasE "$SETUP_SRC" 'pkg_install curl .* rsync python3-venv' \
+    && hasE "$(cat "$(dirname "$SETUP")/update.sh")" 'apt-get install -y python3-venv'; then
+  ok "setup.sh and update.sh install python3-venv on the Debian family"
+else
+  bad "python3-venv is missing: a Python site cannot make its venv"
+fi
+
+echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

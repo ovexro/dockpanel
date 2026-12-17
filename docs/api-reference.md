@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 848 REST endpoints (548 backend + 300 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 850 REST endpoints (549 backend + 301 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -162,6 +162,8 @@ returns, and a certificate that is real and healthy sits behind it.
 | Method | Path | Purpose |
 |--------|------|---------|
 | PUT | `/api/sites/{id}/php` | Switch PHP version |
+| PUT | `/api/sites/{id}/app` | Set a Node.js or Python site's start command and port (`app_command`, `proxy_port`), then restart it |
+| GET | `/api/sites/{id}/app` | Whether the site's app is running, and its recent output |
 | PUT | `/api/sites/{id}/limits` | Set rate limits, upload size, PHP workers |
 | GET | `/api/sites/{id}/provision-log` | SSE stream of provisioning progress |
 | POST | `/api/sites/{id}/clone` | Clone site |

@@ -323,6 +323,22 @@ if ! command -v crontab >/dev/null 2>&1; then
     fi
 fi
 
+# ── Make sure rsync exists (control-panel import and staging copy files with it) ──
+if ! command -v rsync >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y rsync >/dev/null 2>&1 && log "Installed rsync (it was missing)" || warn "Could not install rsync: site import and staging need it"
+    fi
+fi
+
+# ── Make sure a Python site can make its venv (Debian family only) ────────
+if command -v apt-get >/dev/null 2>&1 && ! python3 -c 'import ensurepip' >/dev/null 2>&1; then
+    apt-get install -y python3-venv >/dev/null 2>&1 && log "Installed python3-venv (Python sites need it)" || warn "Could not install python3-venv: Python sites cannot make a venv without it"
+fi
+
 # ── Make sure sqlite3 exists (for consistent online SQLite site backups) ──
 if ! command -v sqlite3 >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then

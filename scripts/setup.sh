@@ -684,16 +684,22 @@ install_dependencies() {
     # the database backup job was never installed and the panel's Cron page answered
     # 502 "`crontab -l` failed to run: No such file or directory" (measured on a
     # throwaway Debian 13 VPS, 2026-11-28).
-    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3"
+    # `rsync` moves the files of a control-panel import and of a staging copy. A
+    # Debian 13 cloud image ships without it, so both failed on a fresh box with
+    # "rsync failed: No such file or directory" and the site folder stayed empty.
+    # `python3-venv` (Debian family) is what lets a Python site make the venv it
+    # runs from: without it `python3 -m venv` stops at "ensurepip is not
+    # available". The RHEL family's python3 carries it already.
+    local BASE_PKGS="curl, openssl, ca-certificates, openssh-client, cron, sqlite3, rsync"
     if [ "$PKG_MGR" = "apt" ]; then
         # gnupg + lsb-release only exist/matter on Debian-based
-        run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release)" \
-            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3
+        run "Installing base packages (${BASE_PKGS}, gnupg, lsb-release, python3-venv)" \
+            pkg_install curl openssl ca-certificates openssh-client gnupg lsb-release cron sqlite3 rsync python3-venv
         systemctl enable --now cron >/dev/null 2>&1 || true
     else
         # RHEL-family names the ssh client package openssh-clients (plural), and cron cronie.
         run "Installing base packages (${BASE_PKGS})" \
-            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite
+            pkg_install curl openssl ca-certificates openssh-clients cronie sqlite rsync
         systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 

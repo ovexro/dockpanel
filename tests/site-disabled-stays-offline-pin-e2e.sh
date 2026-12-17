@@ -383,7 +383,11 @@ for f in $(find panel/backend/src -name '*.rs' | sort); do
   INSERTS=$((INSERTS + $(count "$body" 'INSERT INTO sites ')))
   NEWS=$((NEWS + $(count "$body" 'nginx/sites/.*\?new_site=true')))
 done
-if [ "$INSERTS" -ge 4 ] && [ "$INSERTS" -eq "$NEWS" ]; then
+# One sender inserts no row: the first configuration of an imported node or
+# python site, which never had a web server config of its own.
+FIRST=$(count "$(fn_body 'pub async fn update_app[(]' "$(code panel/backend/src/routes/sites.rs)")" 'nginx/sites/.*\?new_site=true')
+NEWS=$((NEWS - FIRST))
+if [ "$INSERTS" -ge 4 ] && [ "$INSERTS" -eq "$NEWS" ] && [ "$FIRST" -eq 1 ]; then
   ok "G4 each of the $INSERTS site-creating paths sends new_site to the agent"
 else
   bad "G4 $INSERTS paths insert a site but $NEWS send new_site=true"
@@ -417,7 +421,7 @@ SITES_RM=$(fn_body 'pub async fn remove[(]' "$(code panel/backend/src/routes/sit
 if [ -z "$SITES_RM" ]; then
   bad "G7 SKIPPED: could not bound sites::remove"
 elif before "$SITES_RM" 'agent_error\("Site removal"' '/databases/\{container_id\}' \
-  && before "$SITES_RM" 'agent_error\("Site removal"' '/security/firewall/rules/'; then
+  && before "$SITES_RM" 'agent_error\("Site removal"' 'unblock_app_port\('; then
   ok "G7 databases and the firewall rule are removed only after the site is"
 else
   bad "G7 sites::remove destroys databases or the firewall rule before the removal can still fail"

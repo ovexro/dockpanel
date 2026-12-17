@@ -723,7 +723,7 @@ pub async fn import(
             // serve the app's raw source (`.env`, config with DB credentials)
             // over HTTP. Skip the vhost; the site row and file copy below still
             // land, so nothing imported is lost — it just needs a human to set
-            // the port/command from the site's Settings afterward.
+            // the command from the site's page (`sites::update_app`) afterward.
             let runtime = &site_item.runtime;
             let mut nginx_body = serde_json::json!({ "runtime": runtime });
             let mut needs_config: Option<String> = None;
@@ -766,9 +766,9 @@ pub async fn import(
                 }
             } else if runtime != "static" {
                 needs_config = Some(format!(
-                    "{runtime} sites need a port and start command, which can't be \
-                     detected from the backup. The files are in /var/www/{domain}, but \
-                     the site is not served, and they cannot be set on an imported site yet"
+                    "{runtime} sites need a start command, which can't be detected \
+                     from the backup. The files are in /var/www/{domain}; set the command \
+                     on the site's page to get it served"
                 ));
             }
 
