@@ -561,6 +561,25 @@ export default function Apps() {
     try { return JSON.parse(localStorage.getItem('dp-app-tags') || '{}'); } catch { return {}; }
   });
   const [tagFilter, setTagFilter] = useState("");
+  // A tag belongs to an app name on one server: the container ID changes every
+  // time the app is recreated (version, env, update).
+  const tagKey = (app: DeployedApp) => `${activeServer?.id ?? ""}/${app.name}`;
+  const saveTags = (next: Record<string, string>) => {
+    setAppTags(next);
+    localStorage.setItem('dp-app-tags', JSON.stringify(next));
+  };
+  // Tags saved before this were keyed on the container ID; move them over.
+  useEffect(() => {
+    if (!activeServer) return;
+    const old = apps.filter(a => appTags[a.container_id]);
+    if (old.length === 0) return;
+    const next = { ...appTags };
+    for (const a of old) {
+      next[tagKey(a)] ||= next[a.container_id];
+      delete next[a.container_id];
+    }
+    saveTags(next);
+  }, [apps, activeServer]);
 
   // Container metrics history state (Feature #8)
   const [statsHistory, setStatsHistory] = useState<Record<string, { cpu: number; mem: number }[]>>({});
@@ -1451,7 +1470,7 @@ volumes:
 
   // Filter apps by tag (Feature #7)
   const standaloneApps = apps.filter(a => !a.stack_id);
-  const filteredApps = standaloneApps.filter(a => !tagFilter || appTags[a.container_id] === tagFilter);
+  const filteredApps = standaloneApps.filter(a => !tagFilter || appTags[tagKey(a)] === tagFilter);
 
   // Template gallery search (name, description, category)
   const templateNeedle = searchQuery.trim().toLowerCase();
@@ -1862,12 +1881,8 @@ volumes:
                           );
                         })()}
                         <select
-                          value={appTags[app.container_id] || ''}
-                          onChange={e => {
-                            const next = { ...appTags, [app.container_id]: e.target.value };
-                            setAppTags(next);
-                            localStorage.setItem('dp-app-tags', JSON.stringify(next));
-                          }}
+                          value={appTags[tagKey(app)] || ''}
+                          onChange={e => saveTags({ ...appTags, [tagKey(app)]: e.target.value })}
                           onClick={e => e.stopPropagation()}
                           className="px-1 py-0.5 bg-dark-700 text-dark-200 rounded text-[10px] border-0 cursor-pointer"
                         >

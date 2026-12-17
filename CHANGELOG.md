@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - A node or python site brought in by the control-panel import could not be deleted: it has no web server config, so the agent answered `No config found` and the site stayed listed with its files. Deleting it now removes it. Sites already stuck this way can be deleted after the update.
 - A site deletion that failed had already destroyed the site's database containers and its firewall rule. They are now removed only after the site itself is.
+- The tag chosen for an app on the Apps page (production, staging, …) was lost when the app was recreated, for example by **Version**, **Update** or an env change. It now stays with the app's name, and tags already saved are kept.
 - The import no longer says to set an app's port and start command in the site's settings. There is no such control for an imported site.
 
 ## [2.267.0]
