@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Creating a database on an external MySQL server that enforces a password policy (`validate_password`, on by default in Oracle's MySQL packages) failed with `ERROR 1819: Your password does not satisfy the current policy requirements`. Logins DockPanel creates or resets on an external server now get a password with upper- and lower-case letters, digits and special characters (#225).
 - The SonarQube template never started: its default JDBC URL pointed at a database that does not exist, so it restarted for ever. New deployments use the built-in database. On an existing one, open **Env**, remove `SONAR_JDBC_URL` and save.
 - An app whose local tag had moved to a newer image was listed with a bare `sha256:…` ID instead of its image name, so the update check failed for it.
 - Changing an app's image to a tag that does not exist answered "Operation failed" with a reference number; it now says why the pull failed. The running container is left as it was.
