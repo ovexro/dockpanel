@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- New n8n apps are deployed from `n8nio/n8n:2` instead of `:1`, a tag that had stopped receiving new images. Apps already deployed keep their tag; to move one, back up its data and use **Version** on the app.
+
 ### Fixed
 
 - A node or python site brought in by the control-panel import could not be deleted: it has no web server config, so the agent answered `No config found` and the site stayed listed with its files. Deleting it now removes it. Sites already stuck this way can be deleted after the update.

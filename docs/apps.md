@@ -45,7 +45,7 @@ A template starts one app container. Some apps also need a value from you, or a 
 |---|---|---|---|
 | Activepieces | `activepieces` | No-code workflow automation platform (Zapier alternative) | `activepieces/activepieces:latest` |
 | Huginn | `huginn` | System for building agents that perform automated tasks online (IFTTT alternative) | `ghcr.io/huginn/huginn:latest` |
-| n8n | `n8n` | Workflow automation tool with 200+ integrations | `n8nio/n8n:1` |
+| n8n | `n8n` | Workflow automation tool with 200+ integrations | `n8nio/n8n:2` |
 | Node-RED | `node-red` | Flow-based programming tool for wiring IoT, APIs, and online services | `nodered/node-red:5.0.6` |
 | Temporal Server | `temporal` | Durable execution platform for reliable microservices and workflows | `temporalio/auto-setup:1.29.3` |
 | Windmill | `windmill` | Developer platform for building internal tools, workflows, and scripts as code | `ghcr.io/windmill-labs/windmill:main` |

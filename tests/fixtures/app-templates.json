@@ -102,7 +102,7 @@
       "default_port": 5678,
       "env_vars": [],
       "id": "n8n",
-      "image": "n8nio/n8n:1",
+      "image": "n8nio/n8n:2",
       "name": "n8n",
       "volumes": [
         "/home/node/.n8n"

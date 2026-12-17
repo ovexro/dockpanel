@@ -1000,11 +1000,11 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "n8n",
         description: "Workflow automation tool with 200+ integrations",
         category: "Automation",
-        image: "n8nio/n8n:1",
+        image: "n8nio/n8n:2",
         default_port: 5678,
         container_port: "5678/tcp",
         // `N8N_BASIC_AUTH_USER` / `N8N_BASIC_AUTH_PASSWORD` used to live here. n8n
-        // REMOVED basic auth in 1.0 and this template pins `n8nio/n8n:1`, so both were
+        // REMOVED basic auth in 1.0 and this template pinned `n8nio/n8n:1`, so both were
         // inert — the deploy form offered an "Admin Password" field that protected
         // nothing and told the operator their instance was credentialed when it was
         // not. Ownership is established by creating the owner account on first visit.
