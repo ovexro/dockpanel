@@ -4001,6 +4001,49 @@ fn chown_root_owned_entries(
     Ok(changed)
 }
 
+/// Pull the image a new container is about to be created from.
+///
+/// The pull stream is the only place Docker says WHY it could not fetch an image: a
+/// rate limit, a tag that is gone, a refused login, a registry it cannot reach. A door
+/// that only logged that error went on to `create_container`, which answered "No such
+/// image", and that was all the operator was told. A failed pull is not fatal by
+/// itself: a copy already on this server is still deployable.
+pub(crate) async fn pull_for_create(
+    docker: &Docker,
+    image: &str,
+    credentials: Option<bollard::auth::DockerCredentials>,
+) -> Result<(), String> {
+    let mut pull_error: Option<String> = None;
+    tokio::time::timeout(PULL_TIMEOUT, async {
+        let mut pull = docker.create_image(
+            Some(CreateImageOptions {
+                from_image: image,
+                ..Default::default()
+            }),
+            None,
+            credentials,
+        );
+        while let Some(result) = pull.next().await {
+            if let Err(e) = result {
+                tracing::warn!("Image pull warning for {image}: {e}");
+                pull_error = Some(e.to_string());
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("Image pull timed out for {image}"))?;
+
+    match pull_error {
+        Some(e) if docker.inspect_image(image).await.is_err() => {
+            Err(format!("{IMAGE_PULL_FAILED} '{image}': {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Longest a deploy waits for one image before it gives up.
+const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Deploy an app from a template: pull image, create container, start it.
 pub async fn deploy_app(
     template_id: &str,
@@ -4036,25 +4079,7 @@ pub async fn deploy_app(
     let docker =
         Docker::connect_with_local_defaults().map_err(|e| format!("Docker connect failed: {e}"))?;
 
-    // Pull image (with timeout to prevent hanging on Docker daemon issues)
-    let pull_result = tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        let mut pull = docker.create_image(
-            Some(CreateImageOptions {
-                from_image: template.image,
-                ..Default::default()
-            }),
-            None,
-            registry_credentials_for(template.image),
-        );
-        while let Some(result) = pull.next().await {
-            if let Err(e) = result {
-                tracing::warn!("Image pull warning: {e}");
-            }
-        }
-    }).await;
-    if pull_result.is_err() {
-        return Err(format!("Image pull timed out for {}", template.image));
-    }
+    pull_for_create(&docker, template.image, registry_credentials_for(template.image)).await?;
 
     let container_name = format!("{CONTAINER_NAME_PREFIX}{name}");
 
@@ -7498,6 +7523,57 @@ mod tests {
                 "'{id}' has a catalogue command that a recreate cannot recover"
             );
         }
+    }
+
+    /// A Docker daemon that fails every pull, and holds the image or not.
+    async fn daemon_that_cannot_pull(has_image: bool) -> Docker {
+        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+        let app = Router::new()
+            .route(
+                "/images/create",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "message": "toomanyrequests: rate limit" })),
+                    )
+                }),
+            )
+            .route(
+                "/images/{*rest}",
+                get(move || async move {
+                    if has_image {
+                        (StatusCode::OK, Json(serde_json::json!({ "Id": "sha256:local" })))
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({ "message": "No such image" })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_pull_says_why_instead_of_no_such_image() {
+        let docker = daemon_that_cannot_pull(false).await;
+        let err = pull_for_create(&docker, "lscr.io/linuxserver/x:1", None)
+            .await
+            .expect_err("nothing to deploy from");
+        assert!(err.starts_with(IMAGE_PULL_FAILED), "{err}");
+        assert!(err.contains("lscr.io/linuxserver/x:1"), "{err}");
+        assert!(err.contains("toomanyrequests"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_pull_still_deploys_from_a_local_copy() {
+        let docker = daemon_that_cannot_pull(true).await;
+        pull_for_create(&docker, "lscr.io/linuxserver/x:1", None)
+            .await
+            .expect("the image is already here");
     }
 
     /// ⚠ The template id here is deliberately one that does NOT exist, and that is

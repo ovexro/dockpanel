@@ -101,10 +101,14 @@ async fn create(
     )
         .await
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
+            // A 500 reaches the operator as a bare reference number; a failed pull
+            // names its own cause, so it goes through as a refusal.
+            let status = if e.starts_with(crate::services::docker_apps::IMAGE_PULL_FAILED) {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({ "error": e })))
         })?;
 
     Ok(Json(serde_json::json!({

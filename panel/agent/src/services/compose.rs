@@ -30,7 +30,6 @@
 use bollard::container::{
     Config, CreateContainerOptions, LogOutput, LogsOptions, NetworkingConfig, StartContainerOptions,
 };
-use bollard::image::CreateImageOptions;
 use bollard::models::EndpointSettings;
 use bollard::network::CreateNetworkOptions;
 use bollard::Docker;
@@ -816,31 +815,12 @@ async fn deploy_service(
     stack_id: Option<&str>,
     network: &str,
 ) -> Result<String, DeployFailure> {
-    // Pull image (with timeout to prevent hanging on Docker daemon issues)
-    let mut pull_error: Option<String> = None;
-    let pull_result = tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        let mut pull = docker.create_image(
-            Some(CreateImageOptions {
-                from_image: svc.image.as_str(),
-                ..Default::default()
-            }),
-            None,
-            super::docker_apps::registry_credentials_for(&svc.image),
-        );
-        while let Some(result) = pull.next().await {
-            if let Err(e) = result {
-                // Keep the first pull error: `create_container` will fail with
-                // "No such image", which points at the wrong thing.
-                tracing::warn!("Image pull warning for {}: {e}", svc.image);
-                if pull_error.is_none() {
-                    pull_error = Some(e.to_string());
-                }
-            }
-        }
-    }).await;
-    if pull_result.is_err() {
-        return Err(format!("Image pull timed out for {}", svc.image).into());
-    }
+    super::docker_apps::pull_for_create(
+        docker,
+        &svc.image,
+        super::docker_apps::registry_credentials_for(&svc.image),
+    )
+    .await?;
 
     // Build env vars
     let env_list: Vec<String> = svc
@@ -1030,13 +1010,7 @@ async fn deploy_service(
     )
     .await
     .map_err(|_| DeployFailure::from(format!("Create container timed out for {}", svc.name)))?
-    .map_err(|e| {
-        let hint = pull_error
-            .as_ref()
-            .map(|p| format!(" (image pull reported: {p})"))
-            .unwrap_or_default();
-        DeployFailure::from(format!("Failed to create container {}: {e}{hint}", svc.name))
-    })?;
+    .map_err(|e| DeployFailure::from(format!("Failed to create container {}: {e}", svc.name)))?;
 
     tokio::time::timeout(
         std::time::Duration::from_secs(30),

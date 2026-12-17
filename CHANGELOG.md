@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - The SonarQube template never started: its default JDBC URL pointed at a database that does not exist, so it restarted for ever. New deployments use the built-in database. On an existing one, open **Env**, remove `SONAR_JDBC_URL` and save.
 - An app whose local tag had moved to a newer image was listed with a bare `sha256:…` ID instead of its image name, so the update check failed for it.
 - Changing an app's image to a tag that does not exist answered "Operation failed" with a reference number; it now says why the pull failed. The running container is left as it was.
+- When an image could not be pulled, deploying a template, a Compose service or a database reported only `No such image` (or a reference number for a database). The message now gives the reason Docker returned, such as a rate limit or a missing tag.
 
 ## [2.266.1]
 

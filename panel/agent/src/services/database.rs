@@ -90,21 +90,7 @@ pub async fn create_database(
     };
 
     // Pull image if needed
-    use bollard::image::CreateImageOptions;
-    use tokio_stream::StreamExt;
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image,
-            ..Default::default()
-        }),
-        None,
-        None,
-    );
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            tracing::warn!("Image pull warning: {e}");
-        }
-    }
+    super::docker_apps::pull_for_create(&docker, image, None).await?;
 
     let container_name = format!("dockpanel-db-{name}");
 

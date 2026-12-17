@@ -28,11 +28,9 @@ use bollard::container::{
     Config, CreateContainerOptions, NetworkingConfig, RemoveContainerOptions,
     RestartContainerOptions, StartContainerOptions, StopContainerOptions,
 };
-use bollard::image::CreateImageOptions;
 use bollard::models::EndpointSettings;
 use bollard::network::CreateNetworkOptions;
 use std::collections::HashMap;
-use tokio_stream::StreamExt;
 
 /// What a template's sidecar is and how the main container finds it.
 pub struct SidecarDef {
@@ -112,28 +110,7 @@ pub async fn deploy(
             .map_err(|e| format!("Failed to create app network {network}: {e}"))?;
     }
 
-    let pull_result = tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        let mut pull = docker.create_image(
-            Some(CreateImageOptions {
-                from_image: sidecar.image,
-                ..Default::default()
-            }),
-            None,
-            None,
-        );
-        while let Some(result) = pull.next().await {
-            if let Err(e) = result {
-                tracing::warn!("Sidecar image pull warning: {e}");
-            }
-        }
-    })
-    .await;
-    if pull_result.is_err() {
-        return Err(format!(
-            "Sidecar image pull timed out for {}",
-            sidecar.image
-        ));
-    }
+    super::docker_apps::pull_for_create(&docker, sidecar.image, None).await?;
 
     let mut endpoints = HashMap::new();
     endpoints.insert(
