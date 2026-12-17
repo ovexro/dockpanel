@@ -222,72 +222,59 @@ pub async fn get_firewall_status() -> Result<FirewallStatus, String> {
         .map(|l| l.trim_start_matches("Default:").trim().to_string())
         .unwrap_or_default();
 
-    // Parse rules — they appear after the "---" separator line
-    let mut rules = Vec::new();
-    let mut in_rules = false;
-    let mut rule_num: usize = 0;
-
-    for line in stdout.lines() {
-        if line.starts_with("--") {
-            in_rules = true;
-            continue;
-        }
-        if !in_rules {
-            continue;
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Skip "(v6)" duplicate lines — IPv6 rules
-        if trimmed.contains("(v6)") {
-            continue;
-        }
-
-        rule_num += 1;
-
-        // Typical line formats:
-        //   22/tcp                     ALLOW IN    Anywhere
-        //   80/tcp                     ALLOW IN    192.168.1.0/24
-        //   443                        DENY IN     Anywhere
-        // Split on whitespace and parse
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let to = parts[0].to_string();
-            // Action is typically "ALLOW" or "DENY", possibly followed by "IN"/"OUT"
-            let action = if parts.len() >= 3 && (parts[2] == "IN" || parts[2] == "OUT") {
-                format!("{} {}", parts[1], parts[2])
-            } else {
-                parts[1].to_string()
-            };
-            // From is the last part(s)
-            let from_idx = if parts.len() >= 3 && (parts[2] == "IN" || parts[2] == "OUT") {
-                3
-            } else {
-                2
-            };
-            let from = if from_idx < parts.len() {
-                parts[from_idx..].join(" ")
-            } else {
-                "Anywhere".to_string()
-            };
-
-            rules.push(FirewallRule {
-                number: rule_num,
-                to,
-                action,
-                from,
-            });
-        }
-    }
+    let rules = parse_ufw_rules(&stdout);
 
     Ok(FirewallStatus {
         active,
         default_policy,
         rules,
     })
+}
+
+/// The rules listed by `ufw status verbose`, numbered as `ufw delete <n>` counts
+/// them. That count includes the IPv6 rows, so none may be skipped: a rule with an
+/// IPv6 source is listed after the `(v6)` twins of the "Anywhere" rules, and
+/// skipping those handed it the number of one of them.
+fn parse_ufw_rules(stdout: &str) -> Vec<FirewallRule> {
+    let mut rules = Vec::new();
+
+    // Rules appear after the "---" separator line.
+    for line in stdout.lines().skip_while(|l| !l.starts_with("--")).skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let number = rules.len() + 1;
+
+        //   22/tcp                     ALLOW IN    Anywhere
+        //   80/tcp (v6)                DENY IN     Anywhere (v6)
+        //   Nginx Full                 ALLOW IN    192.168.1.0/24
+        let at = parts
+            .iter()
+            .position(|p| matches!(*p, "ALLOW" | "DENY" | "REJECT" | "LIMIT"));
+        let (to, action, from) = match at {
+            Some(at) => {
+                // The IPv6 marker stays on `from` only, so `to` reads the same for
+                // both halves of a rule and removing a port finds the two.
+                let to: Vec<&str> = parts[..at].iter().copied().filter(|p| *p != "(v6)").collect();
+                let direction = parts
+                    .get(at + 1)
+                    .filter(|p| matches!(**p, "IN" | "OUT" | "FWD"));
+                let action = match direction {
+                    Some(d) => format!("{} {d}", parts[at]),
+                    None => parts[at].to_string(),
+                };
+                let from = parts[at + 1 + usize::from(direction.is_some())..].join(" ");
+                (to.join(" "), action, from)
+            }
+            // A line in a shape not known here still holds its number.
+            None => (parts.join(" "), String::new(), String::new()),
+        };
+
+        rules.push(FirewallRule { number, to, action, from });
+    }
+
+    rules
 }
 
 /// Add a firewall rule via `ufw`.
@@ -1321,5 +1308,61 @@ Mar 18 12:00:02 host sshd[2]: message repeated 2 times: [ Failed password for ro
         );
         assert_eq!(parse_fail2ban_jail_banned("Currently banned:\t1\n"), None);
         assert_eq!(parse_fail2ban_jail_banned(""), None);
+    }
+
+    // ── ufw rule list ────────────────────────────────────────────────────
+
+    /// The layout `ufw status verbose` prints: all IPv4 rows, then all IPv6 rows.
+    const UFW_STATUS: &str = "Status: active\n\
+Logging: on (low)\n\
+Default: deny (incoming), allow (outgoing), deny (routed)\n\
+New profiles: skip\n\
+\n\
+To                         Action      From\n\
+--                         ------      ----\n\
+22/tcp                     ALLOW IN    Anywhere                  \n\
+5000/tcp                   DENY IN     Anywhere                  \n\
+22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\
+5000/tcp (v6)              DENY IN     Anywhere (v6)             \n\
+8080/tcp                   DENY IN     2001:db8::1               \n";
+
+    #[test]
+    fn ufw_rules_keep_the_number_ufw_deletes_them_by() {
+        let rules = parse_ufw_rules(UFW_STATUS);
+        let row = |n: usize| {
+            let r = &rules[n - 1];
+            assert_eq!(r.number, n);
+            (r.to.as_str(), r.action.as_str(), r.from.as_str())
+        };
+        assert_eq!(rules.len(), 5);
+        assert_eq!(row(3), ("22/tcp", "ALLOW IN", "Anywhere (v6)"));
+        assert_eq!(row(4), ("5000/tcp", "DENY IN", "Anywhere (v6)"));
+        // Numbered 3 while the (v6) rows were skipped: deleting it removed SSH.
+        assert_eq!(row(5), ("8080/tcp", "DENY IN", "2001:db8::1"));
+    }
+
+    #[test]
+    fn ufw_rules_read_named_targets_and_unfamiliar_lines() {
+        let rules = parse_ufw_rules(
+            "--                         ------      ----\n\
+Nginx Full (v6)            ALLOW IN    Anywhere (v6)\n\
+80/tcp on eth0             LIMIT       10.0.0.0/8\n\
+something else\n\
+443/tcp                    REJECT OUT  Anywhere\n",
+        );
+        let got: Vec<_> = rules
+            .iter()
+            .map(|r| (r.number, r.to.as_str(), r.action.as_str(), r.from.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "Nginx Full", "ALLOW IN", "Anywhere (v6)"),
+                (2, "80/tcp on eth0", "LIMIT", "10.0.0.0/8"),
+                (3, "something else", "", ""),
+                (4, "443/tcp", "REJECT OUT", "Anywhere"),
+            ]
+        );
+        assert!(parse_ufw_rules("Status: inactive\n").is_empty());
     }
 }

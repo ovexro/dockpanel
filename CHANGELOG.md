@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - The control-panel import copied no files, and staging could not copy a site, on a server without `rsync`, which a Debian 13 cloud image does not have. The installer now installs it, and `update.sh` adds it to existing installs.
 - Deleting a site with an app or proxy port left the firewall rule that blocked the port behind: the panel looked for the wrong field in the firewall's answer. The rule is now removed.
+- **UFW:** deleting a rule with an IPv6 source address could remove a different rule, including the IPv6 rule that lets SSH in. The firewall list left the `(v6)` rows out and numbered the rest without them. It now shows every rule under the number `ufw` uses, so the IPv6 half of a rule appears as its own row, and deleting a site or changing its port removes both halves.
 - A Python site could not make a virtual environment on Debian or Ubuntu: `python3-venv` was not installed. The installer and `update.sh` now install it.
 
 ## [2.267.1]

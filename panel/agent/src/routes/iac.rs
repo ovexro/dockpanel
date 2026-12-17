@@ -130,6 +130,8 @@ async fn export() -> Result<Json<ServerExport>, (StatusCode, Json<serde_json::Va
             rules: fw
                 .rules
                 .into_iter()
+                // The IPv6 half of a rule would only repeat the same line.
+                .filter(|r| !r.from.ends_with("(v6)"))
                 .map(|r| FirewallRuleExport {
                     to: r.to,
                     action: r.action,
