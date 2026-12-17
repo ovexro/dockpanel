@@ -190,6 +190,15 @@ hasf "$XS" 'if in_preamble && bare == PG17_TIMEOUT_LINE' || hasf "$XS" 'in_pream
 hasf "$ES" 'let repointed = host != current.host || port != current.port;' \
   && ok "a stored admin password does not follow a new host" || bad "a host change keeps the stored admin password"
 
+echo "── 10. password policy ──"
+DBP=$(code "$B/routes/databases.rs")
+if hasf "$DBP" 'let password = external_db_password();' && hasf "$DBP" 'if info.is_external() {
+        external_db_password()'; then
+  ok "provisioned and reset external passwords meet MySQL validate_password (ERROR 1819)"
+else
+  bad "an external login gets a bare hex password (fails validate_password MEDIUM)"
+fi
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

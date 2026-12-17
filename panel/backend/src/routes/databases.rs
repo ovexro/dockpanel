@@ -516,7 +516,7 @@ async fn create_external(
             let admin = admin_payload(state, eds_id)
                 .await?
                 .ok_or_else(|| err(StatusCode::BAD_REQUEST, "This server has no admin login"))?;
-            let password = uuid::Uuid::new_v4().to_string().replace('-', "");
+            let password = external_db_password();
             let agent_body = serde_json::json!({
                 "target": target,
                 "admin": admin,
@@ -630,6 +630,20 @@ async fn create_external(
             external_host: Some(host),
         }),
     ))
+}
+
+/// A password for a login DockPanel creates or resets on an external server.
+///
+/// MySQL servers from Oracle's packages (and many managed services) run
+/// `validate_password` at MEDIUM: at least one upper-case letter, lower-case
+/// letter, digit and special character. A bare 32-hex uuid has no upper case
+/// and no special character, so `CREATE USER` failed with ERROR 1819. The
+/// random part is the same 122-bit uuid; the fixed letters only guarantee each
+/// class, two of each special. `-` and `_` are URL-safe, so the connection
+/// string the credentials panel shows stays valid without escaping.
+pub(crate) fn external_db_password() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("Dp{}-{}_7x", &hex[..16], hex[16..].to_ascii_uppercase())
 }
 
 /// Run an external admin call together with the panel write that records its
@@ -1652,7 +1666,13 @@ pub async fn reset_password(
     let agent = crate::helpers::agent_for_site_server(&state, info.owner_server_id, &name).await?;
 
     // Generate a new random password (same pattern as create())
-    let new_password = uuid::Uuid::new_v4().to_string().replace('-', "");
+    // An external server may enforce a password policy (MySQL's
+    // `validate_password`); a container one keeps its old shape.
+    let new_password = if info.is_external() {
+        external_db_password()
+    } else {
+        uuid::Uuid::new_v4().to_string().replace('-', "")
+    };
 
     // Reset password in the actual database container via the agent
     // An external database changes its own login's password on its server
@@ -1969,6 +1989,21 @@ pub async fn import(
 #[cfg(test)]
 mod tests {
     use super::is_reserved_db_name;
+
+    #[test]
+    fn external_passwords_meet_a_medium_password_policy() {
+        for _ in 0..200 {
+            let p = super::external_db_password();
+            assert!(p.len() >= 8 && p.len() <= 128);
+            assert!(p.chars().any(|c| c.is_ascii_uppercase()), "{p}");
+            assert!(p.chars().any(|c| c.is_ascii_lowercase()), "{p}");
+            assert!(p.chars().any(|c| c.is_ascii_digit()), "{p}");
+            assert!(p.chars().filter(|c| !c.is_ascii_alphanumeric()).count() >= 1, "{p}");
+            // URL-safe: shown inside connection strings unescaped.
+            assert!(p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{p}");
+        }
+        assert_ne!(super::external_db_password(), super::external_db_password());
+    }
 
     #[test]
     fn reserved_db_names_rejected_case_insensitive() {
