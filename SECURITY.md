@@ -83,7 +83,7 @@ DockPanel is designed with defense in depth. Key security properties include:
 
 ## Verifying release signatures
 
-Every release asset since v2.7.10 ships with a `.sig` and `.pem` next to it, plus a `dockpanel-{agent,api,cli}.spdx.json` SBOM (also signed). To verify a downloaded binary:
+Every release asset since v2.7.10 ships with a `.sig` and `.pem` next to it, plus a `dockpanel-{agent,api,cli,mcp}.spdx.json` SBOM (also signed). To verify a downloaded binary:
 
 ```bash
 cosign verify-blob \

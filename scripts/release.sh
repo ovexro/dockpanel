@@ -77,14 +77,10 @@ tar czf "$DIST/dockpanel-frontend.tar.gz" -C panel/frontend dist/
 
 # ─── Generate SBOMs (SPDX JSON) ───
 echo -e "${YELLOW}Generating SBOMs...${NC}"
-if ! command -v cargo-sbom >/dev/null 2>&1; then
-  echo "  Installing cargo-sbom..."
-  cargo install cargo-sbom --locked --version ^0.10 >/dev/null
-fi
-cargo sbom --project-directory panel/agent   --output-format spdx_json_2_3 > "$DIST/dockpanel-agent.spdx.json"
-cargo sbom --project-directory panel/backend --output-format spdx_json_2_3 > "$DIST/dockpanel-api.spdx.json"
-cargo sbom --project-directory panel/cli     --output-format spdx_json_2_3 > "$DIST/dockpanel-cli.spdx.json"
-cargo sbom --project-directory panel/mcp     --output-format spdx_json_2_3 > "$DIST/dockpanel-mcp.spdx.json"
+python3 scripts/sbom.py panel/agent dockpanel-agent > "$DIST/dockpanel-agent.spdx.json"
+python3 scripts/sbom.py panel/backend dockpanel-api > "$DIST/dockpanel-api.spdx.json"
+python3 scripts/sbom.py panel/cli dockpanel-cli > "$DIST/dockpanel-cli.spdx.json"
+python3 scripts/sbom.py panel/mcp dockpanel-mcp > "$DIST/dockpanel-mcp.spdx.json"
 
 # ─── Generate checksums ───
 echo -e "${YELLOW}Generating checksums...${NC}"

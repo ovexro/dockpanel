@@ -103,6 +103,13 @@ jobs:
       - name: Build MCP
         run: cargo build --release --manifest-path panel/mcp/Cargo.toml
 
+      # The release generates these; run it here so a break shows before a tag.
+      - name: Generate SBOMs
+        run: |
+          for d in agent backend cli mcp; do
+            python3 scripts/sbom.py panel/$d dockpanel-$d > /dev/null
+          done
+
       - name: Report binary sizes
         run: |
           echo "| Binary | Size |" >> $GITHUB_STEP_SUMMARY

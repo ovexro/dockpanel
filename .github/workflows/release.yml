@@ -180,17 +180,14 @@ jobs:
           echo "Linkage check:"
           file release/dockpanel-agent-linux-${{ matrix.arch }}
 
-      - name: Install cargo-sbom
-        if: matrix.arch == 'amd64'
-        run: cargo install cargo-sbom --locked --version ^0.10 --force
-
+      # Our own script, not a third-party tool: this job's output gets signed.
       - name: Generate SBOMs (SPDX JSON)
         if: matrix.arch == 'amd64'
         run: |
-          cargo sbom --project-directory panel/agent   --output-format spdx_json_2_3 > release/dockpanel-agent.spdx.json
-          cargo sbom --project-directory panel/backend --output-format spdx_json_2_3 > release/dockpanel-api.spdx.json
-          cargo sbom --project-directory panel/cli     --output-format spdx_json_2_3 > release/dockpanel-cli.spdx.json
-          cargo sbom --project-directory panel/mcp     --output-format spdx_json_2_3 > release/dockpanel-mcp.spdx.json
+          python3 scripts/sbom.py panel/agent dockpanel-agent > release/dockpanel-agent.spdx.json
+          python3 scripts/sbom.py panel/backend dockpanel-api > release/dockpanel-api.spdx.json
+          python3 scripts/sbom.py panel/cli dockpanel-cli > release/dockpanel-cli.spdx.json
+          python3 scripts/sbom.py panel/mcp dockpanel-mcp > release/dockpanel-mcp.spdx.json
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
