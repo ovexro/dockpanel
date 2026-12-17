@@ -7527,30 +7527,21 @@ mod tests {
 
     /// A Docker daemon that fails every pull, and holds the image or not.
     async fn daemon_that_cannot_pull(has_image: bool) -> Docker {
-        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
-        let app = Router::new()
-            .route(
-                "/images/create",
-                post(|| async {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "message": "toomanyrequests: rate limit" })),
-                    )
-                }),
-            )
-            .route(
-                "/images/{*rest}",
-                get(move || async move {
-                    if has_image {
-                        (StatusCode::OK, Json(serde_json::json!({ "Id": "sha256:local" })))
-                    } else {
-                        (
-                            StatusCode::NOT_FOUND,
-                            Json(serde_json::json!({ "message": "No such image" })),
-                        )
-                    }
-                }),
-            );
+        use axum::{http::{StatusCode, Uri}, Json, Router};
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            let (status, body) = match uri.path() {
+                "/images/create" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "message": "toomanyrequests: rate limit" }),
+                ),
+                _ if has_image => (StatusCode::OK, serde_json::json!({ "Id": "sha256:local" })),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "message": "No such image" }),
+                ),
+            };
+            (status, Json(body))
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
