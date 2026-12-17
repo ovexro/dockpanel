@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.267.0]
+
 ### Added — change the version of a deployed app from the Apps page
 
 - **Version** on a deployed app changes the tag of its image (for example `n8nio/n8n:1` to `n8nio/n8n:2`) and recreates the container with the same settings and data. Until now this was reachable only through the API, and **Update** only pulls the same tag again. Only the tag is editable. Back up the app's data first: a new major version may convert it so the old one cannot read it (#229).
