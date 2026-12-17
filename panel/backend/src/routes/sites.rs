@@ -2131,7 +2131,47 @@ pub async fn remove(
         ),
     }
 
-    // Remove database containers before CASCADE deletes the records.
+    // Flush Redis DB for this site if Redis cache was enabled
+    if site.redis_cache {
+        agent.post(
+            &format!("/nginx/sites/{}/redis/purge", site.domain),
+            Some(serde_json::json!({ "redis_db": site.redis_db })),
+        ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
+    }
+
+    // Tear down the SFTP account (if any) BEFORE the site directory itself is
+    // removed below — detaching the bind mount and reverting ownership on a
+    // directory that is about to be deleted anyway is redundant work, but it
+    // keeps `deprovision`'s contract simple (it always leaves the box in a
+    // fully-reverted state) rather than growing a delete-vs-disable branch.
+    if site.sftp_enabled
+        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
+    {
+        let last_sftp_site: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
+        if let Err(e) = agent.post(
+            &format!("/sftp/sites/{}/disable", site.domain),
+            Some(serde_json::json!({
+                "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0,
+            })),
+        ).await {
+            tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
+        }
+    }
+
+    // Remove nginx config + SSL + PHP pool + site files + logs
+    let agent_path = format!("/nginx/sites/{}", site.domain);
+    agent.delete(&agent_path).await
+        .map_err(|e| agent_error("Site removal", e))?;
+
+    // Remove database containers before CASCADE deletes the records, and only
+    // once the agent has removed the site: a removal that fails must not leave a
+    // site that is still listed without its databases.
     //
     // The NAME is selected alongside the container id, and rows without a
     // container are carried too: a dump directory is keyed by the database name
@@ -2176,44 +2216,6 @@ pub async fn remove(
             }
         }
     }
-
-    // Flush Redis DB for this site if Redis cache was enabled
-    if site.redis_cache {
-        agent.post(
-            &format!("/nginx/sites/{}/redis/purge", site.domain),
-            Some(serde_json::json!({ "redis_db": site.redis_db })),
-        ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
-    }
-
-    // Tear down the SFTP account (if any) BEFORE the site directory itself is
-    // removed below — detaching the bind mount and reverting ownership on a
-    // directory that is about to be deleted anyway is redundant work, but it
-    // keeps `deprovision`'s contract simple (it always leaves the box in a
-    // fully-reverted state) rather than growing a delete-vs-disable branch.
-    if site.sftp_enabled
-        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
-    {
-        let last_sftp_site: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
-        )
-        .bind(id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
-        if let Err(e) = agent.post(
-            &format!("/sftp/sites/{}/disable", site.domain),
-            Some(serde_json::json!({
-                "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0,
-            })),
-        ).await {
-            tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
-        }
-    }
-
-    // Remove nginx config + SSL + PHP pool + site files + logs
-    let agent_path = format!("/nginx/sites/{}", site.domain);
-    agent.delete(&agent_path).await
-        .map_err(|e| agent_error("Site removal", e))?;
 
     // Remove cron entries from system crontab before CASCADE deletes DB records
     let crons: Vec<(Uuid,)> = sqlx::query_as(

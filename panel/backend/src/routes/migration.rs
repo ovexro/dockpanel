@@ -767,7 +767,8 @@ pub async fn import(
             } else if runtime != "static" {
                 needs_config = Some(format!(
                     "{runtime} sites need a port and start command, which can't be \
-                     detected from the backup — set them from the site's Settings after import"
+                     detected from the backup. The files are in /var/www/{domain}, but \
+                     the site is not served, and they cannot be set on an imported site yet"
                 ));
             }
 

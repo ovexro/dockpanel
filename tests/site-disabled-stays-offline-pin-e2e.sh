@@ -390,13 +390,37 @@ else
 fi
 
 # G5 — the state the issue left a site in, parked and nothing in service, was
-# refused with 404, so the broken site could not be removed from the panel.
-if [ -z "$NGX_RT_S" ]; then
-  bad "G5 SKIPPED: $NGX_RT did not yield source"
-elif has "$(fn_body 'async fn delete_site' "$NGX_RT_S")" '!in_service && !std::path::Path::new\(&parked\)\.exists\(\)'; then
-  ok "G5 a site with only a parked body can still be deleted"
+# refused with 404, so the broken site could not be removed from the panel. An
+# imported node or python site had the same fate with no vhost at all.
+DEL_BODY=""
+[ -n "$NGX_RT_S" ] && DEL_BODY=$(fn_body 'async fn delete_site' "$NGX_RT_S")
+if [ -z "$DEL_BODY" ]; then
+  bad "G5-G6 SKIPPED: $NGX_RT did not yield delete_site"
 else
-  bad "G5 delete_site refuses a site that has a parked body and nothing in service"
+  if has "$DEL_BODY" '!std::path::Path::new\(&parked\)\.exists\(\)' \
+    && has "$DEL_BODY" '!std::path::Path::new\(&site_dir\)\.exists\(\)'; then
+    ok "G5 a site with only a parked body, or only files, can still be deleted"
+  else
+    bad "G5 delete_site refuses a site that has a parked body or files and nothing in service"
+  fi
+
+  if has "$DEL_BODY" 'StatusCode::NOT_FOUND'; then
+    bad "G6 delete_site answers 404 again — a site row with nothing on disk cannot be removed"
+  else
+    ok "G6 a site with nothing on disk is not an error, so its row can be dropped"
+  fi
+fi
+
+# G7 — the database containers and the firewall rule went first, so a removal the
+# agent refused left a listed site whose databases were already destroyed.
+SITES_RM=$(fn_body 'pub async fn remove[(]' "$(code panel/backend/src/routes/sites.rs)")
+if [ -z "$SITES_RM" ]; then
+  bad "G7 SKIPPED: could not bound sites::remove"
+elif before "$SITES_RM" 'agent_error\("Site removal"' '/databases/\{container_id\}' \
+  && before "$SITES_RM" 'agent_error\("Site removal"' '/security/firewall/rules/'; then
+  ok "G7 databases and the firewall rule are removed only after the site is"
+else
+  bad "G7 sites::remove destroys databases or the firewall rule before the removal can still fail"
 fi
 
 echo

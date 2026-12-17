@@ -512,17 +512,22 @@ async fn delete_site(
     let config_path = format!("{}/{domain}.conf", services::nginx::sites_dir());
 
     // A site can have a parked body and nothing in service (#227: it was written
-    // into one an earlier delete had left). It still has to be deletable.
+    // into one an earlier delete had left), or files and no vhost at all (an
+    // imported node or python site). Both still have to be deletable.
     let in_service = std::path::Path::new(&config_path).exists();
     let (_, parked) = services::nginx::vhost_paths(&domain);
-    if !in_service && !std::path::Path::new(&parked).exists() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(NginxResponse {
-                success: false,
-                message: format!("No config found for {domain}"),
-            }),
-        ));
+    let site_dir = format!("/var/www/{domain}");
+    if !in_service
+        && !std::path::Path::new(&parked).exists()
+        && !std::path::Path::new(&site_dir).exists()
+    {
+        // Not an error: a site row can outlive everything on disk, and the panel
+        // must still be able to drop it. Nothing is touched, so a mistyped name
+        // cannot take a certificate that belongs to something else.
+        return Ok(Json(NginxResponse {
+            success: false,
+            message: format!("Nothing to remove for {domain}"),
+        }));
     }
 
     if in_service && let Err(e) = std::fs::remove_file(&config_path) {
@@ -535,8 +540,9 @@ async fn delete_site(
         ));
     }
 
-    // Reload nginx
-    if let Err(e) = services::nginx::reload().await {
+    // Reload nginx. With nothing in service there is nothing to reload, and
+    // another site's broken config must not keep this one from being deleted.
+    if in_service && let Err(e) = services::nginx::reload().await {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(NginxResponse {
@@ -596,7 +602,6 @@ async fn delete_site(
     }
 
     // Site files
-    let site_dir = format!("/var/www/{domain}");
     if std::path::Path::new(&site_dir).exists() {
         if let Err(e) = std::fs::remove_dir_all(&site_dir) {
             tracing::warn!("Failed to remove site files for {domain}: {e}");
