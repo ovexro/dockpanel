@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.267.1]
+
 ### Changed
 
 - New n8n apps are deployed from `n8nio/n8n:2` instead of `:1`, a tag that had stopped receiving new images. Apps already deployed keep their tag; to move one, back up its data and use **Version** on the app.
