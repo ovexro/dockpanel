@@ -901,6 +901,7 @@ pub async fn atomic_deploy(
     script_as_root: bool,
     keep_releases: u32,
     shared_dirs: &[&str],
+    rust_build: Option<&super::rust_build::Build>,
 ) -> Result<DeployResult, String> {
     let start = Instant::now();
     let site_dir = format!("{WEBROOT}/{domain}");
@@ -937,7 +938,14 @@ pub async fn atomic_deploy(
         None => None,
     };
 
-    let staging = format!("{WEBROOT}/.{domain}.deploy-staging");
+    // Keep source private while building. Bind only the inner checkout into
+    // the transient unit; it never receives access to the release directory.
+    let private = rust_build.map(|_| super::rust_build::Staging::new(Path::new(WEBROOT)))
+        .transpose().map_err(|e| format!("Cannot prepare private staging: {e}"))?;
+    let staging = match &private {
+        Some(dir) => dir.source(),
+        None => format!("{WEBROOT}/.{domain}.deploy-staging"),
+    };
     let _ = std::fs::remove_dir_all(&staging);
 
     let mut cmd = safe_command("git");
@@ -992,11 +1000,29 @@ pub async fn atomic_deploy(
 
     output_buf.push_str(&format!("==> Commit: {}\n", commit_hash.as_deref().unwrap_or("unknown")));
 
+    if let Some(build) = rust_build {
+        match build.compile(Path::new(&staging)).await {
+            Ok(message) => output_buf.push_str(&format!("==> {message}\n")),
+            Err(error) => {
+                output_buf.push_str(&format!("==> {error}\nPrevious release unchanged.\n"));
+                return Ok(DeployResult {
+                    success: false,
+                    output: output_buf,
+                    commit_hash,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        if !super::nginx::is_site_live(domain) || super::app_process::owned_service_name(domain).is_none() {
+            return Err("Site no longer active; Rust release aborted".into());
+        }
+    }
+
     // Link shared paths into the release, then move it into place.
     // For managed app sites (node/python/rust), keep `.env` pointing at `/var/www/{domain}/.env`
     // so DockPanel's Env Editor, systemd `env_exec`, and `current/.env` all share one file.
     let use_site_root_env = shared_dirs.iter().any(|s| s.trim() == ".env")
-        && (crate::services::app_process::owned_service_name(domain).is_some()
+        && (rust_build.is_some() || crate::services::app_process::owned_service_name(domain).is_some()
             || Path::new(&format!("{site_dir}/.env")).is_file());
     let requested_shared_count = shared_dirs.len();
     let shared_dirs_owned: Vec<&str> = if use_site_root_env {

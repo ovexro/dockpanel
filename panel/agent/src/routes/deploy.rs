@@ -44,6 +44,7 @@ pub struct AtomicDeployRequest {
     pub key_path: Option<String>,
     pub keep_releases: Option<u32>,
     pub shared_dirs: Option<Vec<String>>,
+    pub(crate) rust_build: Option<crate::services::rust_build::Build>,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +202,27 @@ async fn keygen(
 async fn atomic_deploy(
     Json(body): Json<AtomicDeployRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
+    if body.rust_build.is_some() {
+        return Err(err(StatusCode::BAD_REQUEST, "Use the Rust build endpoint"));
+    }
+    deploy_atomic_inner(body).await
+}
+
+// A distinct endpoint prevents an older agent ignoring an unknown build field
+// and activating an uncompiled tree as an ordinary atomic Git deployment.
+async fn rust_deploy(
+    Json(mut body): Json<AtomicDeployRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if body.rust_build.is_none() || body.script_as_root
+        || body.deploy_script.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "Expected a Rust build without deploy scripts"));
+    }
+    body.shared_dirs = Some(vec!["storage".into(), ".env".into()]);
+    deploy_atomic_inner(body).await
+}
+
+async fn deploy_atomic_inner(body: AtomicDeployRequest) -> Result<Json<serde_json::Value>, ApiErr> {
     if !is_valid_domain(&body.domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
@@ -235,6 +257,11 @@ async fn atomic_deploy(
     tracing::info!("Atomic deploy {} from {} ({}) keep={}", body.domain, body.repo_url, body.branch, keep);
 
     let _site_guard = crate::site_lock::lock_site(&body.domain).await;
+    if body.rust_build.is_some() && (!crate::services::nginx::is_site_live(&body.domain)
+        || crate::services::app_process::owned_service_name(&body.domain).is_none())
+    {
+        return Err(err(StatusCode::CONFLICT, "Rust build requires an enabled site with a managed app"));
+    }
     let result = deploy::atomic_deploy(
         &body.domain,
         &body.repo_url,
@@ -244,6 +271,7 @@ async fn atomic_deploy(
         body.script_as_root,
         keep,
         &shared_refs,
+        body.rust_build.as_ref(),
     )
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
@@ -492,6 +520,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/deploy/run", post(run_deploy))
         .route("/deploy/atomic", post(atomic_deploy))
+        .route("/deploy/rust", post(rust_deploy))
         .route(
             "/deploy/upload/{domain}",
             post(upload_release).layer(DefaultBodyLimit::disable()),
