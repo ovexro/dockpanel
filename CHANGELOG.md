@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.271.0]
+
 ### Fixed — a service install's log no longer shows up half a minute late
 
 - Settings → Services showed "Provisioning..." for about 31 seconds after an install, update or uninstall had finished: nginx held the event stream back until it closed. Every event stream the panel sends (install logs, site provisioning, deploy logs, the notification stream) now carries `X-Accel-Buffering: no`, so nginx passes each event on as it is sent.
