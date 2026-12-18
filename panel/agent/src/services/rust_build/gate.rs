@@ -55,7 +55,7 @@ impl Gate {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(ticket.0, tx);
-        if !self.respond(json!({"confirm":step,"ticket":ticket.0})) {
+        if !self.respond(json!({"confirm":step,"ticket":ticket.0.to_string()})) {
             return Err("Build authorization disconnected".into());
         }
         let reply = tokio::time::timeout(Duration::from_secs(15), rx)
@@ -82,14 +82,14 @@ mod tests {
             gate.confirm("activate").await
         });
         let request = rx.await.unwrap();
-        let ticket = serde_json::from_value(request["ticket"].clone()).unwrap();
+        let ticket = Uuid::parse_str(request["ticket"].as_str().unwrap()).unwrap();
         let (tx, rx) = oneshot::channel();
         assert!(Gate::resume(ticket, tx));
         assert!(!Gate::resume(ticket, oneshot::channel().0));
         let next = rx.await.unwrap();
         assert_eq!(next["confirm"], "activate");
         assert_ne!(next["ticket"], request["ticket"]);
-        let ticket = serde_json::from_value(next["ticket"].clone()).unwrap();
+        let ticket = Uuid::parse_str(next["ticket"].as_str().unwrap()).unwrap();
         let (tx, rx) = oneshot::channel();
         drop(rx);
         assert!(Gate::resume(ticket, tx));

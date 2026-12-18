@@ -211,7 +211,7 @@ async fn atomic_deploy(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RustStep {
-    Resume { ticket: uuid::Uuid },
+    Resume { ticket: String },
     Prepare(Box<AtomicDeployRequest>),
 }
 
@@ -222,7 +222,7 @@ async fn rust_deploy(Json(step): Json<RustStep>) -> Result<Json<serde_json::Valu
     let (tx, rx) = tokio::sync::oneshot::channel();
     match step {
         RustStep::Resume { ticket } => {
-            if !Gate::resume(ticket, tx) {
+            if !uuid::Uuid::parse_str(&ticket).is_ok_and(|id| Gate::resume(id, tx)) {
                 return Err(err(StatusCode::CONFLICT, "Build authorization expired"));
             }
         }

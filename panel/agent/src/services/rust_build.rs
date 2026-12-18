@@ -391,7 +391,7 @@ mod tests {
                 assert_eq!(request["confirm"], step);
                 let (tx, next) = tokio::sync::oneshot::channel();
                 assert!(Gate::resume(
-                    serde_json::from_value(request["ticket"].clone()).unwrap(),
+                    Uuid::parse_str(request["ticket"].as_str().unwrap()).unwrap(),
                     tx
                 ));
                 rx = next;
