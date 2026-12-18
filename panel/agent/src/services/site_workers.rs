@@ -945,6 +945,12 @@ pub fn restart_deploy_workers(domain: &str) -> Result<usize, String> {
     restart_deploy_workers_in(domain, DeployLayout::Atomic)
 }
 
+fn worker_started(properties: &str) -> bool {
+    ["ActiveState=active", "SubState=running", "NRestarts=0"]
+        .iter()
+        .all(|expected| properties.lines().any(|line| line == *expected))
+}
+
 pub(super) fn restart_deploy_workers_in(domain: &str, layout: DeployLayout) -> Result<usize, String> {
     if !crate::services::nginx::is_site_live(domain) {
         tracing::info!("Skipping deploy worker restart for parked/disabled site {domain}");
@@ -958,8 +964,22 @@ pub(super) fn restart_deploy_workers_in(domain: &str, layout: DeployLayout) -> R
         return Ok(0);
     }
     set_working_dirs(domain, &units, layout)?;
+    // Submit one batch: workers can each take up to 300s to stop.
+    let mut args = vec!["restart"];
+    args.extend(units.iter().map(|u| u.unit.as_str()));
+    systemctl_sync(&args)?;
+
+    // Type=simple reports success before startup finishes. Also catch workers
+    // which already crashed and restarted while a slower peer was stopping.
+    std::thread::sleep(std::time::Duration::from_millis(500));
     for u in &units {
-        systemctl_sync(&["restart", &u.unit])?;
+        let state = safe_command_sync("systemctl")
+            .args(["show", "-p", "ActiveState,SubState,NRestarts", &u.unit])
+            .output()
+            .map_err(|e| format!("Cannot check worker {}: {e}", u.unit))?;
+        if !state.status.success() || !worker_started(&String::from_utf8_lossy(&state.stdout)) {
+            return Err(format!("Worker {} failed to stay running after restart", u.unit));
+        }
     }
     tracing::info!("Restarted {} deploy worker unit(s) for {domain}", units.len());
     Ok(units.len())
@@ -1099,6 +1119,14 @@ pub fn rename_all_workers(old: &str, new: &str, running: &[String]) -> Result<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_requires_a_running_worker_without_crash_restarts() {
+        assert!(worker_started("ActiveState=active\nSubState=running\nNRestarts=0\n"));
+        assert!(!worker_started("ActiveState=activating\nSubState=auto-restart\nNRestarts=0\n"));
+        assert!(!worker_started("ActiveState=active\nSubState=running\nNRestarts=1\n"));
+        assert!(!worker_started(""));
+    }
 
     fn sample_spec() -> WorkerSpec {
         WorkerSpec {

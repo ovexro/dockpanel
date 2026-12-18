@@ -162,6 +162,11 @@ pub(super) async fn preflight(
     authorize(&mut conn, config, domain, false).await
 }
 
+// Keep the activation transaction open for the app and batched workers, including
+// a possible rollback. Each worker batch permits a 300s graceful stop; allow for
+// app restarts, storage preparation and service manager overhead as well.
+const ACTIVATION_TIMEOUT_SECS: u64 = 1800;
+
 pub(super) async fn dispatch(
     db: &sqlx::PgPool,
     agent: &crate::services::agent::AgentHandle,
@@ -205,7 +210,11 @@ pub(super) async fn dispatch(
         let pending = agent.post_long(
             ROUTE,
             Some(serde_json::json!({"ticket":ticket})),
-            if activating { 120 } else { 1900 },
+            if activating {
+                ACTIVATION_TIMEOUT_SECS
+            } else {
+                1900
+            },
         );
         // Release the connection before starting a potentially long build.
         if !activating {

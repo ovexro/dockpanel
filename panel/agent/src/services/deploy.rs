@@ -743,6 +743,38 @@ fn next_release_id(releases: &PinnedDir) -> String {
     base
 }
 
+/// Keep a single storage directory even if the first Rust activation rolls back.
+/// A snapshot would lose writes by the restored flat app on the next attempt.
+fn adopt_flat_storage(site: &PinnedDir, shared: &PinnedDir) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let flat = site.entry("storage")?;
+    let target = shared.entry("storage")?;
+    let link = Path::new("shared/storage");
+    shared.child("storage", false)?;
+    match fs::symlink_metadata(&flat) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return symlink(link, flat),
+        Err(e) => return Err(e),
+        Ok(m) if m.is_symlink() && fs::read_link(&flat)? == link => return Ok(()),
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(std::io::Error::other("unexpected flat storage path")),
+    }
+
+    // Only remove the empty directory created by link_shared. Exchange the
+    // placeholder and live directory in one syscall so flat paths never vanish.
+    fs::remove_dir(&target)?;
+    symlink(link, &target)?;
+    if let Err(e) = renameat_with(CWD, &flat, CWD, &target, RenameFlags::EXCHANGE) {
+        if fs::read_link(&target).is_ok_and(|p| p == link) {
+            let _ = fs::remove_file(&target);
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Carry flat-site data into empty shared directories without following links.
 async fn seed_flat_storage(
     site: &PinnedDir,
@@ -1181,8 +1213,9 @@ pub async fn atomic_deploy(
 
     let prev_current = current_release_target(&site);
     if rust_build.is_some() {
-        if prev_current.is_none() {
-            seed_flat_storage(&site, &shared_root, shared_dirs).await?;
+        if prev_current.is_none() && shared_dirs.contains(&"storage") {
+            adopt_flat_storage(&site, &shared_root)
+                .map_err(|e| format!("Cannot adopt flat storage into shared storage: {e}"))?;
         }
         // A failed handoff must never make an unprepared release live.
         hand_tree_to_web_user(&shared_root.proc_path().to_string_lossy(), &site_dir).await?;
@@ -2373,6 +2406,39 @@ mod atomic_tree_tests {
     fn link(top: &Path, shared: &[&str]) -> Result<(), String> {
         let shared_dir = top.join("shared").to_string_lossy().to_string();
         link_shared(&pin(top.join("release")), &pin(top.join("shared")), &shared_dir, shared)
+    }
+
+    #[test]
+    fn flat_storage_stays_live_across_rollback_and_retry() {
+        let top = scratch();
+        std::fs::create_dir(top.join("storage")).unwrap();
+        let flat = top.join("storage/data");
+        std::fs::write(&flat, "before").unwrap();
+        let site = pin(top.clone());
+        let shared = pin(top.join("shared"));
+        link(&top, &["storage"]).unwrap();
+        adopt_flat_storage(&site, &shared).unwrap();
+        let deployed = top.join("release/storage/data");
+        assert_eq!(std::fs::read_to_string(&deployed).unwrap(), "before");
+        std::fs::write(&flat, "after rollback").unwrap();
+        adopt_flat_storage(&site, &shared).unwrap();
+        assert_eq!(std::fs::read_to_string(&deployed).unwrap(), "after rollback");
+        std::fs::write(deployed, "after retry").unwrap();
+        assert_eq!(std::fs::read_to_string(flat).unwrap(), "after retry");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn flat_storage_never_overwrites_existing_shared_data() {
+        let top = scratch();
+        std::fs::create_dir(top.join("storage")).unwrap();
+        link(&top, &["storage"]).unwrap();
+        let original = top.join("shared/storage/data");
+        std::fs::write(&original, "kept").unwrap();
+        assert!(adopt_flat_storage(&pin(top.clone()), &pin(top.join("shared"))).is_err());
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "kept");
+        assert!(!top.join("storage").is_symlink());
+        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
