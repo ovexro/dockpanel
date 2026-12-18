@@ -442,7 +442,7 @@ function SiteDeploy({ id }: { id: string }) {
                       {scriptConflict ? (
                         isAdmin ? "Clear Deploy Script and uncheck Run as root to enable Rust builds." : "Ask an administrator to remove the deploy script before enabling Rust builds."
                       ) : (
-                        <>Commit <code>Cargo.lock</code> and install the system Rust toolchain on the server. Builds use the site’s CPU limit, capped by the owner’s policy or 50% of one core if no policy applies.</>
+                        <>Commit <code>Cargo.lock</code> and install the system Rust toolchain on the server. Only crates.io dependencies can be downloaded. Builds use the lower of the site and owner CPU limits. Without an owner policy, builds are capped at 50% of one core.</>
                       )}
                     </span>
                   </span>
