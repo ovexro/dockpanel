@@ -1205,7 +1205,7 @@ pub async fn connect_mysql(
         .map(i32::from)
         .ok_or_else(|| {
             err(
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_GATEWAY,
                 "Agent did not report a local MySQL TCP port",
             )
         })?;
