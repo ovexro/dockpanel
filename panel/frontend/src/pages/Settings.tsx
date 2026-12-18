@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; port?: number; bind_address?: string; client_native?: boolean; mariadb_conflict?: boolean; registered_server_id?: string | null; registered_server_name?: string | null; can_provision?: boolean | null }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; port?: number | null; bind_address?: string | null; client_native?: boolean; mariadb_conflict?: boolean; registered_server_id?: string | null; registered_server_name?: string | null; can_provision?: boolean | null }>;
 
 interface OAuthRedirects {
   base_url: string;

@@ -75,6 +75,9 @@ pub fn validate_socket_relpath(raw: &str) -> Result<String, String> {
             return Err("socket_path contains an invalid path segment".into());
         }
     }
+    if !(trimmed.starts_with("run/") || trimmed.starts_with("shared/run/")) {
+        return Err("socket_path must live under 'run/' or 'shared/run/' (e.g. 'shared/run/events.sock')".into());
+    }
     Ok(trimmed.to_string())
 }
 
@@ -604,46 +607,57 @@ pub async fn sync_worker(spec: &WorkerSpec) -> Result<WorkerRuntimeStatus, Strin
         crate::services::host_env::hand_tree_except_git(&site_dir);
     }
 
-    // Ensure the parent directory of a site-local Unix socket exists and is
-    // owned so the site worker can create the socket and nginx can connect
-    // without making it world-accessible.
+    // Ensure the parent directory of a site-local Unix socket exists under the
+    // dedicated `run/` or `shared/run/` directory without following symlinks,
+    // and fail closed on ownership/permission errors.
     if let Some(ref raw_sock) = spec.socket_path
         && !raw_sock.trim().is_empty()
-        && let Ok(rel_sock) = validate_socket_relpath(raw_sock)
     {
-        let full_sock = Path::new(&site_dir).join(&rel_sock);
-        if let Some(parent) = full_sock.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create socket dir {}: {e}", parent.display()))?;
-            let (owner, mode) = if run_user == web_user {
-                (format!("{run_user}:{run_group}"), 0o700)
-            } else {
-                // Isolated SFTP site user: give nginx's group setgid traversal
-                // so newly bound sockets inherit the web group with 0660.
-                (format!("{run_user}:{web_user}"), 0o2750)
-            };
-            let _ = safe_command_sync("chown")
-                .args([owner.as_str(), parent.to_string_lossy().as_ref()])
-                .output();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
-            }
+        let rel_sock = validate_socket_relpath(raw_sock)?;
+        let site_pin = crate::services::files::PinnedDir::open(Path::new(&site_dir))
+            .map_err(|e| format!("Failed to open site dir {site_dir}: {e}"))?;
+        let (parent_pin, _leaf) = site_pin
+            .parent_of(&rel_sock, true)
+            .map_err(|e| format!("Failed to prepare socket dir for {rel_sock}: {e}"))?;
+        let (owner, mode) = if run_user == web_user {
+            (format!("{run_user}:{run_group}"), 0o700)
+        } else {
+            // Isolated SFTP site user: give nginx's group setgid traversal
+            // so newly bound sockets inherit the web group with 0660.
+            (format!("{run_user}:{web_user}"), 0o2750)
+        };
+        let parent_proc = parent_pin.proc_path();
+        let chown_out = safe_command_sync("chown")
+            .args([owner.as_str(), parent_proc.to_string_lossy().as_ref()])
+            .output()
+            .map_err(|e| format!("Failed to chown socket dir for {rel_sock}: {e}"))?;
+        if !chown_out.status.success() {
+            return Err(format!(
+                "Failed to chown socket dir for {rel_sock}: {}",
+                String::from_utf8_lossy(&chown_out.stderr).trim()
+            ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent_proc, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("Failed to chmod socket dir for {rel_sock}: {e}"))?;
+        }
+        drop(parent_pin);
+        drop(site_pin);
     }
 
     systemctl_sync(&["daemon-reload"])?;
 
+    let site_live = crate::services::nginx::is_site_live(&spec.domain);
     for idx in 0..spec.numprocs {
         let unit = unit_name(&spec.worker_id, idx);
-        if spec.enabled && spec.start_now {
+        if spec.enabled && spec.start_now && site_live {
             systemctl_sync(&["enable", &unit])?;
             systemctl_sync(&["restart", &unit])?;
-        } else if spec.enabled {
-            systemctl_sync(&["enable", &unit])?;
-            let _ = safe_command_sync("systemctl").args(["stop", &unit]).output();
         } else {
+            // Keep `# DockPanel-Enabled` in the unit file for re-enable, but leave
+            // systemd boot activation off while the worker or parent site is disabled.
             let _ = safe_command_sync("systemctl").args(["stop", &unit]).output();
             let _ = safe_command_sync("systemctl").args(["disable", &unit]).output();
         }
@@ -941,6 +955,10 @@ fn upgrade_atomic_working_dirs(domain: &str, units: &[OwnedWorkerUnit]) -> Resul
 /// Restart every enabled worker of `domain` configured with `restart_on_deploy`.
 /// Called after atomic deploys, prebuilt release uploads, git deploys, and rollbacks.
 pub fn restart_deploy_workers(domain: &str) -> Result<usize, String> {
+    if !crate::services::nginx::is_site_live(domain) {
+        tracing::info!("Skipping deploy worker restart for parked/disabled site {domain}");
+        return Ok(0);
+    }
     let units: Vec<OwnedWorkerUnit> = owned_units_for_domain(domain)
         .into_iter()
         .filter(|u| u.enabled && u.restart_on_deploy)
@@ -958,6 +976,10 @@ pub fn restart_deploy_workers(domain: &str) -> Result<usize, String> {
 
 /// Restart every enabled worker of `domain` (manual restart-all or `.env` save).
 pub fn restart_enabled_workers(domain: &str) -> Result<usize, String> {
+    if !crate::services::nginx::is_site_live(domain) {
+        tracing::info!("Skipping enabled worker restart for parked/disabled site {domain}");
+        return Ok(0);
+    }
     let units: Vec<OwnedWorkerUnit> = owned_units_for_domain(domain)
         .into_iter()
         .filter(|u| u.enabled)
@@ -973,18 +995,37 @@ pub fn restart_enabled_workers(domain: &str) -> Result<usize, String> {
     Ok(units.len())
 }
 
-/// Stop all workers of `domain` when the site is disabled.
+/// Stop and disable all workers of `domain` when the site is disabled so they
+/// stay inactive across reboot while retaining `# DockPanel-Enabled:` headers.
 pub fn stop_all_workers(domain: &str) -> Result<usize, String> {
     let units = owned_units_for_domain(domain);
     for u in &units {
         let _ = safe_command_sync("systemctl").args(["stop", &u.unit]).output();
+        let _ = safe_command_sync("systemctl").args(["disable", &u.unit]).output();
     }
     Ok(units.len())
 }
 
-/// Start/restart enabled workers of `domain` when the site is re-enabled.
+/// Re-enable and start/restart workers of `domain` marked `# DockPanel-Enabled: true`
+/// when the site is re-enabled.
 pub fn start_enabled_workers(domain: &str) -> Result<usize, String> {
-    restart_enabled_workers(domain)
+    if !crate::services::nginx::is_site_live(domain) {
+        return Ok(0);
+    }
+    let units: Vec<OwnedWorkerUnit> = owned_units_for_domain(domain)
+        .into_iter()
+        .filter(|u| u.enabled)
+        .collect();
+    if units.is_empty() {
+        return Ok(0);
+    }
+    upgrade_atomic_working_dirs(domain, &units)?;
+    for u in &units {
+        systemctl_sync(&["enable", &u.unit])?;
+        systemctl_sync(&["restart", &u.unit])?;
+    }
+    tracing::info!("Re-enabled and started {} worker unit(s) for {domain}", units.len());
+    Ok(units.len())
 }
 
 /// Stop, disable, and delete all workers of `domain` when the site is deleted.
@@ -1110,6 +1151,9 @@ mod tests {
         assert!(validate_socket_relpath("../other/peerjs.sock").is_err());
         assert!(validate_socket_relpath("shared/run/peerjs.txt").is_err());
         assert!(validate_socket_relpath(".hidden/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("peerjs.sock").is_err());
+        assert!(validate_socket_relpath("public/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("shared/peerjs.sock").is_err());
 
         let mut spec = sample_spec();
         spec.name = "peerjs".into();

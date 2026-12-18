@@ -9,6 +9,10 @@ const RELEASE_META_FILE: &str = ".dockpanel-release.json";
 
 /// Maximum compressed `.tar.gz` release bundle accepted by `/deploy/upload` (256 MiB).
 pub const MAX_RELEASE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total uncompressed size accepted inside a release archive (2 GiB).
+pub const MAX_RELEASE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum number of entries accepted inside a release archive.
+pub const MAX_RELEASE_EXTRACTED_FILES: usize = 50_000;
 
 pub struct DeployResult {
     pub success: bool,
@@ -724,8 +728,63 @@ fn swap_current(site: &PinnedDir, release_dir: &str, release_id: &str) -> Result
         })
 }
 
+/// Generate a unique, lexicographically sortable numeric release ID (<= 20 digits).
+fn next_release_id(releases: &PinnedDir) -> String {
+    let base = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    if !releases.entry(&base).is_ok_and(|p| p.exists()) {
+        return base;
+    }
+    for seq in 1u32..=999 {
+        let candidate = format!("{base}{seq:03}");
+        if !releases.entry(&candidate).is_ok_and(|p| p.exists()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+/// Read the current target of the site's `current` symlink, if any.
+fn current_release_target(site: &PinnedDir) -> Option<String> {
+    site.entry("current")
+        .ok()
+        .and_then(|p| std::fs::read_link(p).ok())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// Restore `current` to `prev_current` and restart the app/workers after a failed activation.
+fn rollback_failed_activation(
+    site: &PinnedDir,
+    domain: &str,
+    prev_current: Option<&str>,
+    output_buf: &mut String,
+) {
+    let Some(prev) = prev_current else {
+        return;
+    };
+    match swap_current(site, prev, "rollback") {
+        Ok(()) => {
+            output_buf.push_str(&format!("==> Restored previous release {prev}\n"));
+            if let Err(e) = crate::services::app_process::restart_app_service(domain) {
+                output_buf.push_str(&format!("==> Warning: failed to restart previous app service: {e}\n"));
+            }
+            if let Err(e) = crate::services::site_workers::restart_deploy_workers(domain) {
+                output_buf.push_str(&format!("==> Warning: failed to restart previous workers: {e}\n"));
+            }
+        }
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restore previous release {prev}: {e}\n"));
+        }
+    }
+}
+
 /// The oldest release directories beyond the `keep` newest.
+#[allow(dead_code)]
 fn expired_releases(releases: &PinnedDir, keep: u32) -> Vec<String> {
+    expired_releases_excluding(releases, keep, &[])
+}
+
+/// The oldest release directories beyond the `keep` newest, never expiring any ID in `protect`.
+fn expired_releases_excluding(releases: &PinnedDir, keep: u32, protect: &[&str]) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(releases.proc_path()) else {
         return Vec::new();
     };
@@ -737,7 +796,93 @@ fn expired_releases(releases: &PinnedDir, keep: u32) -> Vec<String> {
         .collect();
     names.sort();
     names.truncate(names.len().saturating_sub(keep as usize));
+    names.retain(|n| !protect.iter().any(|p| p == n));
     names
+}
+
+/// Verify a staged binary exists as a regular file inside `staging` and mark it 0755,
+/// keeping its parent `PinnedDir` alive for the full duration of both syscalls.
+fn verify_and_chmod_staged_binary(staging: &Path, rel: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let staging_pin = PinnedDir::open(staging)
+        .map_err(|e| format!("Cannot open staging dir: {e}"))?;
+    let (bin_dir, leaf) = staging_pin.parent_of(rel, false).map_err(|_| {
+        format!("Configured Rust binary '{rel}' was not found in the uploaded archive")
+    })?;
+    let path = bin_dir.entry(&leaf).map_err(|_| {
+        format!("Configured Rust binary '{rel}' was not found in the uploaded archive")
+    })?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("Configured Rust binary '{rel}' is missing from archive: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Configured Rust binary '{rel}' must be a regular file in the archive"));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod 0755 on '{rel}': {e}"))?;
+    drop(bin_dir);
+    drop(staging_pin);
+    Ok(())
+}
+
+/// Atomically write release metadata without following an existing symlink in the release dir.
+fn write_release_metadata_atomic(
+    release: &PinnedDir,
+    commit_label: Option<&str>,
+    release_id: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta_json = serde_json::json!({
+        "commit": commit_label,
+        "source": "upload",
+        "release_id": release_id,
+    });
+    let tmp_name = format!("{RELEASE_META_FILE}.tmp.{}", uuid::Uuid::new_v4());
+    let tmp_path = release
+        .entry(&tmp_name)
+        .map_err(|e| format!("Cannot resolve metadata temp path: {e}"))?;
+    let meta_path = release
+        .entry(RELEASE_META_FILE)
+        .map_err(|e| format!("Cannot resolve metadata path: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create release metadata temp file: {e}"))?;
+    if let Err(e) = file.write_all(meta_json.to_string().as_bytes()).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write release metadata: {e}"));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, &meta_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to atomically replace release metadata: {e}")
+    })
+}
+
+/// Read `commit` from `.dockpanel-release.json` without following symlinks.
+fn read_release_metadata_commit(release_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta_path = release_dir.join(RELEASE_META_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&meta_path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(16 * 1024).read_to_string(&mut buf).ok()?;
+    serde_json::from_str::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|v| v.get("commit").and_then(|c| c.as_str()).map(String::from))
+        .filter(|s| !s.is_empty())
 }
 
 /// Atomic deploy: clone into a new release directory, run script, then atomically swap symlink.
@@ -780,7 +925,7 @@ pub async fn atomic_deploy(
         .map_err(|e| not_a_directory("shared", e))?;
 
     // Generate release ID (timestamp-based for sorting)
-    let release_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let release_id = next_release_id(&releases);
     let release_dir = format!("{releases_dir}/{release_id}");
 
     let mut output_buf = String::new();
@@ -953,6 +1098,7 @@ pub async fn atomic_deploy(
         }
     }
 
+    let prev_current = current_release_target(&site);
     // Atomic symlink swap: ln -sfn (create temp link then rename for atomicity)
     swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
@@ -1014,17 +1160,12 @@ pub async fn atomic_deploy(
     // why an exception was there to be lifted at all.
     hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
 
-    // Clean up old releases (keep N most recent)
-    for old in expired_releases(&releases, keep_releases) {
-        output_buf.push_str(&format!("==> Removing old release {old}\n"));
-        let _ = releases.remove(&old);
-    }
-
     match crate::services::app_process::restart_app_service(domain) {
         Ok(true) => output_buf.push_str("==> Restarted app service\n"),
         Ok(false) => {}
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart app service: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1039,6 +1180,7 @@ pub async fn atomic_deploy(
         Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1046,6 +1188,12 @@ pub async fn atomic_deploy(
                 duration_ms: start.elapsed().as_millis() as u64,
             });
         }
+    }
+
+    // Clean up old releases only after activation and restarts succeed.
+    for old in expired_releases_excluding(&releases, keep_releases, &[&release_id]) {
+        output_buf.push_str(&format!("==> Removing old release {old}\n"));
+        let _ = releases.remove(&old);
     }
 
     output_buf.push_str("==> Zero-downtime deploy complete\n");
@@ -1101,12 +1249,7 @@ pub fn list_releases(domain: &str) -> Result<Vec<ReleaseInfo>, String> {
                         Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
                     } else { None })
             } else {
-                let meta_path = e.path().join(RELEASE_META_FILE);
-                std::fs::read_to_string(&meta_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| v.get("commit").and_then(|c| c.as_str()).map(String::from))
-                    .filter(|s| !s.is_empty())
+                read_release_metadata_commit(&e.path())
             };
 
             ReleaseInfo { id: name, active: is_active, commit_hash: commit, created_at: created }
@@ -1148,14 +1291,35 @@ pub fn validate_tar_entries(names: &str, verbose: &str) -> Result<(), String> {
         }
     }
 
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
     for raw in verbose.lines() {
         let line = raw.trim_end_matches('\r');
         if line.is_empty() {
             continue;
         }
+        entry_count += 1;
+        if entry_count > MAX_RELEASE_EXTRACTED_FILES {
+            return Err(format!(
+                "Archive exceeds maximum entry count ({MAX_RELEASE_EXTRACTED_FILES})"
+            ));
+        }
         let kind = line.chars().next().unwrap_or('?');
         match kind {
-            '-' | 'd' => {}
+            '-' => {
+                if let Some(size_tok) = line.split_whitespace().nth(2)
+                    && let Ok(sz) = size_tok.parse::<u64>()
+                {
+                    total_bytes = total_bytes.saturating_add(sz);
+                    if total_bytes > MAX_RELEASE_EXTRACTED_BYTES {
+                        return Err(format!(
+                            "Archive exceeds maximum extracted size ({} MiB)",
+                            MAX_RELEASE_EXTRACTED_BYTES / (1024 * 1024)
+                        ));
+                    }
+                }
+            }
+            'd' => {}
             'l' => {
                 let Some((left, target)) = line.rsplit_once(" -> ") else {
                     return Err("Archive contains malformed symlink entry".into());
@@ -1218,6 +1382,8 @@ fn sanitize_extracted_tree(root: &Path) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("Cannot canonicalize staging dir: {e}"))?;
     let mut stack = vec![root.to_path_buf()];
+    let mut file_count: usize = 0;
+    let mut total_bytes: u64 = 0;
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("Failed to scan {}: {e}", dir.display()))?;
@@ -1226,6 +1392,12 @@ fn sanitize_extracted_tree(root: &Path) -> Result<(), String> {
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("Stat {}: {e}", path.display()))?;
+            file_count += 1;
+            if file_count > MAX_RELEASE_EXTRACTED_FILES {
+                return Err(format!(
+                    "Extracted archive exceeds maximum entry count ({MAX_RELEASE_EXTRACTED_FILES})"
+                ));
+            }
             let ft = meta.file_type();
             if ft.is_dir() {
                 let mode = meta.permissions().mode();
@@ -1235,6 +1407,13 @@ fn sanitize_extracted_tree(root: &Path) -> Result<(), String> {
                 }
                 stack.push(path);
             } else if ft.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_RELEASE_EXTRACTED_BYTES {
+                    return Err(format!(
+                        "Extracted archive exceeds maximum size ({} MiB)",
+                        MAX_RELEASE_EXTRACTED_BYTES / (1024 * 1024)
+                    ));
+                }
                 let mode = meta.permissions().mode();
                 if mode & 0o6000 != 0 {
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o0777))
@@ -1283,8 +1462,6 @@ pub async fn deploy_release_archive(
     runtime: &str,
     run_migrate: bool,
 ) -> Result<DeployResult, String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let start = Instant::now();
     let site_dir = format!("{WEBROOT}/{domain}");
     let releases_dir = format!("{site_dir}/releases");
@@ -1299,7 +1476,7 @@ pub async fn deploy_release_archive(
         .child("shared", true)
         .map_err(|e| not_a_directory("shared", e))?;
 
-    let release_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let release_id = next_release_id(&releases);
     let release_dir = format!("{releases_dir}/{release_id}");
     let mut output_buf = String::new();
     output_buf.push_str(&format!("==> Creating uploaded release {release_id}\n"));
@@ -1393,38 +1570,18 @@ pub async fn deploy_release_archive(
     // 3. Verify configured Rust binary exists as a regular file and mark executable.
     let rust_bin_rel = if runtime == "rust" {
         if let Some(cmd) = app_command.filter(|c| !c.trim().is_empty()) {
-            let rel = crate::services::command_filter::rust_binary_relpath(cmd)?;
-            let staging_pin = PinnedDir::open(Path::new(&staging))
-                .map_err(|e| format!("Cannot open staging dir: {e}"))?;
-            let bin_check = staging_pin
-                .parent_of(&rel, false)
-                .and_then(|(dir, leaf)| dir.entry(&leaf));
-            match bin_check {
-                Ok(path) => {
-                    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-                        let _ = std::fs::remove_dir_all(&staging);
-                        format!("Configured Rust binary '{rel}' is missing from archive: {e}")
-                    })?;
-                    if !meta.file_type().is_file() {
-                        let _ = std::fs::remove_dir_all(&staging);
-                        return Err(format!(
-                            "Configured Rust binary '{rel}' must be a regular file in the archive"
-                        ));
-                    }
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                        .map_err(|e| {
-                            let _ = std::fs::remove_dir_all(&staging);
-                            format!("Failed to chmod 0755 on '{rel}': {e}")
-                        })?;
-                    output_buf.push_str(&format!("==> Verified binary ./{rel} (0755)\n"));
-                }
-                Err(_) => {
+            let rel = match crate::services::command_filter::rust_binary_relpath(cmd) {
+                Ok(r) => r,
+                Err(e) => {
                     let _ = std::fs::remove_dir_all(&staging);
-                    return Err(format!(
-                        "Configured Rust binary '{rel}' was not found in the uploaded archive"
-                    ));
+                    return Err(e);
                 }
+            };
+            if let Err(e) = verify_and_chmod_staged_binary(Path::new(&staging), &rel) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
             }
+            output_buf.push_str(&format!("==> Verified binary ./{rel} (0755)\n"));
             Some(rel)
         } else {
             None
@@ -1539,17 +1696,14 @@ pub async fn deploy_release_archive(
         }
     }
 
-    // Record release metadata so `list_releases` reports the version/commit without `.git`.
-    let meta_json = serde_json::json!({
-        "commit": commit_label,
-        "source": "upload",
-        "release_id": release_id,
-    });
-    if let Ok(meta_path) = release.entry(RELEASE_META_FILE) {
-        let _ = std::fs::write(meta_path, meta_json.to_string());
+    // Record release metadata atomically without following symlinks.
+    if let Err(e) = write_release_metadata_atomic(&release, commit_label, &release_id) {
+        let _ = releases.remove(&release_id);
+        return Err(e);
     }
 
-    // 6. Atomically activate release, update `public` compatibility link, prune & restart.
+    // 6. Atomically activate release, update `public` compatibility link, restart & then prune.
+    let prev_current = current_release_target(&site);
     swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
 
@@ -1577,16 +1731,12 @@ pub async fn deploy_release_archive(
         }
     }
 
-    for old in expired_releases(&releases, keep_releases) {
-        output_buf.push_str(&format!("==> Removing old release {old}\n"));
-        let _ = releases.remove(&old);
-    }
-
     match crate::services::app_process::restart_app_service(domain) {
         Ok(true) => output_buf.push_str("==> Restarted app service\n"),
         Ok(false) => {}
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart app service: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1601,6 +1751,7 @@ pub async fn deploy_release_archive(
         Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1608,6 +1759,12 @@ pub async fn deploy_release_archive(
                 duration_ms: start.elapsed().as_millis() as u64,
             });
         }
+    }
+
+    // Prune old releases only after activation and restarts succeed.
+    for old in expired_releases_excluding(&releases, keep_releases, &[&release_id]) {
+        output_buf.push_str(&format!("==> Removing old release {old}\n"));
+        let _ = releases.remove(&old);
     }
 
     output_buf.push_str("==> Release upload deploy complete\n");
@@ -1633,13 +1790,24 @@ pub fn activate_release(domain: &str, release_id: &str) -> Result<(), String> {
         .and_then(|releases| releases.child(release_id, false))
         .map_err(|_| format!("Release {release_id} not found"))?;
 
+    let prev_current = current_release_target(&site);
     swap_current(&site, &format!("{site_dir}/releases/{release_id}"), release_id)?;
-    crate::services::app_process::restart_app_service(domain).map_err(|e| {
-        format!("Release {release_id} activated, but failed to restart app service: {e}")
-    })?;
-    crate::services::site_workers::restart_deploy_workers(domain).map_err(|e| {
-        format!("Release {release_id} activated, but failed to restart workers: {e}")
-    })?;
+    if let Err(e) = crate::services::app_process::restart_app_service(domain) {
+        let mut note = String::new();
+        rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut note);
+        return Err(format!(
+            "Release {release_id} activation failed to restart app service: {e}{}",
+            if prev_current.is_some() { " (previous release restored)" } else { "" }
+        ));
+    }
+    if let Err(e) = crate::services::site_workers::restart_deploy_workers(domain) {
+        let mut note = String::new();
+        rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut note);
+        return Err(format!(
+            "Release {release_id} activation failed to restart workers: {e}{}",
+            if prev_current.is_some() { " (previous release restored)" } else { "" }
+        ));
+    }
     Ok(())
 }
 
@@ -2213,8 +2381,8 @@ mod atomic_tree_tests {
 
     #[test]
     fn release_tar_validator_accepts_clean_tree_and_rejects_escapes() {
-        let ok_names = "./opentopeople\npublic/build/manifest.json\npublic/storage\n";
-        let ok_verbose = "-rwxr-xr-x root/root 100 2026-12-17 21:00 ./opentopeople\n\
+        let ok_names = "./my-app\npublic/build/manifest.json\npublic/storage\n";
+        let ok_verbose = "-rwxr-xr-x root/root 100 2026-12-17 21:00 ./my-app\n\
                           -rw-r--r-- root/root 50 2026-12-17 21:00 public/build/manifest.json\n\
                           lrwxrwxrwx root/root 0 2026-12-17 21:00 public/storage -> ../storage/app/public\n";
         assert!(validate_tar_entries(ok_names, ok_verbose).is_ok());
@@ -2243,5 +2411,57 @@ mod atomic_tree_tests {
             "devnull\n",
             "crw-rw-rw- root/root 1,3 2026-12-17 21:00 devnull\n"
         ).is_err());
+        // Oversized expanded archive
+        let huge_line = format!("-rw-r--r-- root/root {} 2026-12-17 21:00 bomb\n", MAX_RELEASE_EXTRACTED_BYTES + 1);
+        assert!(validate_tar_entries("bomb\n", &huge_line).is_err());
+    }
+
+    #[test]
+    fn expired_releases_excluding_protects_active_or_rollback_target() {
+        let top = scratch();
+        for n in ["20260101000000", "20260102000000", "20260103000000"] {
+            std::fs::create_dir_all(top.join("shared").join(n)).unwrap();
+        }
+        assert_eq!(
+            expired_releases_excluding(&pin(top.join("shared")), 2, &["20260101000000"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            expired_releases_excluding(&pin(top.join("shared")), 2, &["20260103000000"]),
+            vec!["20260101000000".to_string()]
+        );
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn verify_and_chmod_staged_binary_works_for_root_and_nested() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = scratch();
+        let staging = top.join("staging");
+        std::fs::create_dir_all(staging.join("bin")).unwrap();
+        std::fs::write(staging.join("app"), b"elf").unwrap();
+        std::fs::write(staging.join("bin/app"), b"elf").unwrap();
+        std::fs::set_permissions(staging.join("app"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(staging.join("bin/app"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        verify_and_chmod_staged_binary(&staging, "app").unwrap();
+        verify_and_chmod_staged_binary(&staging, "bin/app").unwrap();
+        assert_eq!(std::fs::metadata(staging.join("app")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(staging.join("bin/app")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(verify_and_chmod_staged_binary(&staging, "missing").is_err());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn write_release_metadata_replaces_symlink_without_following_it() {
+        let top = scratch();
+        let victim = top.join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let rel = top.join("rel");
+        std::fs::create_dir_all(&rel).unwrap();
+        symlink(&victim, rel.join(RELEASE_META_FILE)).unwrap();
+        write_release_metadata_atomic(&pin(rel.clone()), Some("abc123"), "20260101000000000").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(read_release_metadata_commit(&rel).as_deref(), Some("abc123"));
+        std::fs::remove_dir_all(&top).ok();
     }
 }

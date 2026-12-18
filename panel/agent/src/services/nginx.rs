@@ -158,6 +158,11 @@ impl VhostTarget {
     }
 }
 
+/// Whether `domain` is currently live (not parked/disabled via a `.disabled` vhost).
+pub fn is_site_live(domain: &str) -> bool {
+    vhost_target(domain).is_live()
+}
+
 /// The listener and certificate directives of a rendered vhost, deduplicated and
 /// indented ready to drop into another server block.
 ///
@@ -1198,9 +1203,109 @@ fn is_safe_proxy_route_port(port: u16) -> bool {
     port >= 1024 && !RESERVED.contains(&port)
 }
 
+/// Markers wrapping re-emitted server-level security headers inside `no_store` proxy route blocks.
+const PROXY_SECURITY_HEADERS_START: &str = "# DockPanel-Security-Headers-Start";
+const PROXY_SECURITY_HEADERS_END: &str = "# DockPanel-Security-Headers-End";
+
+/// Extract the server-level `# Security headers` `add_header ...;` lines from a
+/// rendered vhost so `location` blocks emitting their own `add_header` (such as
+/// `Cache-Control "no-store"`) preserve framing policy, CSP, and HTTPS HSTS.
+pub fn security_headers_in(vhost: &str) -> Vec<String> {
+    let mut in_block = false;
+    let mut headers = Vec::new();
+    for line in vhost.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t == "# Security headers" {
+                in_block = true;
+            }
+            continue;
+        }
+        if t.is_empty() || (t.starts_with('#') && !t.starts_with("# DockPanel-X-Frame-Options:")) {
+            break;
+        }
+        if t.starts_with("add_header ") && t.ends_with(';') {
+            headers.push(t.to_string());
+        } else if !t.starts_with('#') {
+            break;
+        }
+    }
+    headers
+}
+
+/// Replace every marked security-header block in a proxy-routes config with `security_headers`.
+/// Returns `Some(updated)` only when the file content actually changes.
+pub fn rewrite_proxy_routes_security_headers(
+    existing_conf: &str,
+    security_headers: &[String],
+) -> Option<String> {
+    let mut out = String::with_capacity(existing_conf.len() + security_headers.len() * 64);
+    let mut skipping = false;
+    let mut found = false;
+    for line in existing_conf.split_inclusive('\n') {
+        let t = line.trim();
+        if skipping {
+            if t == PROXY_SECURITY_HEADERS_END {
+                skipping = false;
+                out.push_str(line);
+            }
+            continue;
+        }
+        out.push_str(line);
+        if t == PROXY_SECURITY_HEADERS_START {
+            found = true;
+            skipping = true;
+            for hdr in security_headers {
+                out.push_str(&format!("    {hdr}\n"));
+            }
+        }
+    }
+    if found && !skipping && out != existing_conf {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Keep `/etc/nginx/proxy-routes/{domain}.conf`'s embedded `no_store` security headers
+/// synchronized with `vhost_body`. Returns `Some((path, previous_content))` if updated.
+pub fn refresh_proxy_route_security_headers(
+    domain: &str,
+    vhost_body: &str,
+) -> Result<Option<(String, String)>, String> {
+    let path = format!("/etc/nginx/proxy-routes/{domain}.conf");
+    let Ok(existing) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let headers = security_headers_in(vhost_body);
+    let Some(updated) = rewrite_proxy_routes_security_headers(&existing, &headers) else {
+        return Ok(None);
+    };
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, &updated)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            format!("Failed to update proxy route security headers: {e}")
+        })?;
+    Ok(Some((path, existing)))
+}
+
 /// Validate and render the full `/etc/nginx/proxy-routes/{domain}.conf` body.
 /// Returns an empty string when `routes` is empty.
+#[allow(dead_code)]
 pub fn render_proxy_routes_conf(domain: &str, routes: &[ProxyRouteSpec]) -> Result<String, String> {
+    render_proxy_routes_conf_with_headers(domain, routes, &[])
+}
+
+/// Validate and render `/etc/nginx/proxy-routes/{domain}.conf`, re-emitting
+/// `security_headers` inside any `no_store` location so nginx's `add_header`
+/// inheritance rules do not drop server-level security headers.
+pub fn render_proxy_routes_conf_with_headers(
+    domain: &str,
+    routes: &[ProxyRouteSpec],
+    security_headers: &[String],
+) -> Result<String, String> {
     if !crate::routes::is_valid_domain(domain) {
         return Err("Invalid domain".into());
     }
@@ -1277,6 +1382,11 @@ pub fn render_proxy_routes_conf(domain: &str, routes: &[ProxyRouteSpec]) -> Resu
         out.push_str(&format!("    client_max_body_size {}k;\n", route.max_body_kb));
         if route.no_store {
             out.push_str("    add_header Cache-Control \"no-store\" always;\n");
+            out.push_str(&format!("    {PROXY_SECURITY_HEADERS_START}\n"));
+            for hdr in security_headers {
+                out.push_str(&format!("    {hdr}\n"));
+            }
+            out.push_str(&format!("    {PROXY_SECURITY_HEADERS_END}\n"));
         }
         out.push_str("}\n");
     }
@@ -2686,11 +2796,11 @@ mod tests {
             max_body_kb: 64,
             read_timeout_secs: 75,
         }];
-        let conf = render_proxy_routes_conf("opentopeople.pt", &routes).unwrap();
+        let conf = render_proxy_routes_conf("app.example.com", &routes).unwrap();
         assert!(conf.contains("location ^~ /peerjs/ {"));
         assert!(conf.contains("access_log off;"));
         assert!(conf.contains("error_log /dev/null;"));
-        assert!(conf.contains("proxy_pass http://unix:/var/www/opentopeople.pt/shared/run/peerjs.sock;"));
+        assert!(conf.contains("proxy_pass http://unix:/var/www/app.example.com/shared/run/peerjs.sock;"));
         assert!(conf.contains("proxy_set_header Upgrade $http_upgrade;"));
         assert!(conf.contains("proxy_set_header Connection \"upgrade\";"));
         assert!(conf.contains("proxy_set_header X-Forwarded-Host \"\";"));
@@ -2700,16 +2810,41 @@ mod tests {
         assert!(conf.contains("proxy_send_timeout 75s;"));
         assert!(conf.contains("add_header Cache-Control \"no-store\" always;"));
 
+        // no_store routes preserve server-level security headers and refresh across TLS/policy changes.
+        let http_vhost = "server {\n    # Security headers\n    add_header X-Content-Type-Options \"nosniff\" always;\n    # DockPanel-X-Frame-Options: off\n    add_header Content-Security-Policy \"default-src 'self'\" always;\n\n    gzip on;\n}\n";
+        let https_vhost = "server {\n    # Security headers\n    add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;\n    add_header X-Content-Type-Options \"nosniff\" always;\n    add_header X-Frame-Options \"DENY\" always;\n    add_header Content-Security-Policy \"default-src 'self'\" always;\n\n    gzip on;\n}\n";
+        let with_http = render_proxy_routes_conf_with_headers(
+            "app.example.com",
+            &routes,
+            &security_headers_in(http_vhost),
+        )
+        .unwrap();
+        assert!(with_http.contains("add_header X-Content-Type-Options \"nosniff\" always;"));
+        assert!(with_http.contains("add_header Content-Security-Policy \"default-src 'self'\" always;"));
+        assert!(!with_http.contains("X-Frame-Options"));
+        assert!(!with_http.contains("Strict-Transport-Security"));
+        let refreshed = rewrite_proxy_routes_security_headers(
+            &with_http,
+            &security_headers_in(https_vhost),
+        )
+        .unwrap();
+        assert!(refreshed.contains("add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;"));
+        assert!(refreshed.contains("add_header X-Frame-Options \"DENY\" always;"));
+        assert_eq!(
+            rewrite_proxy_routes_security_headers(&refreshed, &security_headers_in(https_vhost)),
+            None
+        );
+
         // Reject root '/', ACME prefix, traversal, duplicate prefixes, privileged ports, and absolute sockets.
         for bad_prefix in ["/", "/.well-known/acme-challenge/", "/a/../b", "/bad;", "/a b"] {
             assert!(validate_proxy_path_prefix(bad_prefix).is_err(), "accepted {bad_prefix}");
         }
         let mut bad_sock = routes[0].clone();
         bad_sock.target_socket = Some("/run/peerjs/peerjs.sock".into());
-        assert!(render_proxy_routes_conf("opentopeople.pt", &[bad_sock]).is_err());
+        assert!(render_proxy_routes_conf("app.example.com", &[bad_sock]).is_err());
 
         let dup = vec![routes[0].clone(), routes[0].clone()];
-        assert!(render_proxy_routes_conf("opentopeople.pt", &dup).is_err());
+        assert!(render_proxy_routes_conf("app.example.com", &dup).is_err());
 
         let bad_tcp = vec![ProxyRouteSpec {
             path_prefix: "/ws/".into(),
@@ -2723,7 +2858,7 @@ mod tests {
             max_body_kb: 1024,
             read_timeout_secs: 75,
         }];
-        assert!(render_proxy_routes_conf("opentopeople.pt", &bad_tcp).is_err());
+        assert!(render_proxy_routes_conf("app.example.com", &bad_tcp).is_err());
 
         let reserved_tcp = vec![ProxyRouteSpec {
             path_prefix: "/db/".into(),
@@ -2737,6 +2872,6 @@ mod tests {
             max_body_kb: 1024,
             read_timeout_secs: 75,
         }];
-        assert!(render_proxy_routes_conf("opentopeople.pt", &reserved_tcp).is_err());
+        assert!(render_proxy_routes_conf("app.example.com", &reserved_tcp).is_err());
     }
 }

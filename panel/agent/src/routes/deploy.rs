@@ -234,6 +234,7 @@ async fn atomic_deploy(
 
     tracing::info!("Atomic deploy {} from {} ({}) keep={}", body.domain, body.repo_url, body.branch, keep);
 
+    let _site_guard = crate::site_lock::lock_site(&body.domain).await;
     let result = deploy::atomic_deploy(
         &body.domain,
         &body.repo_url,
@@ -287,6 +288,7 @@ async fn activate_release(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
 
+    let _site_guard = crate::site_lock::lock_site(&body.domain).await;
     deploy::activate_release(&body.domain, &body.release_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
@@ -464,6 +466,7 @@ async fn upload_release(
         runtime
     );
 
+    let _site_guard = crate::site_lock::lock_site(&domain).await;
     let result = deploy::deploy_release_archive(
         &domain,
         &archive_path,

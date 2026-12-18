@@ -384,6 +384,13 @@ async fn put_site(
             }),
         ));
     }
+    let prev_proxy_routes = match services::nginx::refresh_proxy_route_security_headers(&domain, &rendered) {
+        Ok(prev) => prev,
+        Err(e) => {
+            tracing::warn!("Failed to refresh proxy route security headers for {domain}: {e}");
+            None
+        }
+    };
 
     // Create document root with default index.html
     // Nginx templates use: root {{ root }}/{{ domain }}/public (for static/PHP)
@@ -431,6 +438,9 @@ async fn put_site(
         Ok(output) if output.success => {
             // Reload nginx
             if let Err(e) = services::nginx::reload().await {
+                if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                    let _ = restore_or_remove(pr_path, Some(pr_prev));
+                }
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(NginxResponse {
@@ -483,6 +493,9 @@ async fn put_site(
         Ok(output) => {
             // Invalid config — put back exactly what was here before.
             let restored = restore_or_remove(&config_path, previous.as_deref());
+            if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                let _ = restore_or_remove(pr_path, Some(pr_prev));
+            }
             Err((
                 StatusCode::BAD_REQUEST,
                 Json(NginxResponse {
@@ -500,6 +513,9 @@ async fn put_site(
             // config is unproven, so it does not stay — but neither does the
             // previous owner's config get destroyed by our inability to test.
             let restored = restore_or_remove(&config_path, previous.as_deref());
+            if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                let _ = restore_or_remove(pr_path, Some(pr_prev));
+            }
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(NginxResponse {
@@ -1859,10 +1875,21 @@ async fn put_proxy_routes(
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    let rendered = services::nginx::render_proxy_routes_conf(&domain, &body.routes)
-        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, &msg))?;
-
     let _guard = crate::site_lock::lock_site(&domain).await;
+    let target = services::nginx::vhost_target(&domain);
+    let site_conf = target.path().to_string();
+    let prev_vhost = std::fs::read_to_string(&site_conf).ok();
+    let security_headers = prev_vhost
+        .as_deref()
+        .map(services::nginx::security_headers_in)
+        .unwrap_or_default();
+    let rendered = services::nginx::render_proxy_routes_conf_with_headers(
+        &domain,
+        &body.routes,
+        &security_headers,
+    )
+    .map_err(|msg| api_err(StatusCode::BAD_REQUEST, &msg))?;
+
     let dir = "/etc/nginx/proxy-routes";
     let routes_file = format!("{dir}/{domain}.conf");
     let prev_routes = std::fs::read_to_string(&routes_file).ok();
@@ -1883,9 +1910,6 @@ async fn put_proxy_routes(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to remove proxy routes: {e}")))?;
     }
 
-    let target = services::nginx::vhost_target(&domain);
-    let site_conf = target.path().to_string();
-    let prev_vhost = std::fs::read_to_string(&site_conf).ok();
     let mut vhost_written = false;
     if let Some(ref existing_vhost) = prev_vhost {
         let next_vhost = patch_vhost_proxy_routes_include(existing_vhost, &domain, has_routes);
@@ -1907,9 +1931,13 @@ async fn put_proxy_routes(
         match services::nginx::test_config().await {
             Ok(output) if output.success => {
                 if let Err(e) = services::nginx::reload().await {
+                    let _ = restore_or_remove(&routes_file, prev_routes.as_deref());
+                    if vhost_written {
+                        let _ = restore_or_remove(&site_conf, prev_vhost.as_deref());
+                    }
                     return Err(api_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Proxy routes saved but nginx reload failed: {e}"),
+                        &format!("Nginx reload failed — proxy routes reverted: {e}"),
                     ));
                 }
             }
@@ -2900,9 +2928,10 @@ async fn disable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Val
     std::fs::write(&conf_path, &disabled_conf)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Write disabled config: {e}")))?;
 
-    // Stop app process and background workers if they exist — and are this site's.
+    // Stop and disable app process and background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["stop", &svc]).output().await;
+        let _ = safe_command("systemctl").args(["disable", &svc]).output().await;
     }
     let _ = services::site_workers::stop_all_workers(&domain);
 
@@ -2944,8 +2973,9 @@ async fn enable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Valu
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Restore config: {e}")))?;
     std::fs::remove_file(&backup_path).ok();
 
-    // Restart app process and enabled background workers if they exist — and are this site's.
+    // Re-enable and restart app process and enabled background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
+        let _ = safe_command("systemctl").args(["enable", &svc]).output().await;
         let _ = safe_command("systemctl").args(["restart", &svc]).output().await;
     }
     if let Err(e) = services::site_workers::start_enabled_workers(&domain) {

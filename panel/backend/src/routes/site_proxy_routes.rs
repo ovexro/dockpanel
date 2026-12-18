@@ -188,6 +188,22 @@ async fn resolve_site(state: &AppState, site_id: Uuid, claims: &Claims) -> Resul
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))
 }
 
+async fn lock_site_for_proxy_routes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    site_id: Uuid,
+) -> Result<(), ApiError> {
+    let locked: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM sites WHERE id = $1 FOR UPDATE")
+            .bind(site_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| internal_error("lock site for proxy routes", e))?;
+    if locked.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Site not found"));
+    }
+    Ok(())
+}
+
 fn sync_payload(routes: &[SiteProxyRoute]) -> serde_json::Value {
     let list: Vec<serde_json::Value> = routes
         .iter()
@@ -252,6 +268,7 @@ pub async fn create(
         .begin()
         .await
         .map_err(|e| internal_error("begin proxy route tx", e))?;
+    lock_site_for_proxy_routes(&mut tx, id).await?;
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM site_proxy_routes WHERE site_id = $1")
         .bind(id)
@@ -348,6 +365,7 @@ pub async fn update(
         .begin()
         .await
         .map_err(|e| internal_error("begin proxy route update tx", e))?;
+    lock_site_for_proxy_routes(&mut tx, id).await?;
 
     let existing: SiteProxyRoute = sqlx::query_as(
         "SELECT * FROM site_proxy_routes WHERE id = $1 AND site_id = $2",
@@ -462,6 +480,7 @@ pub async fn remove(
         .begin()
         .await
         .map_err(|e| internal_error("begin proxy route delete tx", e))?;
+    lock_site_for_proxy_routes(&mut tx, id).await?;
 
     let existing: Option<SiteProxyRoute> = sqlx::query_as(
         "DELETE FROM site_proxy_routes WHERE id = $1 AND site_id = $2 RETURNING *",

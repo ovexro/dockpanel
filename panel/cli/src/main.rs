@@ -160,7 +160,7 @@ enum SitesCmd {
         /// Runtime type (default: rust)
         #[arg(long, default_value = "rust")]
         runtime: String,
-        /// Start command to verify binary in archive (e.g. './opentopeople serve')
+        /// Start command to verify binary in archive (e.g. './my-app serve')
         #[arg(long)]
         app_command: Option<String>,
         /// Optional commit or version label
@@ -216,7 +216,7 @@ enum SiteWorkersCmd {
         domain: String,
         /// Worker name / ID (e.g. queue, scheduler, reverb)
         name: String,
-        /// Command to run (e.g. './opentopeople queue:work database --queue=default,webpush --sleep=3')
+        /// Command to run (e.g. './my-app queue:work database --queue=default,webpush --sleep=3')
         #[arg(long)]
         command: String,
         /// Worker runtime: rust, node, python, or php
@@ -832,7 +832,7 @@ async fn main() {
                 MysqlCmd::Connect { root_password_stdin } => {
                     commands::db::cmd_db_mysql_connect(root_password_stdin).await
                 }
-                MysqlCmd::Uninstall => commands::db::cmd_db_mysql_uninstall(&token).await,
+                MysqlCmd::Uninstall => commands::db::cmd_db_mysql_uninstall().await,
             },
         },
         Commands::Apps { filter, command } => match command {

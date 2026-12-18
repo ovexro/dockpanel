@@ -375,6 +375,10 @@ fn with_atomic_working_dir(unit: &str, domain: &str) -> Option<String> {
 /// updates `WorkingDirectory` to `/current` first so the restarted binary runs
 /// from the newly activated release directory.
 pub fn restart_app_service(domain: &str) -> Result<bool, String> {
+    if !crate::services::nginx::is_site_live(domain) {
+        tracing::info!("Skipping app service restart for parked/disabled site {domain}");
+        return Ok(false);
+    }
     let Some(svc) = owned_service_name(domain) else {
         return Ok(false);
     };

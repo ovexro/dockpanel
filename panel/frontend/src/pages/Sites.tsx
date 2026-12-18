@@ -350,7 +350,7 @@ export default function Sites() {
               />
               <p className="text-xs text-dark-400 mt-1.5">
                 {runtime === "rust"
-                  ? "e.g., ./app serve, ./opentopeople serve — port auto-allocated via PORT and SERVER_PORT on 127.0.0.1"
+                  ? "e.g., ./app serve, ./my-app serve — port auto-allocated via PORT and SERVER_PORT on 127.0.0.1"
                   : runtime === "node"
                   ? "e.g., npm start, node server.js, npx next start — port auto-allocated via $PORT env var"
                   : "e.g., gunicorn app:app, uvicorn main:app, flask run — port auto-allocated via $PORT env var"}

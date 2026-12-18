@@ -148,6 +148,11 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     };
     let mysql_unit = crate::services::pkg::mysql_service_unit().await;
     let mysql_running = mysql_installed && is_active(&mysql_unit).await;
+    let (mysql_port, mysql_bind_address) = if mysql_running {
+        observe_local_mysql_endpoint(None).await
+    } else {
+        (None, None)
+    };
     let mysql_client_native = crate::services::external_db::has_native_client(
         &crate::services::external_db::RemoteTarget {
             engine: "mysql".to_string(),
@@ -208,8 +213,8 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
             "installed": mysql_installed,
             "running": mysql_running,
             "version": mysql_version,
-            "port": 3306,
-            "bind_address": "127.0.0.1",
+            "port": mysql_port,
+            "bind_address": mysql_bind_address,
             "client_native": mysql_client_native,
             "mariadb_conflict": mariadb_conflict,
             "available": mysql_available,
@@ -1189,10 +1194,10 @@ fn local_mysql_bootstrap_sql(admin_user: &str, admin_password: &str) -> Result<S
 }
 
 /// Parse tab-separated `SELECT VERSION(), @@port, @@bind_address;` output.
-fn parse_mysql_runtime_info(stdout: &str) -> (Option<String>, u16, Option<String>) {
+fn parse_mysql_runtime_info(stdout: &str) -> (Option<String>, Option<u16>, Option<String>) {
     let line = stdout.lines().next().unwrap_or("").trim();
     if line.is_empty() {
-        return (None, 3306, None);
+        return (None, None, None);
     }
     let mut fields = line.split('\t');
     let version = fields
@@ -1203,14 +1208,113 @@ fn parse_mysql_runtime_info(stdout: &str) -> (Option<String>, u16, Option<String
     let port = fields
         .next()
         .and_then(|p| p.trim().parse::<u16>().ok())
-        .filter(|p| *p > 0)
-        .unwrap_or(3306);
+        .filter(|p| *p > 0);
     let bind = fields
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "NULL")
         .map(str::to_string);
     (version, port, bind)
+}
+
+/// Return true iff every comma-separated address in `bind` is loopback-only.
+fn is_loopback_bind_address(bind: &str) -> bool {
+    let mut saw_any = false;
+    for raw in bind.split(',') {
+        let addr = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        if addr.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if addr.eq_ignore_ascii_case("localhost") {
+            continue;
+        }
+        match addr.parse::<std::net::IpAddr>() {
+            Ok(ip) if ip.is_loopback() => {}
+            _ => return false,
+        }
+    }
+    saw_any
+}
+
+/// Parse `ss -H -ltnp` lines for listening `mysqld` TCP endpoints `(host, port)`.
+fn parse_ss_mysql_listeners(stdout: &str) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if !line.contains("\"mysqld\"") {
+            continue;
+        }
+        let Some(local) = line.split_whitespace().nth(3) else {
+            continue;
+        };
+        let Some((raw_host, raw_port)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = raw_port.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let entry = (host.to_string(), port);
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn all_listeners_loopback(listeners: &[(String, u16)]) -> bool {
+    !listeners.is_empty()
+        && listeners
+            .iter()
+            .all(|(host, _)| is_loopback_bind_address(host))
+}
+
+fn primary_endpoint_from_listeners(listeners: &[(String, u16)]) -> (Option<u16>, Option<String>) {
+    // Prefer the SQL port (not the MySQL X plugin port 33060) when both are present.
+    let chosen_port = listeners
+        .iter()
+        .map(|(_, p)| *p)
+        .find(|p| *p != 33060)
+        .or_else(|| listeners.first().map(|(_, p)| *p));
+    let Some(port) = chosen_port else {
+        return (None, None);
+    };
+    let mut hosts: Vec<&str> = Vec::new();
+    for (h, p) in listeners {
+        if *p == port && !hosts.contains(&h.as_str()) {
+            hosts.push(h.as_str());
+        }
+    }
+    (Some(port), if hosts.is_empty() { None } else { Some(hosts.join(",")) })
+}
+
+async fn probe_local_mysql_listeners() -> Vec<(String, u16)> {
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        safe_command("ss").args(["-H", "-ltnp"]).output(),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ss_mysql_listeners(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn observe_local_mysql_endpoint(root_password: Option<&str>) -> (Option<u16>, Option<String>) {
+    if let Ok(out) = run_local_mysql_root_sql("SELECT VERSION(), @@port, @@bind_address;", root_password).await {
+        let (_, port, bind) = parse_mysql_runtime_info(&out);
+        if port.is_some() || bind.is_some() {
+            return (port, bind);
+        }
+    }
+    let listeners = probe_local_mysql_listeners().await;
+    primary_endpoint_from_listeners(&listeners)
 }
 
 async fn exec_mysql_stdin(
@@ -1337,10 +1441,12 @@ async fn ensure_mysql_loopback_conf(is_rpm: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let Some(parent) = std::path::Path::new(conf).parent().and_then(|p| p.to_str()) else {
-        return Ok(false);
+        return Err(format!("Invalid MySQL loopback config path: {conf}"));
     };
     if !std::path::Path::new(parent).is_dir() {
-        return Ok(false);
+        return Err(format!(
+            "Expected MySQL drop-in directory {parent} does not exist; cannot guarantee loopback-only binding"
+        ));
     }
     let script = format!(
         "cat <<'EOF' > '{conf}'\n\
@@ -1526,30 +1632,58 @@ async fn install_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value
         ));
     }
 
-    let (mut version, port, mut bind_address) = match run_local_mysql_root_sql(
+    let (mut version, mut port, mut bind_address) = match run_local_mysql_root_sql(
         "SELECT VERSION(), @@port, @@bind_address;",
         req.root_password.as_deref(),
     )
     .await
     {
         Ok(out) => parse_mysql_runtime_info(&out),
-        Err(_) => (
-            pkg::detect_mysqld_version()
-                .await
-                .filter(|(_, m)| !*m)
-                .map(|(v, _)| v),
-            3306,
-            Some("127.0.0.1".to_string()),
-        ),
+        Err(_) => (None, None, None),
     };
+    let listeners = probe_local_mysql_listeners().await;
+    if port.is_none() || bind_address.is_none() {
+        let (obs_port, obs_bind) = primary_endpoint_from_listeners(&listeners);
+        if port.is_none() {
+            port = obs_port;
+        }
+        if bind_address.is_none() {
+            bind_address = obs_bind;
+        }
+    }
     if version.is_none() {
         version = pkg::detect_mysqld_version()
             .await
             .filter(|(_, m)| !*m)
             .map(|(v, _)| v);
     }
-    if bind_address.is_none() {
-        bind_address = Some("127.0.0.1".to_string());
+    if !was_installed {
+        let sql_bind_ok = bind_address.as_deref().is_some_and(is_loopback_bind_address);
+        let ss_bind_ok = listeners.is_empty() || all_listeners_loopback(&listeners);
+        if !sql_bind_ok || !ss_bind_ok {
+            let observed = if !ss_bind_ok {
+                let exposed: Vec<String> = listeners
+                    .iter()
+                    .filter(|(h, _)| !is_loopback_bind_address(h))
+                    .map(|(h, p)| format!("{h}:{p}"))
+                    .collect();
+                exposed.join(", ")
+            } else {
+                bind_address.clone().unwrap_or_else(|| "unknown".to_string())
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                safe_command("systemctl").args(["stop", &unit]).output(),
+            )
+            .await;
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "Freshly installed MySQL is not confirmed loopback-only (observed bind: {observed}); \
+                     stopped {unit} to avoid leaving it exposed."
+                ),
+            ));
+        }
     }
 
     let admin_user = req
@@ -1567,11 +1701,17 @@ async fn install_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value
                 "admin_password is required when bootstrap_admin is true",
             ));
         };
+        let Some(tcp_port) = port else {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "MySQL is running locally but its TCP port could not be determined (check skip-networking)",
+            ));
+        };
         let report = bootstrap_and_verify_local_mysql(
             &admin_user,
             admin_pw,
             req.root_password.as_deref(),
-            port,
+            tcp_port,
         )
         .await?;
         if let Some(rv) = report.version {
@@ -1580,11 +1720,17 @@ async fn install_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value
         bootstrapped = true;
     }
 
-    let ver_label = version.as_deref().unwrap_or("8.4");
+    let ver_label = version.as_deref().unwrap_or("MySQL");
+    let listen_label = match (bind_address.as_deref(), port) {
+        (Some(b), Some(p)) => format!("{b}:{p}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(p)) => format!("port {p}"),
+        (None, None) => "an unknown address".to_string(),
+    };
     let msg = if was_installed {
-        format!("Native MySQL ({ver_label}) is running on 127.0.0.1:{port}")
+        format!("Native MySQL ({ver_label}) is running on {listen_label}")
     } else {
-        format!("Native MySQL ({ver_label}) installed and started on 127.0.0.1:{port}")
+        format!("Native MySQL ({ver_label}) installed and started on {listen_label}")
     };
     tracing::info!("{msg} (bootstrapped={bootstrapped})");
     Ok(Json(serde_json::json!({
@@ -1650,6 +1796,12 @@ async fn connect_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value
     .await
     .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
     let (mut version, port, bind_address) = parse_mysql_runtime_info(&info_out);
+    let Some(port) = port else {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Local MySQL did not report a TCP port (check skip-networking)",
+        ));
+    };
 
     let report = bootstrap_and_verify_local_mysql(
         &admin_user,
@@ -1668,7 +1820,7 @@ async fn connect_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value
         "ok": true,
         "version": version,
         "port": port,
-        "bind_address": bind_address.unwrap_or_else(|| "127.0.0.1".to_string()),
+        "bind_address": bind_address,
         "admin_user": admin_user,
         "bootstrapped": true,
         "message": format!("Connected local MySQL ({ver_label}) on 127.0.0.1:{port}"),
@@ -2708,12 +2860,36 @@ mod tests {
     fn parses_mysql_runtime_info_row() {
         assert_eq!(
             parse_mysql_runtime_info("8.4.8-0ubuntu0.26.04.1\t3306\t127.0.0.1\n"),
-            (Some("8.4.8".to_string()), 3306, Some("127.0.0.1".to_string()))
+            (Some("8.4.8".to_string()), Some(3306), Some("127.0.0.1".to_string()))
         );
         assert_eq!(
             parse_mysql_runtime_info("8.4.4\t3307\t*\n"),
-            (Some("8.4.4".to_string()), 3307, Some("*".to_string()))
+            (Some("8.4.4".to_string()), Some(3307), Some("*".to_string()))
         );
-        assert_eq!(parse_mysql_runtime_info(""), (None, 3306, None));
+        assert_eq!(parse_mysql_runtime_info(""), (None, None, None));
+        assert_eq!(parse_mysql_runtime_info("8.4.4\t0\tNULL\n"), (Some("8.4.4".to_string()), None, None));
+    }
+
+    #[test]
+    fn loopback_bind_and_ss_listener_checks() {
+        assert!(is_loopback_bind_address("127.0.0.1"));
+        assert!(is_loopback_bind_address("::1"));
+        assert!(is_loopback_bind_address("127.0.0.1,::1,localhost"));
+        assert!(!is_loopback_bind_address("*"));
+        assert!(!is_loopback_bind_address("0.0.0.0"));
+        assert!(!is_loopback_bind_address("::"));
+        assert!(!is_loopback_bind_address("127.0.0.1,10.0.0.5"));
+        assert!(!is_loopback_bind_address(""));
+
+        let ss_ok = "LISTEN 0 151 127.0.0.1:33060 0.0.0.0:* users:((\"mysqld\",pid=1,fd=20))\n\
+                     LISTEN 0 151 127.0.0.1:3307 0.0.0.0:* users:((\"mysqld\",pid=1,fd=21))\n\
+                     LISTEN 0 151 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=2,fd=6))\n";
+        let parsed = parse_ss_mysql_listeners(ss_ok);
+        assert!(all_listeners_loopback(&parsed));
+        assert_eq!(primary_endpoint_from_listeners(&parsed), (Some(3307), Some("127.0.0.1".to_string())));
+
+        let ss_exposed = "LISTEN 0 151 127.0.0.1:3306 0.0.0.0:* users:((\"mysqld\",pid=1,fd=21))\n\
+                          LISTEN 0 151 *:33060 *:* users:((\"mysqld\",pid=1,fd=22))\n";
+        assert!(!all_listeners_loopback(&parse_ss_mysql_listeners(ss_exposed)));
     }
 }

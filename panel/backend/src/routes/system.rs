@@ -1061,7 +1061,12 @@ pub async fn install_mysql(
         {
             Ok(result) => {
                 let version = result.get("version").and_then(|v| v.as_str()).map(str::to_string);
-                let port = result.get("port").and_then(|v| v.as_i64()).unwrap_or(3306) as i32;
+                let port = result
+                    .get("port")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p > 0)
+                    .map(i32::from);
                 let bootstrapped = result.get("bootstrapped").and_then(|v| v.as_bool()).unwrap_or(false);
                 let detail = result.get("message").and_then(|v| v.as_str()).map(str::to_string);
                 emit("install", "Installing native MySQL", "done", detail.clone());
@@ -1073,36 +1078,46 @@ pub async fn install_mysql(
                         Some(v) => format!("Connected ({v})"),
                         None => "Connected (native local MySQL)".to_string(),
                     };
-                    match crate::routes::external_db_servers::upsert_local_mysql_server(
-                        &db,
-                        &jwt_secret,
-                        user_id,
-                        server_id,
-                        port,
-                        &admin_user,
-                        &admin_password,
-                        version.as_deref(),
-                        &check_msg,
-                    )
-                    .await
-                    {
-                        Ok(srv) => {
-                            emit(
-                                "register",
-                                "Registering Local MySQL",
-                                "done",
-                                Some(format!("Registered '{}' on 127.0.0.1:{}", srv.name, srv.port)),
-                            );
+                    if let Some(port) = port {
+                        match crate::routes::external_db_servers::upsert_local_mysql_server(
+                            &db,
+                            &jwt_secret,
+                            user_id,
+                            server_id,
+                            port,
+                            &admin_user,
+                            &admin_password,
+                            version.as_deref(),
+                            &check_msg,
+                        )
+                        .await
+                        {
+                            Ok(srv) => {
+                                emit(
+                                    "register",
+                                    "Registering Local MySQL",
+                                    "done",
+                                    Some(format!("Registered '{}' on 127.0.0.1:{}", srv.name, srv.port)),
+                                );
+                            }
+                            Err(e) => {
+                                reg_ok = false;
+                                emit(
+                                    "register",
+                                    "Registering Local MySQL",
+                                    "error",
+                                    Some(format!("MySQL installed, but panel registration failed: {e:?}")),
+                                );
+                            }
                         }
-                        Err(e) => {
-                            reg_ok = false;
-                            emit(
-                                "register",
-                                "Registering Local MySQL",
-                                "error",
-                                Some(format!("MySQL installed, but panel registration failed: {e:?}")),
-                            );
-                        }
+                    } else {
+                        reg_ok = false;
+                        emit(
+                            "register",
+                            "Registering Local MySQL",
+                            "error",
+                            Some("MySQL installed, but the agent did not report a TCP port for registration".to_string()),
+                        );
                     }
                 }
 
@@ -1182,7 +1197,18 @@ pub async fn connect_mysql(
         })?;
 
     let version = result.get("version").and_then(|v| v.as_str());
-    let port = result.get("port").and_then(|v| v.as_i64()).unwrap_or(3306) as i32;
+    let port = result
+        .get("port")
+        .and_then(|v| v.as_i64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .map(i32::from)
+        .ok_or_else(|| {
+            err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Agent did not report a local MySQL TCP port",
+            )
+        })?;
     let check_msg = match version {
         Some(v) => format!("Connected ({v})"),
         None => "Connected (native local MySQL)".to_string(),

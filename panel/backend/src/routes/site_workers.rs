@@ -201,6 +201,12 @@ pub(crate) fn validate_socket_relpath(raw: &str) -> Result<String, ApiError> {
             return Err(err(StatusCode::BAD_REQUEST, "socket_path contains an invalid path segment"));
         }
     }
+    if !(trimmed.starts_with("run/") || trimmed.starts_with("shared/run/")) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "socket_path must live under 'run/' or 'shared/run/' (e.g. 'shared/run/events.sock')",
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -946,5 +952,8 @@ mod tests {
         assert!(validate_socket_relpath("../other/peerjs.sock").is_err());
         assert!(validate_socket_relpath(".hidden/peerjs.sock").is_err());
         assert!(validate_socket_relpath("shared/run/peerjs.pid").is_err());
+        assert!(validate_socket_relpath("peerjs.sock").is_err());
+        assert!(validate_socket_relpath("public/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("shared/peerjs.sock").is_err());
     }
 }

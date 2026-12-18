@@ -403,7 +403,7 @@ pub fn is_safe_exec_start(command: &str, runtime: &str) -> Result<(), String> {
 /// Extract and validate the site-local binary relative path from a Rust `app_command`.
 ///
 /// A Rust site runs a compiled executable inside its own working directory
-/// (e.g. `./opentopeople serve`, `opentopeople serve`, `target/release/app`).
+/// (e.g. `./my-app serve`, `my-app serve`, `target/release/app`).
 /// Leading `/` and host binaries are rejected so a tenant cannot point `ExecStart`
 /// at system tools like `/bin/sh`.
 pub fn rust_binary_relpath(command: &str) -> Result<String, String> {
