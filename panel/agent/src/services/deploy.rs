@@ -743,6 +743,61 @@ fn next_release_id(releases: &PinnedDir) -> String {
     base
 }
 
+/// Carry flat-site data into empty shared directories without following links.
+async fn seed_flat_storage(
+    site: &PinnedDir,
+    shared_root: &PinnedDir,
+    shared_dirs: &[&str],
+) -> Result<(), String> {
+    for shared in shared_dirs {
+        if !shared_is_dir(shared) {
+            continue;
+        }
+        let (Ok((from, name)), Ok((to, to_name))) = (
+            site.parent_of(shared, false),
+            shared_root.parent_of(shared, false),
+        ) else {
+            continue;
+        };
+        let Ok(old) = from.entry(&name) else { continue };
+        if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let (Ok(from_dir), Ok(to_dir)) = (from.child(&name, false), to.child(&to_name, false)) else {
+            continue;
+        };
+        let empty = std::fs::read_dir(to_dir.proc_path()).is_ok_and(|mut d| d.next().is_none());
+        if empty {
+            let src = from_dir.proc_path().join(".");
+            let dst = to_dir.proc_path().join(".");
+            cp_step(&["-a".as_ref(), src.as_os_str(), dst.as_os_str()]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The first native build has no previous release link. Return the managed
+/// processes to the site root without removing the site's existing files.
+fn restore_flat_site(site: &PinnedDir, domain: &str, release_dir: &str, output: &mut String) {
+    use super::app_process::DeployLayout;
+
+    if current_release_target(site).as_deref() != Some(release_dir) {
+        output.push_str("==> Warning: current changed during recovery; left it untouched\n");
+        return;
+    }
+    if let Err(e) = site.entry("current").and_then(std::fs::remove_file) {
+        output.push_str(&format!("==> Warning: could not unlink failed release: {e}\n"));
+    }
+    match super::app_process::restart_app_service_in(domain, DeployLayout::Flat) {
+        Ok(true) => output.push_str("==> Restored flat app service\n"),
+        Ok(false) => output.push_str("==> Warning: flat app service unavailable\n"),
+        Err(e) => output.push_str(&format!("==> Warning: could not restore flat app: {e}\n")),
+    }
+    if let Err(e) = super::site_workers::restart_deploy_workers_in(domain, DeployLayout::Flat) {
+        output.push_str(&format!("==> Warning: could not restore flat workers: {e}\n"));
+    }
+}
+
 /// Read the current target of the site's `current` symlink, if any.
 fn current_release_target(site: &PinnedDir) -> Option<String> {
     site.entry("current")
@@ -1125,73 +1180,96 @@ pub async fn atomic_deploy(
     }
 
     let prev_current = current_release_target(&site);
+    if rust_build.is_some() {
+        if prev_current.is_none() {
+            seed_flat_storage(&site, &shared_root, shared_dirs).await?;
+        }
+        // A failed handoff must never make an unprepared release live.
+        hand_tree_to_web_user(&shared_root.proc_path().to_string_lossy(), &site_dir).await?;
+        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    }
     // Atomic symlink swap: ln -sfn (create temp link then rename for atomicity)
     swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
 
-    // Create compatibility symlink: /var/www/{domain}/public → current/public
-    // This makes atomic deploys transparent to nginx (which serves from /var/www/{domain}/public)
-    let public_link = site.entry("public").map_err(|e| e.to_string())?;
-    let public_target = format!("{site_dir}/current/public");
-    if Path::new(&public_target).exists() {
-        // Remove existing public dir/symlink if it's not already the right symlink
-        let needs_update = std::fs::read_link(&public_link)
-            .map(|t| t != Path::new(&public_target))
-            .unwrap_or(true);
-        if needs_update {
-            if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
-                // First atomic deploy: existing public/ is a real directory — move to shared as backup
-                let backup_dir = shared_root
-                    .entry("_pre_atomic_public_backup")
-                    .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
-                std::fs::rename(&public_link, &backup_dir)
-                    .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
-                output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
-            } else {
-                if let Err(e) = std::fs::remove_file(&public_link)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(format!("Could not replace the public link: {e}"));
+    // Native Rust is reverse-proxied; leave any original public directory alone.
+    if rust_build.is_none() {
+        // Create compatibility symlink: /var/www/{domain}/public → current/public
+        // This makes atomic deploys transparent to nginx (which serves from /var/www/{domain}/public)
+        let public_link = site.entry("public").map_err(|e| e.to_string())?;
+        let public_target = format!("{site_dir}/current/public");
+        if Path::new(&public_target).exists() {
+            // Remove existing public dir/symlink if it's not already the right symlink
+            let needs_update = std::fs::read_link(&public_link)
+                .map(|t| t != Path::new(&public_target))
+                .unwrap_or(true);
+            if needs_update {
+                if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
+                    // First atomic deploy: existing public/ is a real directory — move to shared as backup
+                    let backup_dir = shared_root
+                        .entry("_pre_atomic_public_backup")
+                        .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
+                    std::fs::rename(&public_link, &backup_dir)
+                        .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
+                    output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
+                } else {
+                    if let Err(e) = std::fs::remove_file(&public_link)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("Could not replace the public link: {e}"));
+                    }
                 }
+                std::os::unix::fs::symlink(&public_target, &public_link)
+                    .map_err(|e| format!("Could not link public to the new release: {e}"))?;
+                output_buf.push_str("==> Created public → current/public symlink\n");
             }
-            std::os::unix::fs::symlink(&public_target, &public_link)
-                .map_err(|e| format!("Could not link public to the new release: {e}"))?;
-            output_buf.push_str("==> Created public → current/public symlink\n");
+        } else {
+            // Static and PHP sites are served from `public/`. A release without one
+            // leaves the placeholder page in place (first deploy) or the link from an
+            // earlier release pointing at nothing; either way the deploy would read
+            // as clean over a site that does not show what was deployed. The
+            // non-atomic path says the same.
+            let meta = std::fs::symlink_metadata(&public_link);
+            if meta.as_ref().is_ok_and(|m| m.is_dir()) && panel_owned(&public_link) {
+                output_buf.push_str(
+                    "==> NOTE: this repository has no public/ directory, and static and PHP sites \
+                     are served from one, so visitors still get the placeholder page. Move the \
+                     site's files under public/, or use a runtime that proxies to a process.\n",
+                );
+            } else if meta.is_ok_and(|m| m.file_type().is_symlink()) {
+                output_buf.push_str(
+                    "==> NOTE: this release has no public/ directory, and static and PHP sites \
+                     are served from one, so the site's document root now points at nothing. \
+                     Move the site's files under public/.\n",
+                );
+            }
         }
-    } else {
-        // Static and PHP sites are served from `public/`. A release without one
-        // leaves the placeholder page in place (first deploy) or the link from an
-        // earlier release pointing at nothing; either way the deploy would read
-        // as clean over a site that does not show what was deployed. The
-        // non-atomic path says the same.
-        let meta = std::fs::symlink_metadata(&public_link);
-        if meta.as_ref().is_ok_and(|m| m.is_dir()) && panel_owned(&public_link) {
-            output_buf.push_str(
-                "==> NOTE: this repository has no public/ directory, and static and PHP sites \
-                 are served from one, so visitors still get the placeholder page. Move the \
-                 site's files under public/, or use a runtime that proxies to a process.\n",
-            );
-        } else if meta.is_ok_and(|m| m.file_type().is_symlink()) {
-            output_buf.push_str(
-                "==> NOTE: this release has no public/ directory, and static and PHP sites \
-                 are served from one, so the site's document root now points at nothing. \
-                 Move the site's files under public/.\n",
-            );
-        }
+
+        // Ensure correct ownership. Same split as the non-atomic path: this release
+        // has always been handed to www-data wholesale, which is why `list_releases`
+        // could never read its commit hash back without an ownership exception — and
+        // why an exception was there to be lifted at all.
+        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
     }
 
-    // Ensure correct ownership. Same split as the non-atomic path: this release
-    // has always been handed to www-data wholesale, which is why `list_releases`
-    // could never read its commit hash back without an ownership exception — and
-    // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
-
-    match crate::services::app_process::restart_app_service(domain) {
+    let restore = |output: &mut String| {
+        if rust_build.is_some() && prev_current.is_none() {
+            restore_flat_site(&site, domain, &release_dir, output);
+        } else {
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), output);
+        }
+    };
+    let restarted = crate::services::app_process::restart_app_service(domain);
+    let restarted = match restarted {
+        Ok(false) if rust_build.is_some() => Err("Managed Rust app unavailable".to_owned()),
+        result => result,
+    };
+    match restarted {
         Ok(true) => output_buf.push_str("==> Restarted app service\n"),
         Ok(false) => {}
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart app service: {e}\n"));
-            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
+            restore(&mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1206,7 +1284,7 @@ pub async fn atomic_deploy(
         Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
         Err(e) => {
             output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
-            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
+            restore(&mut output_buf);
             return Ok(DeployResult {
                 success: false,
                 output: output_buf,
@@ -1646,30 +1724,7 @@ pub async fn deploy_release_archive(
 
     // Copy existing shared content from previous release or initial flat site dir.
     copy_from_previous(&site, &releases, &shared_root, &filtered_shared).await?;
-    for shared in &filtered_shared {
-        if !shared_is_dir(shared) {
-            continue;
-        }
-        let (Ok((from, name)), Ok((to, to_name))) = (
-            site.parent_of(shared, false),
-            shared_root.parent_of(shared, false),
-        ) else {
-            continue;
-        };
-        let Ok(old) = from.entry(&name) else { continue };
-        if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir()) {
-            continue;
-        }
-        let (Ok(from_dir), Ok(to_dir)) = (from.child(&name, false), to.child(&to_name, false)) else {
-            continue;
-        };
-        let empty = std::fs::read_dir(to_dir.proc_path()).is_ok_and(|mut d| d.next().is_none());
-        if empty {
-            let src = from_dir.proc_path().join(".");
-            let dst = to_dir.proc_path().join(".");
-            cp_step(&["-a".as_ref(), src.as_os_str(), dst.as_os_str()]).await?;
-        }
-    }
+    seed_flat_storage(&site, &shared_root, &filtered_shared).await?;
     output_buf.push_str(&format!(
         "==> Linked .env and {} shared path(s)\n",
         filtered_shared.len()

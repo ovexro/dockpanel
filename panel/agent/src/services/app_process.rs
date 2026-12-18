@@ -350,23 +350,34 @@ fn effective_working_dir(site_dir: &str, runtime: &str) -> String {
     crate::services::nginx::document_root_for(site_dir, runtime)
 }
 
-/// Rewrite `WorkingDirectory=/var/www/{domain}` to `/var/www/{domain}/current`
-/// once atomic releases are active. Returns `None` when already pointing there.
-fn with_atomic_working_dir(unit: &str, domain: &str) -> Option<String> {
-    let plain = format!("WorkingDirectory=/var/www/{domain}");
-    let atomic = format!("WorkingDirectory=/var/www/{domain}/current");
-    let mut changed = false;
-    let mut out = String::with_capacity(unit.len() + 16);
-    for line in unit.lines() {
-        if line == plain {
-            changed = true;
-            out.push_str(&atomic);
-        } else {
-            out.push_str(line);
+/// A first atomic Rust activation may need to return both services to the flat site.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeployLayout {
+    Atomic,
+    Flat,
+}
+
+impl DeployLayout {
+    pub(super) fn rewrite(self, unit: &str, domain: &str) -> Option<String> {
+        let flat = format!("WorkingDirectory=/var/www/{domain}");
+        let atomic = format!("{flat}/current");
+        let (from, to) = match self {
+            Self::Atomic => (flat, atomic),
+            Self::Flat => (atomic, flat),
+        };
+        let mut changed = false;
+        let mut out = String::with_capacity(unit.len() + 16);
+        for line in unit.lines() {
+            if line == from {
+                changed = true;
+                out.push_str(&to);
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
         }
-        out.push('\n');
+        changed.then_some(out)
     }
-    changed.then_some(out)
 }
 
 /// Restart `domain`'s managed app service if it owns one.
@@ -375,6 +386,10 @@ fn with_atomic_working_dir(unit: &str, domain: &str) -> Option<String> {
 /// updates `WorkingDirectory` to `/current` first so the restarted binary runs
 /// from the newly activated release directory.
 pub fn restart_app_service(domain: &str) -> Result<bool, String> {
+    restart_app_service_in(domain, DeployLayout::Atomic)
+}
+
+pub(super) fn restart_app_service_in(domain: &str, layout: DeployLayout) -> Result<bool, String> {
     if !crate::services::nginx::is_site_live(domain) {
         tracing::info!("Skipping app service restart for parked/disabled site {domain}");
         return Ok(false);
@@ -384,10 +399,10 @@ pub fn restart_app_service(domain: &str) -> Result<bool, String> {
     };
     let unit_path = format!("/etc/systemd/system/{svc}.service");
     let current_path = format!("/var/www/{domain}/current");
-    if std::path::Path::new(&current_path).exists() {
+    if layout == DeployLayout::Flat || std::path::Path::new(&current_path).exists() {
         let unit = std::fs::read_to_string(&unit_path)
             .map_err(|e| format!("{unit_path}: {e}"))?;
-        if let Some(updated) = with_atomic_working_dir(&unit, domain) {
+        if let Some(updated) = layout.rewrite(&unit, domain) {
             std::fs::write(&unit_path, updated)
                 .map_err(|e| format!("{unit_path}: {e}"))?;
             let reload = safe_command_sync("systemctl")
@@ -844,7 +859,16 @@ mod rename_tests {
 
 #[cfg(test)]
 mod rust_runtime_tests {
-    use super::{resolve_exec_start, unit_env_lines, with_atomic_working_dir};
+    use super::{DeployLayout, resolve_exec_start, unit_env_lines};
+
+    #[test]
+    fn flat_rollback_reverts_only_the_owned_working_directory() {
+        let flat = "[Service]\nWorkingDirectory=/var/www/app.test\nExecStart=./app serve\n";
+        let active = DeployLayout::Atomic.rewrite(flat, "app.test").unwrap();
+        assert_eq!(DeployLayout::Flat.rewrite(&active, "app.test").as_deref(), Some(flat));
+        assert_eq!(DeployLayout::Flat.rewrite(&active, "app"), None);
+        assert_eq!(DeployLayout::Flat.rewrite(flat, "app.test"), None);
+    }
 
     #[test]
     fn rust_env_lines_bind_loopback_and_set_server_port() {
@@ -862,8 +886,8 @@ mod rust_runtime_tests {
 
     #[test]
     fn rust_exec_start_normalizes_site_local_binary_paths() {
-        assert_eq!(resolve_exec_start("opentopeople serve", "rust").unwrap(), "./opentopeople serve");
-        assert_eq!(resolve_exec_start("./opentopeople serve", "rust").unwrap(), "./opentopeople serve");
+        assert_eq!(resolve_exec_start("sampleapp serve", "rust").unwrap(), "./sampleapp serve");
+        assert_eq!(resolve_exec_start("./sampleapp serve", "rust").unwrap(), "./sampleapp serve");
         assert_eq!(resolve_exec_start("./bin/web --threads 4", "rust").unwrap(), "./bin/web --threads 4");
         assert_eq!(resolve_exec_start("mybin", "rust").unwrap(), "./mybin");
         assert!(resolve_exec_start("/bin/sh -c id", "rust").is_err());
@@ -872,8 +896,8 @@ mod rust_runtime_tests {
     #[test]
     fn atomic_working_dir_switches_once_and_is_idempotent() {
         let base = "[Service]\nWorkingDirectory=/var/www/app.test\nExecStart=./app serve\n";
-        let moved = with_atomic_working_dir(base, "app.test").unwrap();
+        let moved = DeployLayout::Atomic.rewrite(base, "app.test").unwrap();
         assert_eq!(moved, "[Service]\nWorkingDirectory=/var/www/app.test/current\nExecStart=./app serve\n");
-        assert_eq!(with_atomic_working_dir(&moved, "app.test"), None);
+        assert_eq!(DeployLayout::Atomic.rewrite(&moved, "app.test"), None);
     }
 }

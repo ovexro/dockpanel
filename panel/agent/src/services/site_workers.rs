@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::safe_cmd::{safe_command, safe_command_sync};
 use crate::services::ownership::{self, Owner};
 
-use super::command_filter;
+use super::{app_process::DeployLayout, command_filter};
 
 pub const WORKER_PREFIX: &str = "dockpanel-worker-";
 const AGENT_BIN: &str = "/usr/local/bin/dockpanel-agent";
@@ -448,23 +448,6 @@ fn with_run_user(unit: &str, user: &str, group: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-fn with_atomic_working_dir(unit: &str, domain: &str) -> Option<String> {
-    let plain = format!("WorkingDirectory=/var/www/{domain}");
-    let atomic = format!("WorkingDirectory=/var/www/{domain}/current");
-    let mut changed = false;
-    let mut out = String::with_capacity(unit.len() + 16);
-    for line in unit.lines() {
-        if line == plain {
-            changed = true;
-            out.push_str(&atomic);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    changed.then_some(out)
-}
-
 fn with_enabled_header(unit: &str, enabled: bool) -> Option<String> {
     let want = format!("# DockPanel-Enabled: {enabled}");
     let mut changed = false;
@@ -714,7 +697,7 @@ pub async fn action_worker(
         let mut dirty = false;
         if current_exists
             && matches!(action, "start" | "restart")
-            && let Some(updated) = with_atomic_working_dir(&content, domain)
+            && let Some(updated) = DeployLayout::Atomic.rewrite(&content, domain)
         {
             content = updated;
             dirty = true;
@@ -935,13 +918,17 @@ pub async fn worker_logs(
 // ── Site lifecycle hooks ─────────────────────────────────────────────────────
 
 fn upgrade_atomic_working_dirs(domain: &str, units: &[OwnedWorkerUnit]) -> Result<(), String> {
-    if !Path::new(&format!("/var/www/{domain}/current")).exists() {
+    set_working_dirs(domain, units, DeployLayout::Atomic)
+}
+
+fn set_working_dirs(domain: &str, units: &[OwnedWorkerUnit], layout: DeployLayout) -> Result<(), String> {
+    if layout == DeployLayout::Atomic && !Path::new(&format!("/var/www/{domain}/current")).exists() {
         return Ok(());
     }
     let mut changed = false;
     for u in units {
         let Ok(content) = std::fs::read_to_string(&u.path) else { continue };
-        if let Some(updated) = with_atomic_working_dir(&content, domain) {
+        if let Some(updated) = layout.rewrite(&content, domain) {
             std::fs::write(&u.path, updated).map_err(|e| format!("{}: {e}", u.path))?;
             changed = true;
         }
@@ -955,6 +942,10 @@ fn upgrade_atomic_working_dirs(domain: &str, units: &[OwnedWorkerUnit]) -> Resul
 /// Restart every enabled worker of `domain` configured with `restart_on_deploy`.
 /// Called after atomic deploys, prebuilt release uploads, git deploys, and rollbacks.
 pub fn restart_deploy_workers(domain: &str) -> Result<usize, String> {
+    restart_deploy_workers_in(domain, DeployLayout::Atomic)
+}
+
+pub(super) fn restart_deploy_workers_in(domain: &str, layout: DeployLayout) -> Result<usize, String> {
     if !crate::services::nginx::is_site_live(domain) {
         tracing::info!("Skipping deploy worker restart for parked/disabled site {domain}");
         return Ok(0);
@@ -966,7 +957,7 @@ pub fn restart_deploy_workers(domain: &str) -> Result<usize, String> {
     if units.is_empty() {
         return Ok(0);
     }
-    upgrade_atomic_working_dirs(domain, &units)?;
+    set_working_dirs(domain, &units, layout)?;
     for u in &units {
         systemctl_sync(&["restart", &u.unit])?;
     }
@@ -1112,9 +1103,9 @@ mod tests {
     fn sample_spec() -> WorkerSpec {
         WorkerSpec {
             worker_id: "550e8400-e29b-41d4-a716-446655440000".into(),
-            domain: "opentopeople.pt".into(),
+            domain: "old.example.test".into(),
             name: "queue".into(),
-            command: "./opentopeople queue:work database --queue=default,webpush --sleep=3".into(),
+            command: "./sampleapp queue:work database --queue=default,webpush --sleep=3".into(),
             runtime: "rust".into(),
             numprocs: 2,
             memory_mb: 512,
@@ -1167,15 +1158,15 @@ mod tests {
 
         let exec = resolve_worker_exec_start(&spec.command, &spec.runtime).unwrap();
         let web = crate::safe_cmd::web_user_name();
-        let unit = render_worker_unit(&spec, 0, web, web, "/var/www/opentopeople.pt/current", &exec);
+        let unit = render_worker_unit(&spec, 0, web, web, "/var/www/old.example.test/current", &exec);
         assert!(unit.contains("# DockPanel-Worker-Socket: shared/run/peerjs.sock\n"));
         assert!(unit.contains("UMask=0077\n"));
-        assert!(unit.contains("Environment=WORKER_SOCKET=/var/www/opentopeople.pt/shared/run/peerjs.sock\n"));
-        assert!(unit.contains("Environment=DOCKPANEL_UNLINK_SOCKET=/var/www/opentopeople.pt/shared/run/peerjs.sock\n"));
-        assert!(unit.contains("ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/opentopeople.pt/.env -- node ops/peerjs/server.cjs\n"));
+        assert!(unit.contains("Environment=WORKER_SOCKET=/var/www/old.example.test/shared/run/peerjs.sock\n"));
+        assert!(unit.contains("Environment=DOCKPANEL_UNLINK_SOCKET=/var/www/old.example.test/shared/run/peerjs.sock\n"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/old.example.test/.env -- node ops/peerjs/server.cjs\n"));
 
         // Dedicated SFTP site user uses UMask=0007 so nginx group can connect via 02750 socket dir.
-        let isolated = render_worker_unit(&spec, 0, "sftp30001", "sftpg30001", "/var/www/opentopeople.pt/current", &exec);
+        let isolated = render_worker_unit(&spec, 0, "sftp30001", "sftpg30001", "/var/www/old.example.test/current", &exec);
         assert!(isolated.contains("UMask=0007\n"));
     }
 
@@ -1183,20 +1174,20 @@ mod tests {
     fn renders_hardened_rust_worker_unit_without_environment_file() {
         let spec = sample_spec();
         let exec = resolve_worker_exec_start(&spec.command, &spec.runtime).unwrap();
-        let unit = render_worker_unit(&spec, 0, "www-data", "www-data", "/var/www/opentopeople.pt/current", &exec);
-        assert!(unit.contains("# DockPanel-Domain: opentopeople.pt\n"));
+        let unit = render_worker_unit(&spec, 0, "www-data", "www-data", "/var/www/old.example.test/current", &exec);
+        assert!(unit.contains("# DockPanel-Domain: old.example.test\n"));
         assert!(unit.contains("# DockPanel-Worker-Id: 550e8400-e29b-41d4-a716-446655440000\n"));
         assert!(unit.contains("# DockPanel-Worker-Name: queue\n"));
         assert!(unit.contains("# DockPanel-Worker-Index: 0\n"));
         assert!(unit.contains("# DockPanel-Restart-On-Deploy: true\n"));
         assert!(unit.contains("# DockPanel-Enabled: true\n"));
-        assert!(unit.contains("WorkingDirectory=/var/www/opentopeople.pt/current\n"));
-        assert!(unit.contains("ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/opentopeople.pt/.env -- ./opentopeople queue:work database --queue=default,webpush --sleep=3\n"));
+        assert!(unit.contains("WorkingDirectory=/var/www/old.example.test/current\n"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/old.example.test/.env -- ./sampleapp queue:work database --queue=default,webpush --sleep=3\n"));
         assert!(unit.contains("TimeoutStopSec=60\n"));
         assert!(unit.contains("KillSignal=SIGTERM\n"));
         assert!(unit.contains("CapabilityBoundingSet=\n"));
         assert!(unit.contains("NoNewPrivileges=true\n"));
-        assert!(unit.contains("ReadWritePaths=/var/www/opentopeople.pt\n"));
+        assert!(unit.contains("ReadWritePaths=/var/www/old.example.test\n"));
         assert!(!unit.contains("EnvironmentFile="));
         assert!(!unit.contains("Environment=PORT="));
 
@@ -1211,8 +1202,8 @@ mod tests {
     #[test]
     fn resolves_exec_start_for_all_supported_runtimes() {
         assert_eq!(
-            resolve_worker_exec_start("opentopeople schedule:work", "rust").unwrap(),
-            "./opentopeople schedule:work"
+            resolve_worker_exec_start("sampleapp schedule:work", "rust").unwrap(),
+            "./sampleapp schedule:work"
         );
         assert_eq!(
             resolve_worker_exec_start("node ops/peerjs/server.cjs", "node").unwrap(),
@@ -1240,18 +1231,19 @@ mod tests {
     fn rename_and_atomic_dir_rewrites_stay_domain_exact() {
         let spec = sample_spec();
         let exec = resolve_worker_exec_start(&spec.command, &spec.runtime).unwrap();
-        let unit = render_worker_unit(&spec, 0, "www-data", "www-data", "/var/www/opentopeople.pt", &exec);
+        let unit = render_worker_unit(&spec, 0, "www-data", "www-data", "/var/www/old.example.test", &exec);
 
-        let atomic = with_atomic_working_dir(&unit, "opentopeople.pt").unwrap();
-        assert!(atomic.contains("WorkingDirectory=/var/www/opentopeople.pt/current\n"));
-        assert_eq!(with_atomic_working_dir(&atomic, "opentopeople.pt"), None);
+        let atomic = DeployLayout::Atomic.rewrite(&unit, "old.example.test").unwrap();
+        assert!(atomic.contains("WorkingDirectory=/var/www/old.example.test/current\n"));
+        assert_eq!(DeployLayout::Atomic.rewrite(&atomic, "old.example.test"), None);
+        assert_eq!(DeployLayout::Flat.rewrite(&atomic, "old.example.test"), Some(unit));
 
-        let renamed = with_domain(&atomic, "opentopeople.pt", "app.opentopeople.com");
-        assert!(renamed.contains("# DockPanel-Domain: app.opentopeople.com\n"));
-        assert!(renamed.contains("Description=DockPanel Worker: app.opentopeople.com (queue #0)\n"));
-        assert!(renamed.contains("WorkingDirectory=/var/www/app.opentopeople.com/current\n"));
-        assert!(renamed.contains("ReadWritePaths=/var/www/app.opentopeople.com\n"));
-        assert!(!renamed.contains("opentopeople.pt"));
+        let renamed = with_domain(&atomic, "old.example.test", "new.example.test");
+        assert!(renamed.contains("# DockPanel-Domain: new.example.test\n"));
+        assert!(renamed.contains("Description=DockPanel Worker: new.example.test (queue #0)\n"));
+        assert!(renamed.contains("WorkingDirectory=/var/www/new.example.test/current\n"));
+        assert!(renamed.contains("ReadWritePaths=/var/www/new.example.test\n"));
+        assert!(!renamed.contains("old.example.test"));
 
         let prefix_safe = with_domain("ReadWritePaths=/var/www/a.com.au\nReadWritePaths=/var/www/a.com\n", "a.com", "b.org");
         assert_eq!(prefix_safe, "ReadWritePaths=/var/www/a.com.au\nReadWritePaths=/var/www/b.org\n");
