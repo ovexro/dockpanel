@@ -412,11 +412,14 @@ pub fn restart_app_service(domain: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The folders a package install writes to, directly under the site folder.
-fn dependency_dirs(runtime: &str) -> &'static [&'static str] {
+/// The folders the site's user needs to write in, directly under the site
+/// folder: where a package install puts its files, and `data/` for what the app
+/// itself keeps (a sqlite file, uploads). The folder stays root's, so these are
+/// the only places the app and the site terminal can create files.
+fn app_writable_dirs(runtime: &str) -> &'static [&'static str] {
     match runtime {
-        "node" => &["node_modules", ".npm"],
-        "python" => &["venv"],
+        "node" => &["node_modules", ".npm", "data"],
+        "python" => &["venv", "data"],
         _ => &[],
     }
 }
@@ -618,7 +621,7 @@ WantedBy=multi-user.target
     // The site folder itself stays root's (an SFTP chroot needs that, and it keeps
     // the app from moving a root-owned `.git`), so its owner cannot make these:
     // make them here and the handover below gives them away.
-    for dir in dependency_dirs(runtime) {
+    for dir in app_writable_dirs(runtime) {
         if let Err(e) = std::fs::create_dir_all(format!("{site_dir}/{dir}")) {
             tracing::warn!("Could not create {site_dir}/{dir}: {e}");
         }
@@ -717,6 +720,21 @@ mod path_line_tests {
         // A space would split the line into a second variable.
         assert!(!line.contains(' '));
         assert_eq!(unit_path_line("/var/www/a.test", "node"), "");
+    }
+}
+
+#[cfg(test)]
+mod writable_dirs_tests {
+    use super::app_writable_dirs;
+
+    #[test]
+    fn node_and_python_get_their_packages_dir_and_data() {
+        assert_eq!(app_writable_dirs("node"), ["node_modules", ".npm", "data"]);
+        assert_eq!(app_writable_dirs("python"), ["venv", "data"]);
+        // A site that is not a managed process gets nothing made for it.
+        for runtime in ["php", "static", "proxy"] {
+            assert!(app_writable_dirs(runtime).is_empty(), "{runtime}");
+        }
     }
 }
 

@@ -31,6 +31,22 @@ export function formatDate(dateStr: string): string {
   });
 }
 
+/** A log line's own timestamp for display. The journal gives an ISO 8601 stamp
+ *  (`2026-12-16T10:11:12.123456+02:00`), shown as a short local time; a syslog
+ *  stamp (`Dec 16 10:11:12`) has no year and is already short, so it stays. */
+export function formatLogTime(stamp: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(stamp)) return stamp;
+  const d = new Date(stamp);
+  if (Number.isNaN(d.getTime())) return stamp;
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 /** Format bytes/sec to human-readable rate string. */
 export function formatRate(bytesPerSec: number): string {
   if (bytesPerSec < 1024) return `${bytesPerSec.toFixed(0)} B/s`;

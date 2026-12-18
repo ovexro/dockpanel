@@ -390,6 +390,15 @@ async fn auto_updates_status() -> Result<Json<serde_json::Value>, ApiErr> {
 }
 
 async fn enable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
+    // The RHEL family has no `/etc/apt`: its timer is `dnf-automatic`'s.
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        crate::services::host_env::enable_rpm_auto_updates()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        tracing::info!("Auto-updates enabled (dnf-automatic)");
+        return Ok(ok("Automatic security updates enabled"));
+    }
+
     // Install unattended-upgrades if not present. Unsandboxed: apt-get install
     // writes to /var/lib/dpkg + /usr.
     let _ = safe_command_unsandboxed("sh", &[])
@@ -406,6 +415,14 @@ async fn enable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
 }
 
 async fn disable_auto_updates() -> Result<Json<serde_json::Value>, ApiErr> {
+    if crate::services::pkg::manager().await == crate::services::pkg::PkgMgr::Rpm {
+        crate::services::host_env::disable_rpm_auto_updates()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        tracing::info!("Auto-updates disabled (dnf-automatic)");
+        return Ok(ok("Automatic security updates disabled"));
+    }
+
     let config = "APT::Periodic::Update-Package-Lists \"0\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n";
     tokio::fs::write("/etc/apt/apt.conf.d/20auto-upgrades", config).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {e}")))?;

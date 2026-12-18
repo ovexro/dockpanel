@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.270.0]
+
+### Fixed — one site down no longer stops every deploy
+
+- A deploy (manual, webhook or scheduled, for a site or a Git deploy) was refused while ANY major or critical incident was open anywhere on the panel, and a monitor that goes down opens one by itself. So one site down, or another account's site down, stopped everyone's deploys. The block now applies only to the site whose own monitor has the open incident, or, for a Git deploy, to a monitor of the same account on the same domain. A manually created incident no longer blocks deploys. The behaviour is now written down in the Incidents guide.
+
+### Fixed — source build on a low-memory box
+
+- `BUILD_FROM_SOURCE` installs now make sure RAM plus swap reaches 4 GB before compiling, by adding a temporary swap file for the gap. Before, a swap file was added only under 1.5 GB of RAM, and a 4 GB box without swap ran out of memory while building the API and froze.
+
+## [2.269.0]
+
+### Added — a `data/` folder for a Node.js or Python site
+
+- The panel makes `data/` in a node or python site folder for the site's user, next to `node_modules`, `.npm` or `venv`. The site folder itself stays root's, so an app that wrote a sqlite file or uploads next to its code got "permission denied"; it can now keep them in `data/`. An existing site gets the folder the next time its app is saved.
+
+### Fixed — automatic updates on AlmaLinux, Rocky and other RPM hosts
+
+- Settings → Services → Automatic updates did nothing on an RPM host: Enable ran `apt-get` and tried to write an APT file, which AlmaLinux has no folder for, so it failed with "No such file or directory" and installed nothing. It now installs `dnf-automatic`, makes it apply what it downloads (`apply_updates = yes`), starts the timer, and says "enabled" only when the host reports the updates as on. Disable stops every update timer and checks the same way. A step that fails returns its own error.
+
+### Fixed — a slow DNS answer landed in the zone you had moved to
+
+- On the DNS page, opening a zone's Transfers (or its records, or its DNSSEC status) and switching to another zone before the answer came back put the first zone's data on the zone now shown. The Transfers form then held the first zone's `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` addresses, and Save wrote them to the second zone. An answer for a zone you have left is now dropped.
+
+### Fixed — the Mail page's Logs tab shows a short time
+
+- Where the host logs through the journal and no syslog daemon writes `mail.log`, each line on the Logs tab began with the journal's full ISO stamp (`2026-12-16T10:11:12.123456+02:00`). It now shows the time in your own time zone, such as `Dec 16, 10:11:12`. Hosts with a mail log file already showed a short stamp and are unchanged.
+
 ## [2.268.0]
 
 ### Added — the start command and port of a Node.js or Python site can be changed

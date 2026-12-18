@@ -221,7 +221,8 @@ export default function SiteAppCard<S extends AppSite>({
                 <code className="font-mono">venv/bin/pip install -r requirements.txt</code>
               </>
             )}
-            , then save again.
+            , then save again. The site folder itself is not writable by the app: keep what it writes
+            (a sqlite file, uploads) in <code className="font-mono">data/</code>.
           </>
         )}
       </p>

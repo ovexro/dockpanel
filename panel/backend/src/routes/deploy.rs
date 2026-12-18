@@ -236,14 +236,8 @@ pub async fn trigger(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    // Check for active critical/major incidents — block deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of this site's own monitor blocks the deploy
+    if crate::helpers::site_has_open_incident(&state.db, id).await {
         return Err(err(StatusCode::CONFLICT,
             "Deploy blocked: active critical/major incident in progress. Resolve the incident first."));
     }
@@ -458,14 +452,8 @@ pub async fn webhook(
         None => (String::new(), None),
     };
 
-    // Check for active critical/major incidents — skip webhook deploy during outage
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')"
-    ).fetch_one(&state.db).await.unwrap_or((0,));
-
-    if active_incidents.0 > 0 {
+    // An open critical/major incident of this site's own monitor skips the webhook deploy
+    if crate::helpers::site_has_open_incident(&state.db, site_id).await {
         tracing::warn!("Deploy blocked for {domain}: active incident in progress");
         return Ok(Json(serde_json::json!({ "ok": false, "message": "Deploy skipped: active incident" })));
     }
@@ -880,22 +868,13 @@ pub async fn upload_release(
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
     }
 
-    let active_incidents: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM managed_incidents \
-         WHERE status NOT IN ('resolved', 'postmortem') \
-         AND severity IN ('critical', 'major')",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or((0,));
-    if active_incidents.0 > 0 {
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    if crate::helpers::site_has_open_incident(&state.db, id).await {
         return Err(err(
             StatusCode::CONFLICT,
             "Deploy blocked: active critical/major incident in progress. Resolve the incident first.",
         ));
     }
-
-    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
     let (runtime, app_command, ssl_enabled): (String, Option<String>, bool) = sqlx::query_as(
         "SELECT runtime, app_command, ssl_enabled FROM sites WHERE id = $1",

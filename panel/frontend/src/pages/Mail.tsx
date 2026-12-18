@@ -6,6 +6,7 @@ import ProvisionLog from "../components/ProvisionLog";
 import { PrereqCallout, type PrereqResult } from "../components/Prerequisite";
 import { InfoTip } from "../components/FieldHelp";
 import ConfirmDialog from "../components/ConfirmDialog";
+import { formatLogTime } from "../utils/format";
 
 interface MailServiceState {
   installed: boolean;
@@ -1456,7 +1457,7 @@ export default function Mail() {
                           <div className="divide-y divide-dark-600 max-h-96 overflow-y-auto">
                             {mailLogs.recent.map((entry, i) => (
                               <div key={i} className="px-5 py-2 flex items-start gap-3">
-                                <span className="text-xs text-dark-300 font-mono shrink-0 mt-0.5">{entry.time}</span>
+                                <span className="text-xs text-dark-300 font-mono shrink-0 mt-0.5">{formatLogTime(entry.time)}</span>
                                 <span className={`text-xs font-mono break-all ${entry.level === "error" ? "text-danger-400" : "text-dark-200"}`}>{entry.message}</span>
                               </div>
                             ))}

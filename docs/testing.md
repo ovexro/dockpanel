@@ -1,6 +1,6 @@
 # How DockPanel Is Tested
 
-> **Reflects v2.268.0.** The version stamp, the template count and every
+> **Reflects v2.270.0.** The version stamp, the template count and every
 > assertion total on this page are checked against the source by
 > `tests/docs-claims-pin-e2e.sh`, so this page cannot quietly fall behind the
 > code it describes.
@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-nine suites, **5465 assertions**, all green at the current commit:
+survivable. Two-hundred-ten suites, **5472 assertions**:
 
 | Suite | Assertions |
 |---|---|
@@ -499,6 +499,7 @@ survivable. Two-hundred-nine suites, **5465 assertions**, all green at the curre
 | `reachable-controls-pin-e2e.sh` | 37 |
 | `clearable-fields-pin-e2e.sh` | 27 |
 | `deploy-gate-coverage-pin-e2e.sh` | 15 |
+| `deploy-incident-gate-scope-pin-e2e.sh` | 7 |
 | `site-runtime-workdir-pin-e2e.sh` | 10 |
 | `site-clone-root-pin-e2e.sh` | 3 |
 | `web-owner-everywhere-pin-e2e.sh` | 13 |

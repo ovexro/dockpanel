@@ -47,6 +47,10 @@ An initial timeline entry is created automatically, and email subscribers are no
 
 When a monitor detects downtime, DockPanel creates an auto-incident automatically. These appear on the status page alongside manually created incidents. When the monitor recovers, the auto-incident is resolved.
 
+### Incidents and deploys
+
+While an auto-incident of **major** or **critical** severity is open, DockPanel refuses to deploy the site its monitor belongs to (manual, webhook and scheduled deploys), and a Git deploy on the same domain whose monitor is owned by the same account. Other sites, and other accounts' sites, are not affected, and a manually created incident does not block anything. Resolving the incident, or the monitor recovering, lifts the block.
+
 ## Incident Timeline and Updates
 
 The timeline is a chronological log of everything that happened during an incident. Each update records the status at that moment, a message, and who posted it.

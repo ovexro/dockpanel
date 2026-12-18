@@ -821,9 +821,231 @@ pub async fn is_auto_updates_enabled() -> bool {
     }
 }
 
+/// The timers the RHEL family's package ships. `dnf-automatic-install.timer`
+/// installs updates whatever `automatic.conf` says; the other two obey
+/// `apply_updates`, which the package leaves at `no`.
+const DNF_AUTOMATIC_TIMERS: [&str; 3] = [
+    "dnf-automatic-install.timer",
+    "dnf-automatic.timer",
+    "dnf5-automatic.timer",
+];
+
+/// Is this unit file known to systemd? A timer that is merely disabled still is.
+async fn systemd_unit_file_exists(unit: &str) -> bool {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(["list-unit-files", "--no-legend", unit]);
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+
+async fn systemctl_ok(args: &[&str]) -> Result<(), String> {
+    let mut cmd = safe_command("systemctl");
+    cmd.args(args);
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| format!("systemctl {} timed out", args.join(" ")))?
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "systemctl {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// `automatic.conf` with `apply_updates = yes` under `[commands]`: the existing
+/// line is rewritten, or one is added (with the section, if the file has none).
+/// Every other line is kept as it was.
+pub(crate) fn dnf_automatic_with_apply_updates(content: &str) -> String {
+    const LINE: &str = "apply_updates = yes";
+    let mut out: Vec<String> = Vec::new();
+    let mut in_commands = false;
+    let mut after_header: Option<usize> = None;
+    let mut written = false;
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_commands = t[1..t.len() - 1].trim().eq_ignore_ascii_case("commands");
+            out.push(raw.to_string());
+            if in_commands && after_header.is_none() {
+                after_header = Some(out.len());
+            }
+            continue;
+        }
+        if in_commands
+            && !t.starts_with('#')
+            && !t.starts_with(';')
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("apply_updates"))
+        {
+            // The last `apply_updates` wins when read back, so a repeat is dropped.
+            if !written {
+                out.push(LINE.to_string());
+                written = true;
+            }
+            continue;
+        }
+        out.push(raw.to_string());
+    }
+    if !written {
+        match after_header {
+            Some(i) => out.insert(i, LINE.to_string()),
+            None => {
+                out.push("[commands]".to_string());
+                out.push(LINE.to_string());
+            }
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+/// What `write_file_unsandboxed` runs: `$1` is the content in base64, `$2` the
+/// file. It rewrites the file in place, so an existing file keeps its owner,
+/// mode and SELinux label.
+const WRITE_FILE_SCRIPT: &str = r#"set -e; umask 022; printf %s "$1" | base64 -d > "$2""#;
+
+/// Write a file the agent's sandbox keeps read-only (`/etc/dnf` is not among its
+/// `ReadWritePaths`) by running the write outside it, as `write_php_ini_dropin`
+/// does. The content travels as base64 so it can hold any character.
+async fn write_file_unsandboxed(path: &str, content: &str) -> Result<(), String> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+    let mut cmd = safe_command_unsandboxed("bash", &[]);
+    cmd.args(["-c", WRITE_FILE_SCRIPT, "_", &encoded, path]);
+    let out = cmd.output().await.map_err(|e| format!("Failed to write {path}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to write {path}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Turn automatic updates on for the RHEL family: install the package, make
+/// sure the timer will apply what it downloads, and start the timer. Ends by
+/// asking `is_auto_updates_enabled`, the same judge the status page uses, so
+/// "enabled" is only ever said when the host really is.
+pub async fn enable_rpm_auto_updates() -> Result<(), String> {
+    crate::services::pkg::install(&["unattended-upgrades"]).await?;
+
+    let timer = if systemd_unit_file_exists("dnf-automatic-install.timer").await {
+        "dnf-automatic-install.timer"
+    } else {
+        let timer = if systemd_unit_file_exists("dnf5-automatic.timer").await {
+            "dnf5-automatic.timer"
+        } else if systemd_unit_file_exists("dnf-automatic.timer").await {
+            "dnf-automatic.timer"
+        } else {
+            return Err("dnf-automatic is installed but ships no update timer".into());
+        };
+        let conf = "/etc/dnf/automatic.conf";
+        let current = tokio::fs::read_to_string(conf).await.unwrap_or_default();
+        write_file_unsandboxed(conf, &dnf_automatic_with_apply_updates(&current)).await?;
+        timer
+    };
+    systemctl_ok(&["enable", "--now", timer]).await?;
+
+    if is_auto_updates_enabled().await {
+        Ok(())
+    } else {
+        Err(format!("{timer} was started but the host does not report automatic updates as on"))
+    }
+}
+
+/// Turn automatic updates off for the RHEL family: stop every update timer the
+/// package ships, then confirm the host no longer reports them as on.
+pub async fn disable_rpm_auto_updates() -> Result<(), String> {
+    for timer in DNF_AUTOMATIC_TIMERS {
+        if systemd_unit_file_exists(timer).await {
+            systemctl_ok(&["disable", "--now", timer]).await?;
+        }
+    }
+    if is_auto_updates_enabled().await {
+        Err("an update timer is still active after disabling it".into())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnf_automatic_apply_updates_is_rewritten_in_place() {
+        let stock = "[commands]\n# What kind of update to use\nupgrade_type = default\napply_updates = no\n\n[emitters]\nemit_via = stdio\n";
+        let got = dnf_automatic_with_apply_updates(stock);
+        assert_eq!(
+            got,
+            "[commands]\n# What kind of update to use\nupgrade_type = default\napply_updates = yes\n\n[emitters]\nemit_via = stdio\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+        assert!(!dnf_automatic_applies_updates(stock));
+    }
+
+    #[test]
+    fn dnf_automatic_apply_updates_is_added_where_it_is_missing() {
+        let no_key = "[commands]\nupgrade_type = default\n[emitters]\nemit_via = stdio\n";
+        let got = dnf_automatic_with_apply_updates(no_key);
+        assert_eq!(
+            got,
+            "[commands]\napply_updates = yes\nupgrade_type = default\n[emitters]\nemit_via = stdio\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+
+        let no_section = dnf_automatic_with_apply_updates("[emitters]\nemit_via = stdio\n");
+        assert_eq!(no_section, "[emitters]\nemit_via = stdio\n[commands]\napply_updates = yes\n");
+        assert!(dnf_automatic_applies_updates(&no_section));
+
+        let empty = dnf_automatic_with_apply_updates("");
+        assert_eq!(empty, "[commands]\napply_updates = yes\n");
+    }
+
+    #[test]
+    fn dnf_automatic_apply_updates_leaves_other_sections_and_comments_alone() {
+        let conf = "[emitters]\napply_updates = no\n[commands]\n# apply_updates = no\napply_updates = no\napply_updates = no\n";
+        let got = dnf_automatic_with_apply_updates(conf);
+        assert_eq!(
+            got,
+            "[emitters]\napply_updates = no\n[commands]\n# apply_updates = no\napply_updates = yes\n"
+        );
+        assert!(dnf_automatic_applies_updates(&got));
+        // Running it again changes nothing.
+        assert_eq!(dnf_automatic_with_apply_updates(&got), got);
+    }
+
+    /// The script itself, run for real on a temp file: content with quotes,
+    /// `$` and newlines arrives byte for byte, and an existing file is rewritten
+    /// in place (same inode), not replaced.
+    #[test]
+    fn write_file_script_writes_content_exactly_and_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("dockpanel-test-write-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("automatic.conf");
+        std::fs::write(&file, "old\n").unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let content = "[commands]\napply_updates = yes\nx = \"a $b `c` 'd'\"\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+        let status = std::process::Command::new("bash")
+            .args(["-c", WRITE_FILE_SCRIPT, "_", &encoded, file.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn detect_ca_bundle_picks_first_present_and_falls_back() {

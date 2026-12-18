@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import ConfirmDialog from "../components/ConfirmDialog";
@@ -86,6 +86,10 @@ const RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"];
 export default function Dns() {
   const [zones, setZones] = useState<DnsZone[]>([]);
   const [selectedZone, setSelectedZone] = useState<DnsZone | null>(null);
+  // The zone on screen right now. A response for a zone the operator has since
+  // left must not be written into the page: its transfer addresses would sit in
+  // the form of the zone now shown, and Save would put them on that zone.
+  const activeZoneId = useRef<string | null>(null);
   const [records, setRecords] = useState<DnsRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingRecords, setLoadingRecords] = useState(false);
@@ -187,6 +191,7 @@ export default function Dns() {
   };
 
   const selectZone = async (zone: DnsZone) => {
+    activeZoneId.current = zone.id;
     setSelectedZone(zone);
     setLoadingRecords(true);
     setSelectedRecords(new Set());
@@ -201,13 +206,15 @@ export default function Dns() {
     try {
       const data = await api.get<{ records: DnsRecord[] }>(`/dns/zones/${zone.id}/records`);
       const recs = data.records || [];
-      setRecords(recs);
       setZoneCounts(prev => ({ ...prev, [zone.id]: recs.length }));
+      if (activeZoneId.current === zone.id) setRecords(recs);
     } catch (e) {
-      setMessage({ text: e instanceof Error ? e.message : "Failed to load records", type: "error" });
-      setRecords([]);
+      if (activeZoneId.current === zone.id) {
+        setMessage({ text: e instanceof Error ? e.message : "Failed to load records", type: "error" });
+        setRecords([]);
+      }
     } finally {
-      setLoadingRecords(false);
+      if (activeZoneId.current === zone.id) setLoadingRecords(false);
     }
     // Load DNSSEC for both Cloudflare and PowerDNS; analytics/settings for Cloudflare
     setCfSettings(null);
@@ -331,7 +338,7 @@ export default function Dns() {
     if (type === "delete-zone" && data) {
       try {
         await api.delete(`/dns/zones/${data.id}`);
-        if (selectedZone?.id === data.id) { setSelectedZone(null); setRecords([]); }
+        if (selectedZone?.id === data.id) { activeZoneId.current = null; setSelectedZone(null); setRecords([]); }
         loadZones();
       } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Delete failed", type: "error" }); }
     } else if (type === "delete-record" && selectedZone && data) {
@@ -498,9 +505,9 @@ export default function Dns() {
   const loadDnssec = async (zoneId: string) => {
     try {
       const data = await api.get<DnssecStatus>(`/dns/zones/${zoneId}/dnssec`);
-      setDnssec(data);
+      if (activeZoneId.current === zoneId) setDnssec(data);
     } catch {
-      setDnssec(null);
+      if (activeZoneId.current === zoneId) setDnssec(null);
     }
   };
 
@@ -566,16 +573,19 @@ export default function Dns() {
       setShowTransfers(false);
       return;
     }
+    const zoneId = selectedZone.id;
     setLoadingTransfers(true);
     setMessage({ text: "", type: "" });
     try {
       const data = await api.get<{ allow_axfr_from: string[]; also_notify: string[] }>(
-        `/dns/zones/${selectedZone.id}/pdns/transfers`,
+        `/dns/zones/${zoneId}/pdns/transfers`,
       );
+      if (activeZoneId.current !== zoneId) return;
       setAxfrText((data.allow_axfr_from || []).join("\n"));
       setNotifyText((data.also_notify || []).join("\n"));
       setShowTransfers(true);
     } catch (e) {
+      if (activeZoneId.current !== zoneId) return;
       setMessage({
         text: e instanceof Error ? e.message : "Failed to load zone transfer settings",
         type: "error",
@@ -587,20 +597,23 @@ export default function Dns() {
 
   const saveTransfers = async () => {
     if (!selectedZone) return;
+    const zoneId = selectedZone.id;
     setSavingTransfers(true);
     setMessage({ text: "", type: "" });
     try {
       const data = await api.put<{ allow_axfr_from: string[]; also_notify: string[] }>(
-        `/dns/zones/${selectedZone.id}/pdns/transfers`,
+        `/dns/zones/${zoneId}/pdns/transfers`,
         {
           allow_axfr_from: parseEntryLines(axfrText),
           also_notify: parseEntryLines(notifyText),
         },
       );
+      if (activeZoneId.current !== zoneId) return;
       setAxfrText((data.allow_axfr_from || []).join("\n"));
       setNotifyText((data.also_notify || []).join("\n"));
       setMessage({ text: "Zone transfer settings saved", type: "success" });
     } catch (e) {
+      if (activeZoneId.current !== zoneId) return;
       setMessage({
         text: e instanceof Error ? e.message : "Failed to save zone transfer settings",
         type: "error",
