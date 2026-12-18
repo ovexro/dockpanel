@@ -27,6 +27,8 @@ pub fn router() -> Router<AppState> {
         .route("/services/install/fail2ban", post(install_fail2ban))
         .route("/services/install/powerdns", post(install_powerdns))
         .route("/services/install/redis", post(install_redis))
+        .route("/services/install/mysql", post(install_mysql))
+        .route("/services/mysql/connect", post(connect_mysql))
         .route("/services/install/nodejs", post(install_nodejs))
         .route("/services/install/composer", post(install_composer))
         .route("/services/install/sshpass", post(install_sshpass))
@@ -36,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/services/uninstall/fail2ban", post(uninstall_fail2ban))
         .route("/services/uninstall/powerdns", post(uninstall_powerdns))
         .route("/services/uninstall/redis", post(uninstall_redis))
+        .route("/services/uninstall/mysql", post(uninstall_mysql))
         .route("/services/uninstall/nodejs", post(uninstall_nodejs))
         .route("/services/uninstall/composer", post(uninstall_composer))
         .route("/services/install/waf", post(install_waf))
@@ -132,6 +135,46 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
     let redis_unit = crate::services::pkg::service_name("redis-server").await;
     let redis_running = is_active(&redis_unit).await;
 
+    let mariadb_conflict = crate::services::pkg::mariadb_server_installed().await;
+    let mysqld_ver = crate::services::pkg::detect_mysqld_version().await;
+    let mysql_installed = !mariadb_conflict
+        && (mysqld_ver.as_ref().is_some_and(|(_, is_m)| !*is_m)
+            || is_installed("mysql-server").await
+            || is_installed("mysql-community-server").await);
+    let mysql_version = if mysql_installed {
+        mysqld_ver.filter(|(_, is_m)| !*is_m).map(|(v, _)| v)
+    } else {
+        None
+    };
+    let mysql_unit = crate::services::pkg::mysql_service_unit().await;
+    let mysql_running = mysql_installed && is_active(&mysql_unit).await;
+    let mysql_client_native = crate::services::external_db::has_native_client(
+        &crate::services::external_db::RemoteTarget {
+            engine: "mysql".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            tls_mode: "disable".to_string(),
+            server_major: None,
+        },
+    )
+    .await;
+    let (mysql_avail_state, mysql_unavailable_reason) = if mariadb_conflict {
+        (
+            crate::services::pkg::PackageAvailability::NotAvailable,
+            Some(
+                "MariaDB server is already installed on this host; installing native MySQL alongside it would conflict with its data directory."
+                    .to_string(),
+            ),
+        )
+    } else {
+        mysql_availability_cached(mysql_installed).await
+    };
+    let (mysql_available, mysql_availability_label) = match mysql_avail_state {
+        crate::services::pkg::PackageAvailability::Available => (Some(true), "available"),
+        crate::services::pkg::PackageAvailability::NotAvailable => (Some(false), "unavailable"),
+        crate::services::pkg::PackageAvailability::Unknown => (None, "unknown"),
+    };
+
     let nodejs_installed = which("node").await;
     let composer_installed = which("composer").await;
 
@@ -161,6 +204,18 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
         "fail2ban": { "installed": fail2ban_installed, "running": fail2ban_running },
         "powerdns": { "installed": pdns_installed, "running": pdns_running },
         "redis": { "installed": redis_installed, "running": redis_running },
+        "mysql": {
+            "installed": mysql_installed,
+            "running": mysql_running,
+            "version": mysql_version,
+            "port": 3306,
+            "bind_address": "127.0.0.1",
+            "client_native": mysql_client_native,
+            "mariadb_conflict": mariadb_conflict,
+            "available": mysql_available,
+            "availability": mysql_availability_label,
+            "unavailable_reason": mysql_unavailable_reason,
+        },
         "nodejs": { "installed": nodejs_installed },
         "composer": { "installed": composer_installed },
         "waf": {
@@ -1004,6 +1059,656 @@ async fn install_redis() -> Result<Json<serde_json::Value>, ApiErr> {
 
     tracing::info!("Redis installed, ping verified: {verified}");
     Ok(ok("Redis installed and started"))
+}
+
+// ── Native MySQL 8.4 installer, connector & uninstaller ──────────────────
+
+const MYSQL_AVAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+const MYSQL_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_MYSQL_ADMIN_USER: &str = "dockpanel_admin";
+const RESERVED_MYSQL_ACCOUNTS: &[&str] = &[
+    "root",
+    "mysql.sys",
+    "mysql.session",
+    "mysql.infoschema",
+    "debian-sys-maint",
+];
+
+type MysqlAvailCacheEntry = (
+    std::time::Instant,
+    crate::services::pkg::PackageAvailability,
+    Option<String>,
+);
+
+static MYSQL_AVAIL_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<MysqlAvailCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn mysql_avail_cache() -> &'static tokio::sync::RwLock<Option<MysqlAvailCacheEntry>> {
+    MYSQL_AVAIL_CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+async fn clear_mysql_avail_cache() {
+    *mysql_avail_cache().write().await = None;
+}
+
+async fn probe_mysql_availability(
+    timeout: Duration,
+) -> (crate::services::pkg::PackageAvailability, Option<String>) {
+    use crate::services::pkg::{self, PackageAvailability};
+    if let Some(why) = pkg::no_installer_reason("Installing MySQL").await {
+        return (PackageAvailability::NotAvailable, Some(why));
+    }
+    match pkg::check_availability("mysql-server", timeout).await {
+        PackageAvailability::Available => (PackageAvailability::Available, None),
+        PackageAvailability::NotAvailable => (
+            PackageAvailability::NotAvailable,
+            Some(
+                "mysql-server is not available in this OS's enabled repositories (Debian ships MariaDB by default; add the MySQL APT repo or install MySQL manually, then connect it here)."
+                    .to_string(),
+            ),
+        ),
+        PackageAvailability::Unknown => (PackageAvailability::Unknown, None),
+    }
+}
+
+async fn mysql_availability_cached(
+    mysql_installed: bool,
+) -> (crate::services::pkg::PackageAvailability, Option<String>) {
+    if mysql_installed {
+        return (crate::services::pkg::PackageAvailability::Available, None);
+    }
+    {
+        let guard = mysql_avail_cache().read().await;
+        if let Some((at, state, reason)) = guard.as_ref()
+            && at.elapsed() < MYSQL_AVAIL_CACHE_TTL
+        {
+            return (*state, reason.clone());
+        }
+    }
+    let (state, reason) = probe_mysql_availability(MYSQL_STATUS_PROBE_TIMEOUT).await;
+    let store_at = if state == crate::services::pkg::PackageAvailability::Unknown {
+        std::time::Instant::now()
+            .checked_sub(MYSQL_AVAIL_CACHE_TTL - Duration::from_secs(30))
+            .unwrap_or_else(std::time::Instant::now)
+    } else {
+        std::time::Instant::now()
+    };
+    *mysql_avail_cache().write().await = Some((store_at, state, reason.clone()));
+    (state, reason)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct MysqlSetupRequest {
+    #[serde(default)]
+    bootstrap_admin: bool,
+    #[serde(default)]
+    admin_user: Option<String>,
+    #[serde(default)]
+    admin_password: Option<String>,
+    #[serde(default)]
+    root_password: Option<String>,
+}
+
+fn mysql_local_conf_path_for(is_rpm: bool) -> &'static str {
+    if is_rpm {
+        "/etc/my.cnf.d/99-dockpanel-local.cnf"
+    } else {
+        "/etc/mysql/mysql.conf.d/99-dockpanel-local.cnf"
+    }
+}
+
+fn validate_local_mysql_admin(user: &str, password: &str) -> Result<(), String> {
+    if !crate::services::external_db::is_valid_login(user) || user.len() > 32 {
+        return Err("Invalid MySQL admin user (1-32 letters, digits, _ - .)".to_string());
+    }
+    let lower = user.to_ascii_lowercase();
+    if RESERVED_MYSQL_ACCOUNTS.contains(&lower.as_str()) {
+        return Err(format!(
+            "Refusing to manage reserved MySQL system account '{user}'"
+        ));
+    }
+    if !crate::services::external_db::is_valid_password(password) {
+        return Err("Invalid MySQL admin password".to_string());
+    }
+    Ok(())
+}
+
+/// Build non-destructive SQL to create/rotate DockPanel's loopback-only
+/// management user (`'user'@'127.0.0.1'`). Never alters `root`, never grants
+/// remote `'%'` access, and never touches existing databases or users.
+fn local_mysql_bootstrap_sql(admin_user: &str, admin_password: &str) -> Result<String, String> {
+    validate_local_mysql_admin(admin_user, admin_password)?;
+    let u = crate::services::database::mysql_string_escape(admin_user);
+    let p = crate::services::database::mysql_string_escape(admin_password);
+    Ok(format!(
+        "CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+         ALTER USER '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+         GRANT ALL PRIVILEGES ON *.* TO '{u}'@'127.0.0.1' WITH GRANT OPTION;\n\
+         FLUSH PRIVILEGES;\n"
+    ))
+}
+
+/// Parse tab-separated `SELECT VERSION(), @@port, @@bind_address;` output.
+fn parse_mysql_runtime_info(stdout: &str) -> (Option<String>, u16, Option<String>) {
+    let line = stdout.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return (None, 3306, None);
+    }
+    let mut fields = line.split('\t');
+    let version = fields
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('-').next().unwrap_or(s).to_string());
+    let port = fields
+        .next()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(3306);
+    let bind = fields
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "NULL")
+        .map(str::to_string);
+    (version, port, bind)
+}
+
+async fn exec_mysql_stdin(
+    args: &[&str],
+    pwd: Option<&str>,
+    sql: &str,
+) -> Result<std::process::Output, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = safe_command("mysql");
+    if let Some(p) = pwd {
+        cmd.env("MYSQL_PWD", p);
+    }
+    cmd.args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run mysql client: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(sql.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to send SQL to mysql: {e}"))?;
+    }
+    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| "Local MySQL command timed out after 30s".to_string())?
+        .map_err(|e| format!("Local MySQL command wait failed: {e}"))
+}
+
+/// Execute SQL against the local native MySQL server as root via Unix socket
+/// (Ubuntu/Debian `auth_socket` or fresh RPM install), falling back to
+/// `/etc/mysql/debian.cnf`, or using an explicit `root_password` via `MYSQL_PWD`
+/// (never on argv).
+async fn run_local_mysql_root_sql(sql: &str, root_password: Option<&str>) -> Result<String, String> {
+    let mut last_err = String::new();
+    if let Some(pw) = root_password.filter(|s| !s.is_empty()) {
+        for args in [
+            &["--no-defaults", "--protocol=SOCKET", "-u", "root", "--batch", "--skip-column-names"][..],
+            &["--no-defaults", "--protocol=TCP", "-h", "127.0.0.1", "-P", "3306", "-u", "root", "--batch", "--skip-column-names"][..],
+        ] {
+            let out = exec_mysql_stdin(args, Some(pw), sql).await?;
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        }
+        return Err(format!("MySQL root authentication failed: {last_err}"));
+    }
+
+    // 1. Default local Unix socket (auth_socket on Ubuntu / fresh RPM root),
+    //    plus explicit distro socket paths in case the client binary's compiled-in
+    //    default differs from mysqld's runtime socket.
+    let mut socket_attempts: Vec<Vec<&str>> = vec![vec![
+        "--no-defaults",
+        "--protocol=SOCKET",
+        "-u",
+        "root",
+        "--batch",
+        "--skip-column-names",
+    ]];
+    for sock in ["/var/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock"] {
+        if std::path::Path::new(sock).exists() {
+            socket_attempts.push(vec![
+                "--no-defaults",
+                "--protocol=SOCKET",
+                "--socket",
+                sock,
+                "-u",
+                "root",
+                "--batch",
+                "--skip-column-names",
+            ]);
+        }
+    }
+    for args in &socket_attempts {
+        let out = exec_mysql_stdin(args, None, sql).await?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // Only retry alternate socket paths on a socket-connect error (ERROR 2002).
+        if !last_err.contains("2002") && !last_err.contains("socket") {
+            break;
+        }
+    }
+
+    // 2. Debian/Ubuntu maintainer credentials file if present.
+    if std::path::Path::new("/etc/mysql/debian.cnf").is_file() {
+        let out = exec_mysql_stdin(
+            &["--defaults-file=/etc/mysql/debian.cnf", "--batch", "--skip-column-names"],
+            None,
+            sql,
+        )
+        .await?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+
+    if last_err.contains("Access denied")
+        || last_err.contains("ERROR 1045")
+        || last_err.contains("ERROR 1698")
+    {
+        return Err(
+            "Local MySQL root socket authentication is disabled or requires a password. \
+             Supply the MySQL root password to create DockPanel's loopback management user, \
+             or register Local MySQL manually under External Database Servers."
+                .to_string(),
+        );
+    }
+    Err(format!("Local MySQL query failed: {last_err}"))
+}
+
+/// Write a loopback-only MySQL config drop-in if the drop-in directory exists
+/// and DockPanel's drop-in is not already present (never overwrites user config).
+/// Returns true if a new file was written.
+async fn ensure_mysql_loopback_conf(is_rpm: bool) -> Result<bool, String> {
+    let conf = mysql_local_conf_path_for(is_rpm);
+    if std::path::Path::new(conf).exists() {
+        return Ok(false);
+    }
+    let Some(parent) = std::path::Path::new(conf).parent().and_then(|p| p.to_str()) else {
+        return Ok(false);
+    };
+    if !std::path::Path::new(parent).is_dir() {
+        return Ok(false);
+    }
+    let script = format!(
+        "cat <<'EOF' > '{conf}'\n\
+         # Managed by DockPanel — bind native MySQL to loopback only.\n\
+         [mysqld]\n\
+         bind-address = 127.0.0.1\n\
+         mysqlx-bind-address = 127.0.0.1\n\
+         EOF\n\
+         chmod 644 '{conf}'"
+    );
+    let out = safe_command_unsandboxed("sh", &[])
+        .args(["-c", &script])
+        .output_with_timeout(Duration::from_secs(30))
+        .await
+        .map_err(|e| format!("Failed to write {conf}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Failed to write {conf}: {}",
+            stderr.chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(true)
+}
+
+async fn wait_for_local_mysql_ready(unit: &str, root_password: Option<&str>) -> bool {
+    for _ in 0..20 {
+        if is_active(unit).await {
+            if run_local_mysql_root_sql("SELECT 1;", root_password).await.is_ok() {
+                return true;
+            }
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                safe_command("mysqladmin")
+                    .args(["--no-defaults", "-h", "127.0.0.1", "-P", "3306", "--protocol=TCP", "ping"])
+                    .output(),
+            )
+            .await
+                && out.status.success()
+            {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    is_active(unit).await
+}
+
+async fn bootstrap_and_verify_local_mysql(
+    admin_user: &str,
+    admin_password: &str,
+    root_password: Option<&str>,
+    port: u16,
+) -> Result<crate::services::external_db::TestReport, ApiErr> {
+    let sql = local_mysql_bootstrap_sql(admin_user, admin_password)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    run_local_mysql_root_sql(&sql, root_password)
+        .await
+        .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+
+    crate::services::external_db::invalidate_native_client_cache().await;
+    let target = crate::services::external_db::RemoteTarget {
+        engine: "mysql".to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        tls_mode: "disable".to_string(),
+        server_major: None,
+    };
+    let admin = crate::services::external_db::AdminLogin {
+        user: admin_user.to_string(),
+        password: admin_password.to_string(),
+        maintenance_db: "mysql".to_string(),
+        user_host: "127.0.0.1".to_string(),
+    };
+    let report = crate::services::external_db::test(&target, Some(&admin))
+        .await
+        .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &format!("Verification failed: {e}")))?;
+    if !report.reachable {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "MySQL is running locally but not accepting TCP connections on 127.0.0.1:{port} \
+                 (check skip-networking / bind-address): {}",
+                report.message
+            ),
+        ));
+    }
+    if !report.authenticated || report.can_provision != Some(true) {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "Bootstrapped '{admin_user}'@'127.0.0.1' but verification did not confirm provisioning rights: {}",
+                report.message
+            ),
+        ));
+    }
+    Ok(report)
+}
+
+async fn install_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value>, ApiErr> {
+    use crate::services::pkg;
+
+    if let Some(why) = pkg::no_installer_reason("Installing MySQL").await {
+        return Err(err(StatusCode::NOT_IMPLEMENTED, &why));
+    }
+    if pkg::mariadb_server_installed().await {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "MariaDB server is already installed on this host. Installing native MySQL alongside \
+             MariaDB would conflict with its data directory. Register MariaDB under External \
+             Database Servers or remove MariaDB first.",
+        ));
+    }
+    let req: MysqlSetupRequest = if body.is_empty() {
+        MysqlSetupRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {e}")))?
+    };
+    let is_rpm = pkg::manager().await == pkg::PkgMgr::Rpm;
+    let was_installed = pkg::mysql_server_installed().await;
+
+    let mut wrote_conf = false;
+    if !was_installed {
+        tracing::info!("Installing native MySQL server...");
+        clear_mysql_avail_cache().await;
+        pkg::refresh_index().await;
+        let (avail, why) = probe_mysql_availability(Duration::from_secs(30)).await;
+        if avail == pkg::PackageAvailability::NotAvailable {
+            return Err(err(
+                StatusCode::NOT_IMPLEMENTED,
+                why.as_deref()
+                    .unwrap_or("mysql-server is not available in this OS's repositories"),
+            ));
+        }
+        pkg::install(&["mysql-server", "mysql-client"])
+            .await
+            .map_err(|e| {
+                err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("MySQL install failed: {e}"),
+                )
+            })?;
+        wrote_conf = ensure_mysql_loopback_conf(is_rpm).await.map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("MySQL installed but its loopback config could not be written: {e}"),
+            )
+        })?;
+        crate::services::external_db::invalidate_native_client_cache().await;
+        clear_mysql_avail_cache().await;
+    }
+
+    let unit = pkg::mysql_service_unit().await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(120),
+        safe_command("systemctl").args(["enable", &unit]).output(),
+    )
+    .await;
+    let action = if wrote_conf { "restart" } else { "start" };
+    let start_out = tokio::time::timeout(
+        Duration::from_secs(120),
+        safe_command("systemctl").args([action, &unit]).output(),
+    )
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Starting MySQL timed out"))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to start MySQL: {e}")))?;
+    if !start_out.status.success() {
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!(
+                "MySQL service ({unit}) failed to start: {}",
+                stderr.chars().take(300).collect::<String>()
+            ),
+        ));
+    }
+
+    if !wait_for_local_mysql_ready(&unit, req.root_password.as_deref()).await {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("MySQL service ({unit}) started but did not become ready within 20s"),
+        ));
+    }
+
+    let (mut version, port, mut bind_address) = match run_local_mysql_root_sql(
+        "SELECT VERSION(), @@port, @@bind_address;",
+        req.root_password.as_deref(),
+    )
+    .await
+    {
+        Ok(out) => parse_mysql_runtime_info(&out),
+        Err(_) => (
+            pkg::detect_mysqld_version()
+                .await
+                .filter(|(_, m)| !*m)
+                .map(|(v, _)| v),
+            3306,
+            Some("127.0.0.1".to_string()),
+        ),
+    };
+    if version.is_none() {
+        version = pkg::detect_mysqld_version()
+            .await
+            .filter(|(_, m)| !*m)
+            .map(|(v, _)| v);
+    }
+    if bind_address.is_none() {
+        bind_address = Some("127.0.0.1".to_string());
+    }
+
+    let admin_user = req
+        .admin_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MYSQL_ADMIN_USER)
+        .to_string();
+    let mut bootstrapped = false;
+    if req.bootstrap_admin || req.admin_password.is_some() {
+        let Some(admin_pw) = req.admin_password.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "admin_password is required when bootstrap_admin is true",
+            ));
+        };
+        let report = bootstrap_and_verify_local_mysql(
+            &admin_user,
+            admin_pw,
+            req.root_password.as_deref(),
+            port,
+        )
+        .await?;
+        if let Some(rv) = report.version {
+            version = Some(rv);
+        }
+        bootstrapped = true;
+    }
+
+    let ver_label = version.as_deref().unwrap_or("8.4");
+    let msg = if was_installed {
+        format!("Native MySQL ({ver_label}) is running on 127.0.0.1:{port}")
+    } else {
+        format!("Native MySQL ({ver_label}) installed and started on 127.0.0.1:{port}")
+    };
+    tracing::info!("{msg} (bootstrapped={bootstrapped})");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "installed": true,
+        "running": true,
+        "version": version,
+        "port": port,
+        "bind_address": bind_address,
+        "admin_user": if bootstrapped { Some(admin_user) } else { None },
+        "bootstrapped": bootstrapped,
+        "message": msg,
+    })))
+}
+
+async fn connect_mysql(body: axum::body::Bytes) -> Result<Json<serde_json::Value>, ApiErr> {
+    use crate::services::pkg;
+
+    if pkg::mariadb_server_installed().await {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This host runs native MariaDB rather than MySQL. Register it under External Database Servers with engine MariaDB.",
+        ));
+    }
+    if !pkg::mysql_server_installed().await {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Native MySQL server is not installed on this host. Install it first from Settings -> Services.",
+        ));
+    }
+    let unit = pkg::mysql_service_unit().await;
+    if !is_active(&unit).await {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("Native MySQL service ({unit}) is installed but not running. Start it before connecting."),
+        ));
+    }
+    let req: MysqlSetupRequest = if body.is_empty() {
+        MysqlSetupRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {e}")))?
+    };
+    let admin_user = req
+        .admin_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MYSQL_ADMIN_USER)
+        .to_string();
+    let Some(admin_pw) = req.admin_password.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "admin_password is required to bootstrap the local MySQL management user",
+        ));
+    };
+
+    let info_out = run_local_mysql_root_sql(
+        "SELECT VERSION(), @@port, @@bind_address;",
+        req.root_password.as_deref(),
+    )
+    .await
+    .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    let (mut version, port, bind_address) = parse_mysql_runtime_info(&info_out);
+
+    let report = bootstrap_and_verify_local_mysql(
+        &admin_user,
+        admin_pw,
+        req.root_password.as_deref(),
+        port,
+    )
+    .await?;
+    if let Some(rv) = report.version {
+        version = Some(rv);
+    }
+
+    let ver_label = version.as_deref().unwrap_or("MySQL");
+    tracing::info!("Connected local native MySQL ({ver_label}) on 127.0.0.1:{port} as {admin_user}");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "version": version,
+        "port": port,
+        "bind_address": bind_address.unwrap_or_else(|| "127.0.0.1".to_string()),
+        "admin_user": admin_user,
+        "bootstrapped": true,
+        "message": format!("Connected local MySQL ({ver_label}) on 127.0.0.1:{port}"),
+    })))
+}
+
+async fn uninstall_mysql() -> Result<Json<serde_json::Value>, ApiErr> {
+    use crate::services::pkg;
+
+    if let Some(why) = pkg::no_installer_reason("Removing MySQL").await {
+        return Err(err(StatusCode::NOT_IMPLEMENTED, &why));
+    }
+    if pkg::mariadb_server_installed().await {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "MariaDB server is installed on this host, not MySQL; refusing to remove it from the MySQL uninstaller.",
+        ));
+    }
+    tracing::info!("Uninstalling native MySQL server (preserving /var/lib/mysql)...");
+
+    let unit = pkg::mysql_service_unit().await;
+    stop_and_disable_unit(&unit).await;
+
+    pkg::remove_keep_data(&["mysql-server"])
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("MySQL uninstall failed: {e}")))?;
+
+    let is_rpm = pkg::manager().await == pkg::PkgMgr::Rpm;
+    let conf = mysql_local_conf_path_for(is_rpm);
+    if std::path::Path::new(conf).exists() {
+        let _ = safe_command_unsandboxed("rm", &[])
+            .args(["-f", conf])
+            .output_with_timeout(Duration::from_secs(30))
+            .await;
+    }
+
+    crate::services::external_db::invalidate_native_client_cache().await;
+    clear_mysql_avail_cache().await;
+    tracing::info!("Native MySQL uninstalled (/var/lib/mysql preserved)");
+    Ok(ok("MySQL stopped and removed (data directory /var/lib/mysql preserved)"))
 }
 
 // ── Node.js installer ──────────────────────────────────────────────
@@ -1967,5 +2672,48 @@ mod tests {
     fn pdns_conf_dir_for_tracks_pkg_manager_family() {
         assert_eq!(pdns_conf_dir_for(true), "/etc/pdns");
         assert_eq!(pdns_conf_dir_for(false), "/etc/powerdns");
+    }
+
+    #[test]
+    fn mysql_local_conf_path_tracks_pkg_manager_family() {
+        assert_eq!(
+            mysql_local_conf_path_for(true),
+            "/etc/my.cnf.d/99-dockpanel-local.cnf"
+        );
+        assert_eq!(
+            mysql_local_conf_path_for(false),
+            "/etc/mysql/mysql.conf.d/99-dockpanel-local.cnf"
+        );
+    }
+
+    #[test]
+    fn local_mysql_bootstrap_sql_is_loopback_only_and_refuses_reserved_users() {
+        let sql = local_mysql_bootstrap_sql("dockpanel_admin", "Dp1234-ABCD_7x").unwrap();
+        assert!(sql.contains("'dockpanel_admin'@'127.0.0.1'"));
+        assert!(sql.contains("CREATE USER IF NOT EXISTS"));
+        assert!(sql.contains("GRANT ALL PRIVILEGES ON *.* TO 'dockpanel_admin'@'127.0.0.1' WITH GRANT OPTION;"));
+        assert!(!sql.contains("@'%'"));
+
+        for reserved in ["root", "ROOT", "mysql.sys", "debian-sys-maint"] {
+            assert!(
+                local_mysql_bootstrap_sql(reserved, "Dp1234-ABCD_7x").is_err(),
+                "{reserved} must be refused"
+            );
+        }
+        assert!(local_mysql_bootstrap_sql("-u", "Dp1234-ABCD_7x").is_err());
+        assert!(local_mysql_bootstrap_sql("dockpanel_admin", "").is_err());
+    }
+
+    #[test]
+    fn parses_mysql_runtime_info_row() {
+        assert_eq!(
+            parse_mysql_runtime_info("8.4.8-0ubuntu0.26.04.1\t3306\t127.0.0.1\n"),
+            (Some("8.4.8".to_string()), 3306, Some("127.0.0.1".to_string()))
+        );
+        assert_eq!(
+            parse_mysql_runtime_info("8.4.4\t3307\t*\n"),
+            (Some("8.4.4".to_string()), 3307, Some("*".to_string()))
+        );
+        assert_eq!(parse_mysql_runtime_info(""), (None, 3306, None));
     }
 }

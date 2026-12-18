@@ -280,6 +280,31 @@ enum DbCmd {
         /// Container ID
         container_id: String,
     },
+    /// Manage native bare-metal host MySQL (no Docker required)
+    Mysql {
+        #[command(subcommand)]
+        command: MysqlCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MysqlCmd {
+    /// Show native MySQL status on this server
+    Status,
+    /// Install native MySQL bound to 127.0.0.1 and register it in DockPanel
+    Install {
+        /// Read an existing MySQL root password from stdin (one line) if socket auth is disabled
+        #[arg(long)]
+        root_password_stdin: bool,
+    },
+    /// Register an already-installed native MySQL server in DockPanel
+    Connect {
+        /// Read MySQL root password from stdin (one line) if socket auth is disabled
+        #[arg(long)]
+        root_password_stdin: bool,
+    },
+    /// Uninstall native MySQL server packages (preserves /var/lib/mysql)
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -610,6 +635,16 @@ async fn main() {
                 port,
             }) => commands::db::cmd_db_create(&token, &name, &engine, password, password_stdin, port).await,
             Some(DbCmd::Delete { container_id }) => commands::db::cmd_db_delete(&token, &container_id).await,
+            Some(DbCmd::Mysql { command }) => match command {
+                MysqlCmd::Status => commands::db::cmd_db_mysql_status(&token, &output).await,
+                MysqlCmd::Install { root_password_stdin } => {
+                    commands::db::cmd_db_mysql_install(&token, root_password_stdin).await
+                }
+                MysqlCmd::Connect { root_password_stdin } => {
+                    commands::db::cmd_db_mysql_connect(root_password_stdin).await
+                }
+                MysqlCmd::Uninstall => commands::db::cmd_db_mysql_uninstall(&token).await,
+            },
         },
         Commands::Apps { filter, command } => match command {
             None => commands::apps::cmd_apps_list(&token, &output, filter.as_deref()).await,

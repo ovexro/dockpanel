@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; port?: number; bind_address?: string; client_native?: boolean; mariadb_conflict?: boolean; registered_server_id?: string | null; registered_server_name?: string | null; can_provision?: boolean | null }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -2692,6 +2692,30 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
   useEffect(refreshStatus, []);
 
   const [pdnsBackend, setPdnsBackend] = useState<"sqlite" | "pgsql">("sqlite");
+  const [connectingMysql, setConnectingMysql] = useState(false);
+  const [showMysqlRootPw, setShowMysqlRootPw] = useState(false);
+  const [mysqlRootPw, setMysqlRootPw] = useState("");
+
+  const connectLocalMysql = async (rootPassword?: string) => {
+    setConnectingMysql(true);
+    setMsg({ text: "", type: "" });
+    try {
+      const body = rootPassword ? { root_password: rootPassword } : {};
+      const res = await api.post<{ message?: string }>("/services/mysql/connect", body);
+      setMsg({ text: res.message || "Local MySQL connected to Databases", type: "success" });
+      setShowMysqlRootPw(false);
+      setMysqlRootPw("");
+      refreshStatus();
+    } catch (e) {
+      const text = e instanceof Error ? e.message : "Failed to connect local MySQL";
+      setMsg({ text, type: "error" });
+      if (/root password|socket authentication|access denied/i.test(text)) {
+        setShowMysqlRootPw(true);
+      }
+    } finally {
+      setConnectingMysql(false);
+    }
+  };
 
   const install = async (service: string, _label: string, body?: Record<string, unknown>) => {
     setInstalling(service);
@@ -2725,9 +2749,13 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     setMsg({ text: "", type: "" });
     try {
       const endpoint = service === "mail" ? "/mail/uninstall" : `/services/uninstall/${service}`;
-      await api.post(endpoint, {});
-      setMsg({ text: `${label} uninstalled successfully`, type: "success" });
-      refreshStatus();
+      const result = await api.post<{ install_id?: string }>(endpoint, {});
+      if (result?.install_id) {
+        setInstallId(result.install_id);
+      } else {
+        setMsg({ text: `${label} uninstalled successfully`, type: "success" });
+        refreshStatus();
+      }
     } catch (e) {
       setMsg({ text: e instanceof Error ? e.message : "Uninstall failed", type: "error" });
     } finally {
@@ -2768,6 +2796,7 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     { id: "powerdns", label: "PowerDNS", desc: "Self-hosted authoritative DNS server with HTTP API", field: "powerdns", checkInstalled: (s: ServiceStatus) => s?.powerdns?.installed, checkRunning: (s: ServiceStatus) => s?.powerdns?.running, extra: () => null },
     { id: "mail", label: "Mail Server", desc: "Postfix + Dovecot + OpenDKIM for email hosting", field: "mail", checkInstalled: () => mailStatus?.installed ?? null, checkRunning: () => mailStatus?.running ?? false, extra: () => null },
     { id: "redis", label: "Redis", desc: "In-memory cache and data store for PHP applications", field: "redis", checkInstalled: (s: ServiceStatus) => s?.redis?.installed, checkRunning: (s: ServiceStatus) => s?.redis?.running, extra: () => null },
+    { id: "mysql", label: "MySQL", desc: "Native bare-metal MySQL server bound to 127.0.0.1 (no Docker required)", field: "mysql", checkInstalled: (s: ServiceStatus) => s?.mysql?.installed, checkRunning: (s: ServiceStatus) => s?.mysql?.running, extra: (s: ServiceStatus) => s?.mysql?.version ? `v${s.mysql.version}` : null },
     { id: "nodejs", label: "Node.js", desc: "JavaScript runtime for builds, SSR, and npm packages", field: "nodejs", checkInstalled: (s: ServiceStatus) => s?.nodejs?.installed, checkRunning: () => null, extra: () => null },
     { id: "composer", label: "Composer", desc: "PHP dependency manager for Laravel, Symfony, Drupal", field: "composer", checkInstalled: (s: ServiceStatus) => s?.composer?.installed, checkRunning: () => null, extra: () => null },
     { id: "waf", label: "WAF (ModSecurity)", desc: "Web Application Firewall with OWASP CRS — blocks SQL injection, XSS, and OWASP Top 10", field: "waf", checkInstalled: (s: ServiceStatus) => s?.waf?.installed, checkRunning: () => null, extra: () => null },
@@ -2804,7 +2833,11 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
             below. It is a portalled dialog now — see components/ConfirmDialog. */}
         {svcPendingConfirm && (
           <ConfirmDialog
-            label={`Uninstall ${svcPendingConfirm.label}?`}
+            label={
+              svcPendingConfirm.service === "mysql"
+                ? "Uninstall MySQL? (/var/lib/mysql data will be preserved)"
+                : `Uninstall ${svcPendingConfirm.label}?`
+            }
             tone="danger"
             onConfirm={executeUninstall}
             onCancel={() => setSvcPendingConfirm(null)}
@@ -2833,6 +2866,7 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
             <p><span className="text-dark-100 font-medium">PowerDNS</span> — Installs an authoritative DNS server with your choice of SQLite (no database server required) or PostgreSQL backend. Auto-configures the HTTP API and saves credentials to Settings.</p>
             <p><span className="text-dark-100 font-medium">Mail Server</span> — Installs Postfix (SMTP), Dovecot (IMAP/POP3), and OpenDKIM (DKIM signing). Creates vmail user, configures virtual mailbox hosting with SASL auth and submission port (587). Manage domains and mailboxes from the Mail page.</p>
             <p><span className="text-dark-100 font-medium">Redis</span> — Installs Redis in-memory data store. Used as cache backend for PHP applications (WordPress object cache, Laravel, Drupal). Runs as a systemd service on port 6379.</p>
+            <p><span className="text-dark-100 font-medium">MySQL</span> — Installs native bare-metal MySQL (bound to 127.0.0.1:3306) and registers a loopback-only management login in Databases so sites can provision, link, query, and back up databases without Docker. Uninstalling removes the server packages while preserving /var/lib/mysql.</p>
             <p><span className="text-dark-100 font-medium">Node.js</span> — Installs Node.js 22 LTS and npm via NodeSource. Used for build tools, SSR frameworks (Next.js, Nuxt), and running JavaScript/TypeScript applications.</p>
             <p><span className="text-dark-100 font-medium">Composer</span> — Installs Composer globally at /usr/local/bin. The standard PHP dependency manager used by Laravel, Symfony, Drupal, and most PHP frameworks.</p>
           </div>
@@ -2845,10 +2879,18 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
             const extra = status ? svc.extra(status) : null;
             // Only hide Install on a positive "unavailable" answer; keep Install
             // enabled when availability is unknown (null/undefined) so real errors surface.
-            const unavailable = installed === false && svc.id === "waf" && status?.waf?.available === false;
+            const unavailable = installed === false && (
+              (svc.id === "waf" && status?.waf?.available === false) ||
+              (svc.id === "mysql" && (status?.mysql?.available === false || status?.mysql?.mariadb_conflict === true))
+            );
             const unavailableReason = unavailable
-              ? (status?.waf?.unavailable_reason || "Not available on this OS")
+              ? (
+                svc.id === "mysql"
+                  ? (status?.mysql?.unavailable_reason || "Not available on this OS")
+                  : (status?.waf?.unavailable_reason || "Not available on this OS")
+              )
               : null;
+            const mysqlRegistered = svc.id === "mysql" && Boolean(status?.mysql?.registered_server_id);
 
             return (
               <div key={svc.id} className="border border-dark-500 bg-dark-900/50 p-4 flex items-center justify-between">
@@ -2881,6 +2923,33 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                       </div>
                     </div>
                   )}
+                  {svc.id === "mysql" && installed && showMysqlRootPw && (
+                    <div className="flex items-center gap-1.5 mt-2">
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={mysqlRootPw}
+                        onChange={(e) => setMysqlRootPw(e.target.value)}
+                        placeholder="MySQL root password (one-time)"
+                        className="px-2 py-1 text-xs bg-dark-800 border border-dark-500 rounded text-dark-100 w-52"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => connectLocalMysql(mysqlRootPw)}
+                        disabled={connectingMysql || !mysqlRootPw}
+                        className="px-2 py-1 bg-rust-500 text-white rounded text-[10px] font-medium hover:bg-rust-600 disabled:opacity-50"
+                      >
+                        {connectingMysql ? "Connecting..." : "Submit"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowMysqlRootPw(false); setMysqlRootPw(""); }}
+                        className="px-1.5 py-1 text-[10px] text-dark-400 hover:text-dark-200"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {svc.id === "ufw" && isFirewalld ? (
                   <div className="flex items-center gap-2 shrink-0 ml-3">
@@ -2896,6 +2965,26 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                   </div>
                 ) : installed ? (
                   <div className="flex items-center gap-2 shrink-0 ml-3">
+                    {svc.id === "mysql" && (
+                      mysqlRegistered ? (
+                        <span
+                          className="px-2 py-0.5 bg-rust-500/10 text-rust-400 border border-rust-500/20 rounded text-[10px] font-medium"
+                          title={`Registered as ${status?.mysql?.registered_server_name || "Local MySQL"}`}
+                        >
+                          Connected
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => connectLocalMysql()}
+                          disabled={connectingMysql || installing !== null || uninstalling !== null || running === false}
+                          title={running === false ? "Start MySQL before connecting" : "Register local MySQL for bare-metal Databases"}
+                          className="px-2.5 py-1 bg-accent-500/15 text-accent-300 border border-accent-500/30 rounded-lg text-[10px] font-medium hover:bg-accent-500/25 disabled:opacity-50"
+                        >
+                          {connectingMysql ? "Connecting..." : "Connect"}
+                        </button>
+                      )
+                    )}
                     <span className="text-[10px] text-dark-300 uppercase tracking-wider">Installed</span>
                     {(
                       <button

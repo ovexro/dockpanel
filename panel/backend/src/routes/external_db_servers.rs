@@ -816,6 +816,202 @@ fn describe(e: &crate::services::agent::AgentError) -> String {
     }
 }
 
+/// Default display name for a host's auto-registered native MySQL server.
+fn local_mysql_display_name(server_name: Option<&str>, is_local: bool) -> String {
+    let base = if is_local {
+        "Local MySQL".to_string()
+    } else if let Some(name) = server_name.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("Local MySQL ({name})")
+    } else {
+        "Local MySQL".to_string()
+    };
+    if base.len() <= 100 {
+        base
+    } else {
+        base.chars().take(100).collect()
+    }
+}
+
+/// Look up an existing native loopback MySQL registration pinned to `server_id`.
+pub(crate) async fn find_local_mysql_server(
+    db: &sqlx::PgPool,
+    server_id: Uuid,
+) -> Result<Option<(Uuid, String, Option<bool>)>, ApiError> {
+    sqlx::query_as(
+        "SELECT id, name, can_provision FROM external_db_servers \
+         WHERE server_id = $1 AND engine = 'mysql' AND host = '127.0.0.1' \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(server_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("find local mysql server", e))
+}
+
+/// Refuse uninstalling native MySQL while any managed database row still
+/// references this host's loopback MySQL server.
+pub(crate) async fn ensure_local_mysql_unused(
+    db: &sqlx::PgPool,
+    server_id: Uuid,
+) -> Result<(), ApiError> {
+    let names: Vec<(String,)> = sqlx::query_as(
+        "SELECT d.name FROM databases d \
+         JOIN external_db_servers eds ON d.external_server_id = eds.id \
+         WHERE eds.server_id = $1 AND eds.engine = 'mysql' AND eds.host = '127.0.0.1' \
+         ORDER BY d.name LIMIT 20",
+    )
+    .bind(server_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| internal_error("check local mysql databases", e))?;
+    if !names.is_empty() {
+        let list = names
+            .into_iter()
+            .map(|(n,)| n)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!(
+                "These databases still use Local MySQL: {list}. Delete or unlink them first."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove auto-registered loopback MySQL rows on `server_id` that have no
+/// remaining databases referencing them (called after native MySQL uninstall).
+pub(crate) async fn delete_unused_local_mysql_servers(db: &sqlx::PgPool, server_id: Uuid) {
+    let _ = sqlx::query(
+        "DELETE FROM external_db_servers eds \
+         WHERE eds.server_id = $1 AND eds.engine = 'mysql' AND eds.host = '127.0.0.1' \
+         AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.external_server_id = eds.id)",
+    )
+    .bind(server_id)
+    .execute(db)
+    .await;
+}
+
+/// Register or update this server's native loopback MySQL entry in
+/// `external_db_servers` after the agent bootstraps and verifies the
+/// loopback-only management login.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upsert_local_mysql_server(
+    db: &sqlx::PgPool,
+    jwt_secret: &str,
+    user_id: Uuid,
+    server_id: Uuid,
+    port: i32,
+    admin_user: &str,
+    admin_password: &str,
+    server_version: Option<&str>,
+    check_message: &str,
+) -> Result<ExternalDbServer, ApiError> {
+    if !is_valid_identifier(admin_user, 128) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid admin user name"));
+    }
+    if !is_valid_password(admin_password) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid admin password"));
+    }
+    let port = if (1..=65535).contains(&port) { port } else { 3306 };
+    let admin_password_enc = crate::services::secrets_crypto::encrypt_credential(
+        admin_password,
+        jwt_secret,
+    )
+    .map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Encryption failed: {e}"),
+        )
+    })?;
+
+    let existing: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM external_db_servers \
+         WHERE server_id = $1 AND engine = 'mysql' AND host = '127.0.0.1' AND port = $2 \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(server_id)
+    .bind(port)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("lookup local mysql server", e))?;
+
+    let id = if let Some((existing_id,)) = existing {
+        sqlx::query(
+            "UPDATE external_db_servers \
+             SET tls_mode = 'disable', admin_user = $1, admin_password_enc = $2, \
+                 maintenance_db = 'mysql', user_host = '127.0.0.1', \
+                 server_version = COALESCE($3, server_version), \
+                 can_provision = true, last_checked_at = NOW(), \
+                 last_check_ok = true, last_check_message = $4, updated_at = NOW() \
+             WHERE id = $5",
+        )
+        .bind(admin_user)
+        .bind(&admin_password_enc)
+        .bind(server_version)
+        .bind(check_message)
+        .bind(existing_id)
+        .execute(db)
+        .await
+        .map_err(|e| internal_error("update local mysql server", e))?;
+        existing_id
+    } else {
+        let srv: Option<(String, bool)> =
+            sqlx::query_as("SELECT name, is_local FROM servers WHERE id = $1")
+                .bind(server_id)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| internal_error("lookup server name", e))?;
+        let base_name = match srv { Some((n, is_local)) => local_mysql_display_name(Some(&n), is_local), None => local_mysql_display_name(None, true) };
+        let short = &server_id.simple().to_string()[..8];
+        let fallback_name = format!("Local MySQL ({short})");
+
+        let mut inserted: Option<Uuid> = None;
+        for candidate in [&base_name, &fallback_name] {
+            match sqlx::query_as::<_, (Uuid,)>(
+                "INSERT INTO external_db_servers \
+                 (user_id, server_id, name, engine, host, port, tls_mode, \
+                  admin_user, admin_password_enc, maintenance_db, user_host, \
+                  server_version, can_provision, last_checked_at, last_check_ok, last_check_message) \
+                 VALUES ($1, $2, $3, 'mysql', '127.0.0.1', $4, 'disable', \
+                         $5, $6, 'mysql', '127.0.0.1', $7, true, NOW(), true, $8) \
+                 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(server_id)
+            .bind(candidate)
+            .bind(port)
+            .bind(admin_user)
+            .bind(&admin_password_enc)
+            .bind(server_version)
+            .bind(check_message)
+            .fetch_one(db)
+            .await
+            {
+                Ok((new_id,)) => {
+                    inserted = Some(new_id);
+                    break;
+                }
+                Err(e) if e.to_string().contains("idx_eds_name") => continue,
+                Err(e) => return Err(internal_error("insert local mysql server", e)),
+            }
+        }
+        inserted.ok_or_else(|| {
+            err(
+                StatusCode::CONFLICT,
+                "A Local MySQL server entry with that name already exists",
+            )
+        })?
+    };
+
+    sqlx::query_as::<_, ExternalDbServer>(&format!("{SELECT_SERVER} WHERE eds.id = $1"))
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| internal_error("fetch local mysql server", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,5 +1055,14 @@ mod tests {
         assert!(is_valid_user_host("10.0.%"));
         assert!(!is_valid_user_host("a'b"));
         assert!(!is_valid_user_host(""));
+    }
+
+    #[test]
+    fn local_mysql_display_names_are_clean_and_bounded() {
+        assert_eq!(local_mysql_display_name(Some("Local Server"), true), "Local MySQL");
+        assert_eq!(local_mysql_display_name(Some("app-01"), false), "Local MySQL (app-01)");
+        assert_eq!(local_mysql_display_name(Some("  "), false), "Local MySQL");
+        let huge = "x".repeat(200);
+        assert!(local_mysql_display_name(Some(&huge), false).len() <= 100);
     }
 }
