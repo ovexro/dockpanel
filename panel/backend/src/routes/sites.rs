@@ -1688,7 +1688,7 @@ pub async fn switch_runtime(
 /// What a node or python site may be started with. The agent checks again before
 /// it writes the unit; its refusal reaches the operator as a bare reference, so
 /// this is the one that explains.
-fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
+pub(super) fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
     if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
     }
@@ -1907,16 +1907,22 @@ pub async fn update_app(
     // Written before the agent is asked, so that the port index refuses a port
     // another site has while nothing on disk has moved yet. Committed only if the
     // agent succeeds.
+    // Compare against the locked row, not the earlier read. A concurrent admin
+    // reduction must not be undone by an owner's stale command/limits form.
     let updated: Site = sqlx::query_as(
         "UPDATE sites SET app_command = $1, proxy_port = $2, app_memory_mb = $3, app_cpu_quota = $4, \
-         status = 'active', updated_at = NOW() WHERE id = $5 RETURNING *",
+         status = 'active', updated_at = NOW() WHERE id = $5 AND (\
+             (user_id = $6 AND app_cpu_quota >= $4) OR \
+             EXISTS (SELECT 1 FROM users WHERE id = $6 AND role = 'admin')\
+         ) RETURNING *",
     )
     .bind(&command)
     .bind(port)
     .bind(app_memory_mb)
     .bind(app_cpu_quota)
     .bind(id)
-    .fetch_one(&mut *tx)
+    .bind(claims.sub)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         if e.to_string().contains("idx_sites_proxy_port_server") {
@@ -1924,7 +1930,8 @@ pub async fn update_app(
         } else {
             internal_error("update app", e)
         }
-    })?;
+    })?
+    .ok_or_else(|| err(StatusCode::FORBIDDEN, "Only administrators can increase the app CPU limit"))?;
 
     let mut agent_body = build_nginx_body(&updated);
     agent_body["app_command"] = serde_json::json!(command);
