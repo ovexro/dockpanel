@@ -48,6 +48,46 @@ pub async fn site_domain_for_caller(
         .ok_or_else(|| crate::error::err(axum::http::StatusCode::NOT_FOUND, "Site not found"))
 }
 
+/// An open critical/major incident opened by one of THIS site's own monitors.
+///
+/// Deploys are refused while it lasts. This used to count every open critical/major
+/// incident in the panel, with no user or site in the query, so one tenant's monitor
+/// going down stopped every other tenant's deploys. A manual incident has no monitor and
+/// so no site: it is shown on the status page and does not gate a deploy. A failed read
+/// does not block: the gate is a courtesy, not a security control.
+pub async fn site_has_open_incident(db: &sqlx::PgPool, site_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM managed_incidents i \
+         JOIN monitors m ON m.id = i.monitor_id \
+         WHERE m.site_id = $1 \
+         AND i.status NOT IN ('resolved', 'postmortem') \
+         AND i.severity IN ('critical', 'major'))",
+    )
+    .bind(site_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
+/// The same gate for a git deploy, which has no site row, only a `domain`: an open
+/// critical/major incident of a monitor of the SAME owner whose URL names that host
+/// (scheme, port and path ignored, case ignored). No domain means nothing to match.
+pub async fn git_deploy_has_open_incident(db: &sqlx::PgPool, git_deploy_id: uuid::Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM git_deploys d \
+         JOIN monitors m ON m.user_id = d.user_id \
+         JOIN managed_incidents i ON i.monitor_id = m.id \
+         WHERE d.id = $1 AND d.domain IS NOT NULL \
+         AND lower(split_part(split_part(split_part(m.url, '://', 2), '/', 1), ':', 1)) = lower(d.domain) \
+         AND i.status NOT IN ('resolved', 'postmortem') \
+         AND i.severity IN ('critical', 'major'))",
+    )
+    .bind(git_deploy_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
 /// Resolve a site the caller may act on, AND the agent for the host it actually runs on.
 ///
 /// "Which server did the caller select" and "which server is this site on" are different

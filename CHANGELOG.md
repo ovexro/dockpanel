@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — one site down no longer stops every deploy
+
+- A deploy (manual, webhook or scheduled, for a site or a Git deploy) was refused while ANY major or critical incident was open anywhere on the panel, and a monitor that goes down opens one by itself. So one site down, or another account's site down, stopped everyone's deploys. The block now applies only to the site whose own monitor has the open incident, or, for a Git deploy, to a monitor of the same account on the same domain. A manually created incident no longer blocks deploys. The behaviour is now written down in the Incidents guide.
+
 ### Fixed — source build on a low-memory box
 
 - `BUILD_FROM_SOURCE` installs now make sure RAM plus swap reaches 4 GB before compiling, by adding a temporary swap file for the gap. Before, a swap file was added only under 1.5 GB of RAM, and a 4 GB box without swap ran out of memory while building the API and froze.
