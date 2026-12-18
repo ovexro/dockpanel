@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - The panel makes `data/` in a node or python site folder for the site's user, next to `node_modules`, `.npm` or `venv`. The site folder itself stays root's, so an app that wrote a sqlite file or uploads next to its code got "permission denied"; it can now keep them in `data/`. An existing site gets the folder the next time its app is saved.
 
+### Fixed — automatic updates on AlmaLinux, Rocky and other RPM hosts
+
+- Settings → Services → Automatic updates did nothing on an RPM host: Enable ran `apt-get` and tried to write an APT file, which AlmaLinux has no folder for, so it failed with "No such file or directory" and installed nothing. It now installs `dnf-automatic`, makes it apply what it downloads (`apply_updates = yes`), starts the timer, and says "enabled" only when the host reports the updates as on. Disable stops every update timer and checks the same way. A step that fails returns its own error.
+
 ### Fixed — a slow DNS answer landed in the zone you had moved to
 
 - On the DNS page, opening a zone's Transfers (or its records, or its DNSSEC status) and switching to another zone before the answer came back put the first zone's data on the zone now shown. The Transfers form then held the first zone's `ALLOW-AXFR-FROM` and `ALSO-NOTIFY` addresses, and Save wrote them to the second zone. An answer for a zone you have left is now dropped.
