@@ -4077,16 +4077,16 @@ mod redirect_and_proxy_route_tests {
         assert_eq!(prefix_line, "location ^~ /blog/ { return 302 https://blog.example.com$request_uri; }\n");
 
         let (domain_line, domain_kind, domain_src) =
-            render_redirect_rule("/", "https://opentopeople.pt/", "301", "domain", true).unwrap();
+            render_redirect_rule("/", "https://old.example.test/", "301", "domain", true).unwrap();
         assert_eq!(domain_kind, "domain");
         assert_eq!(domain_src, "/");
         assert!(domain_line.contains("^/\\.well-known/acme-challenge/"));
-        assert!(domain_line.contains("return 301 https://opentopeople.pt$request_uri;"));
+        assert!(domain_line.contains("return 301 https://old.example.test$request_uri;"));
         assert!(!domain_line.contains("location"), "whole-domain rule must not collide with location /");
 
         // Prefix on `/` is normalized to `domain` so nginx never sees duplicate `location /`.
         let (_, norm_kind, _) =
-            render_redirect_rule("/", "https://opentopeople.pt", "301", "prefix", false).unwrap();
+            render_redirect_rule("/", "https://old.example.test", "301", "prefix", false).unwrap();
         assert_eq!(norm_kind, "domain");
 
         // Dollar signs in user-supplied target are rejected (agent owns `$request_uri`).

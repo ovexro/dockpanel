@@ -5281,8 +5281,8 @@ mod deny_rule_tests {
 
     #[test]
     fn rust_app_command_accepts_site_local_binaries_and_rejects_escapes() {
-        assert!(super::validate_app_command("rust", "./opentopeople serve").is_ok());
-        assert!(super::validate_app_command("rust", "opentopeople serve --host 127.0.0.1").is_ok());
+        assert!(super::validate_app_command("rust", "./sampleapp serve").is_ok());
+        assert!(super::validate_app_command("rust", "sampleapp serve --host 127.0.0.1").is_ok());
         assert!(super::validate_app_command("rust", "target/release/app").is_ok());
         assert!(super::validate_app_command("rust", "/bin/sh -c id").is_err());
         assert!(super::validate_app_command("rust", "../outside/bin").is_err());

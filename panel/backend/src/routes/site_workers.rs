@@ -917,10 +917,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_command_validation_covers_opentopeople_and_blocks_injection() {
-        assert!(validate_worker_command("rust", "./opentopeople queue:work database --queue=default,webpush --sleep=3").is_ok());
-        assert!(validate_worker_command("rust", "./opentopeople schedule:work").is_ok());
-        assert!(validate_worker_command("rust", "./opentopeople reverb:start").is_ok());
+    fn worker_command_validation_covers_sampleapp_and_blocks_injection() {
+        assert!(validate_worker_command("rust", "./sampleapp queue:work database --queue=default,webpush --sleep=3").is_ok());
+        assert!(validate_worker_command("rust", "./sampleapp schedule:work").is_ok());
+        assert!(validate_worker_command("rust", "./sampleapp reverb:start").is_ok());
         assert!(validate_worker_command("node", "node ops/peerjs/server.cjs").is_ok());
         assert!(validate_worker_command("php", "php artisan queue:work --sleep=3 --tries=3").is_ok());
         assert!(validate_worker_command("python", "celery -A app worker -l info").is_ok());

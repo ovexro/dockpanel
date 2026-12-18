@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn encodes_rust_command_and_paths() {
-        assert_eq!(encode_query_component("./opentopeople serve"), ".%2Fopentopeople%20serve");
+        assert_eq!(encode_query_component("./sampleapp serve"), ".%2Fsampleapp%20serve");
         assert_eq!(encode_query_component("storage,uploads"), "storage%2Cuploads");
         assert_eq!(encode_query_component("v1.2.3-rc_1"), "v1.2.3-rc_1");
     }

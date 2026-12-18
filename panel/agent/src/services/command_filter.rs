@@ -641,12 +641,12 @@ mod tests {
         assert!(is_safe_exec_start("node server.js %t", "node").is_err());
 
         // Rust site-local binaries
-        assert!(is_safe_exec_start("./opentopeople serve", "rust").is_ok());
-        assert!(is_safe_exec_start("opentopeople serve", "rust").is_ok());
-        assert!(is_safe_exec_start("./opentopeople reverb:start --host 127.0.0.1", "rust").is_ok());
+        assert!(is_safe_exec_start("./sampleapp serve", "rust").is_ok());
+        assert!(is_safe_exec_start("sampleapp serve", "rust").is_ok());
+        assert!(is_safe_exec_start("./sampleapp reverb:start --host 127.0.0.1", "rust").is_ok());
         assert!(is_safe_exec_start("target/release/app --workers 2", "rust").is_ok());
-        assert_eq!(rust_binary_relpath("./opentopeople serve").unwrap(), "opentopeople");
-        assert_eq!(rust_binary_relpath("opentopeople").unwrap(), "opentopeople");
+        assert_eq!(rust_binary_relpath("./sampleapp serve").unwrap(), "sampleapp");
+        assert_eq!(rust_binary_relpath("sampleapp").unwrap(), "sampleapp");
         assert_eq!(rust_binary_relpath("./bin/server --port 5000").unwrap(), "bin/server");
 
         // Rust rejections: absolute host paths, traversal, flags, empty/dot segments, shell chars
@@ -684,9 +684,9 @@ mod tests {
 
     #[test]
     fn test_safe_worker_command() {
-        assert!(is_safe_worker_command("./opentopeople queue:work database --queue=default,webpush --sleep=3", "rust").is_ok());
-        assert!(is_safe_worker_command("./opentopeople schedule:work", "rust").is_ok());
-        assert!(is_safe_worker_command("./opentopeople reverb:start", "rust").is_ok());
+        assert!(is_safe_worker_command("./sampleapp queue:work database --queue=default,webpush --sleep=3", "rust").is_ok());
+        assert!(is_safe_worker_command("./sampleapp schedule:work", "rust").is_ok());
+        assert!(is_safe_worker_command("./sampleapp reverb:start", "rust").is_ok());
         assert!(is_safe_worker_command("node ops/peerjs/server.cjs", "node").is_ok());
         assert!(is_safe_worker_command("worker.js", "node").is_ok());
         assert!(is_safe_worker_command("php artisan queue:work --sleep=3 --tries=3", "php").is_ok());
