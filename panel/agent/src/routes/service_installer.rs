@@ -43,6 +43,7 @@ pub fn router() -> Router<AppState> {
         .route("/services/uninstall/composer", post(uninstall_composer))
         .route("/services/install/waf", post(install_waf))
         .route("/services/uninstall/waf", post(uninstall_waf))
+        .route("/services/upgrade/waf-rules", post(upgrade_waf_rules))
         .route("/services/install/cloudflared", post(install_cloudflared))
         .route("/services/uninstall/cloudflared", post(uninstall_cloudflared))
         .route("/services/cloudflared/configure", post(configure_cloudflared))
@@ -228,6 +229,9 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
             "available": waf_available,
             "availability": waf_availability_label,
             "unavailable_reason": waf_unavailable_reason,
+            // The rule set against the one this release carries. Only meaningful
+            // once the WAF is installed.
+            "crs": if waf_installed { Some(crate::services::waf_rules::status()) } else { None },
         },
         "cloudflared": { "installed": cloudflared_installed, "running": cloudflared_running },
         "sshpass": { "installed": sshpass_installed },
@@ -2539,6 +2543,15 @@ SecStatusEngine Off
 
     tracing::info!("WAF installed (ModSecurity3 + OWASP CRS)");
     Ok(ok("WAF installed: ModSecurity3 with the OWASP Core Rule Set"))
+}
+
+/// Replace the installed OWASP rule set with the one this release carries. The swap,
+/// the nginx check and the rollback are `waf_rules::upgrade`'s; this is its door.
+async fn upgrade_waf_rules() -> Result<Json<serde_json::Value>, ApiErr> {
+    crate::services::waf_rules::upgrade()
+        .await
+        .map(|msg| ok(&msg))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))
 }
 
 async fn uninstall_waf() -> Result<Json<serde_json::Value>, ApiErr> {

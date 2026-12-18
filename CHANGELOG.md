@@ -13,6 +13,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Route a URL prefix to a Unix socket or loopback port with per-route WebSocket, buffering, logging and cache controls. Preserve route, redirect and authentication includes when regenerating nginx configuration. Configure frame policy and exact, prefix or domain redirects per site.
 - Install host MySQL packages or register a local MySQL server as an application database source. Use installed MySQL clients where available. DockPanel itself still uses PostgreSQL.
 
+## [2.271.0]
+
+### Fixed — a service install's log no longer shows up half a minute late
+
+- Settings → Services showed "Provisioning..." for about 31 seconds after an install, update or uninstall had finished: nginx held the event stream back until it closed. Every event stream the panel sends (install logs, site provisioning, deploy logs, the notification stream) now carries `X-Accel-Buffering: no`, so nginx passes each event on as it is sent.
+
+### Added — update the WAF's OWASP rules from the panel
+
+- Settings → Services → WAF now shows which OWASP Core Rule Set version is installed. A box that turned the WAF on with an older release kept its old rules for good (CRS 4.25.0 while new installs get 4.25.2), because the installer used whatever rule set it found. When the installed rules are older than the ones this release carries, the card says so and offers **Update rules**.
+- Update rules downloads the new set, checks its SHA-256, swaps it in, and has nginx parse and reload it. If nginx refuses, the old rules and the old site configs are put back and the error is shown. Rules found in the old download location (`/etc/modsecurity/crs`) are left untouched and the site configs are pointed at `/etc/modsecurity/dockpanel-crs`.
+- Nothing updates by itself: new rules can start blocking requests a site in prevention mode let through, so the admin presses the button.
+- A weekly check (`scripts/check-crs-pin.sh`) fails when upstream publishes a newer patch release of the pinned CRS line.
+
 ## [2.270.0]
 
 ### Fixed — one site down no longer stops every deploy

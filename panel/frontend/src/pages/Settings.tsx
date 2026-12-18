@@ -160,7 +160,7 @@ interface SmtpSaveResult {
 }
 
 /** WebAuthn PublicKeyCredentialCreationOptions as returned by the server (base64url-encoded) */
-type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; port?: number | null; bind_address?: string | null; client_native?: boolean; mariadb_conflict?: boolean; registered_server_id?: string | null; registered_server_name?: string | null; can_provision?: boolean | null }>;
+type ServiceStatus = Record<string, { installed?: boolean; running?: boolean; active?: boolean; version?: string | null; versions?: string[]; backend?: string; available?: boolean | null; availability?: "available" | "unavailable" | "unknown"; unavailable_reason?: string | null; port?: number | null; bind_address?: string | null; client_native?: boolean; mariadb_conflict?: boolean; registered_server_id?: string | null; registered_server_name?: string | null; can_provision?: boolean | null; crs?: { installed: string | null; bundled: string; upgrade_available: boolean } | null }>;
 
 interface OAuthRedirects {
   base_url: string;
@@ -2741,6 +2741,27 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     setSvcPendingConfirm({ service, label });
   };
 
+  // Swaps the OWASP rule set under live sites; the agent has nginx parse the new rules
+  // and puts the old ones back if nginx refuses. Progress comes through the same log
+  // the installs use.
+  const upgradeWafRules = async () => {
+    setInstalling("waf-rules");
+    setInstallId(null);
+    setMsg({ text: "", type: "" });
+    try {
+      const result = await api.post<{ install_id?: string }>("/services/upgrade/waf-rules", {});
+      if (result.install_id) {
+        setInstallId(result.install_id);
+      } else {
+        refreshStatus();
+        setInstalling(null);
+      }
+    } catch (e) {
+      setMsg({ text: e instanceof Error ? e.message : "Rule update failed", type: "error" });
+      setInstalling(null);
+    }
+  };
+
   const executeUninstall = async () => {
     if (!svcPendingConfirm) return;
     const { service, label } = svcPendingConfirm;
@@ -2799,7 +2820,7 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
     { id: "mysql", label: "MySQL", desc: "Native bare-metal MySQL server bound to 127.0.0.1 (no Docker required)", field: "mysql", checkInstalled: (s: ServiceStatus) => s?.mysql?.installed, checkRunning: (s: ServiceStatus) => s?.mysql?.running, extra: (s: ServiceStatus) => s?.mysql?.version ? `v${s.mysql.version}` : null },
     { id: "nodejs", label: "Node.js", desc: "JavaScript runtime for builds, SSR, and npm packages", field: "nodejs", checkInstalled: (s: ServiceStatus) => s?.nodejs?.installed, checkRunning: () => null, extra: () => null },
     { id: "composer", label: "Composer", desc: "PHP dependency manager for Laravel, Symfony, Drupal", field: "composer", checkInstalled: (s: ServiceStatus) => s?.composer?.installed, checkRunning: () => null, extra: () => null },
-    { id: "waf", label: "WAF (ModSecurity)", desc: "Web Application Firewall with OWASP CRS — blocks SQL injection, XSS, and OWASP Top 10", field: "waf", checkInstalled: (s: ServiceStatus) => s?.waf?.installed, checkRunning: () => null, extra: () => null },
+    { id: "waf", label: "WAF (ModSecurity)", desc: "Web Application Firewall with OWASP CRS — blocks SQL injection, XSS, and OWASP Top 10", field: "waf", checkInstalled: (s: ServiceStatus) => s?.waf?.installed, checkRunning: () => null, extra: (s: ServiceStatus) => (s?.waf?.crs?.installed ? `CRS ${s.waf.crs.installed}` : null) },
     { id: "cloudflared", label: "Cloudflare Tunnel", desc: "Expose sites without port forwarding — zero-trust access via Cloudflare's network", field: "cloudflared", checkInstalled: (s: ServiceStatus) => s?.cloudflared?.installed, checkRunning: (s: ServiceStatus) => s?.cloudflared?.running, extra: () => null },
     { id: "sshpass", label: "sshpass", desc: "Required for password-authenticated SFTP backup destinations — not needed for SSH-key or S3 destinations", field: "sshpass", checkInstalled: (s: ServiceStatus) => s?.sshpass?.installed, checkRunning: () => null, extra: () => null },
   ];
@@ -2906,6 +2927,13 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                   {unavailableReason && (
                     <p className="text-[10px] text-warn-400 mt-1">{unavailableReason}</p>
                   )}
+                  {svc.id === "waf" && installed && status?.waf?.crs?.upgrade_available && (
+                    <p className="text-[10px] text-warn-400 mt-1">
+                      Rules {status.waf.crs.installed ? `CRS ${status.waf.crs.installed}` : "of an unknown version"}; CRS {status.waf.crs.bundled} is available.
+                      Updating swaps the rules under every WAF site. nginx checks them first and the old rules are put back if it refuses.
+                      Sites in prevention mode may start blocking requests they allowed before.
+                    </p>
+                  )}
                   {svc.id === "powerdns" && !installed && (
                     <div className="flex items-center gap-1.5 mt-2">
                       <span className="text-[10px] text-dark-400 uppercase tracking-wider">Backend</span>
@@ -2986,6 +3014,15 @@ function ServiceInstallers({ pdnsApiUrl, setPdnsApiUrl, pdnsApiKey, setPdnsApiKe
                       )
                     )}
                     <span className="text-[10px] text-dark-300 uppercase tracking-wider">Installed</span>
+                    {svc.id === "waf" && status?.waf?.crs?.upgrade_available && (
+                      <button
+                        onClick={upgradeWafRules}
+                        disabled={uninstalling !== null || installing !== null}
+                        className="px-2.5 py-1 bg-rust-500 text-white rounded-lg text-[10px] font-medium hover:bg-rust-600 disabled:opacity-50"
+                      >
+                        {installing === "waf-rules" ? "Updating..." : "Update rules"}
+                      </button>
+                    )}
                     {(
                       <button
                         onClick={() => uninstall(svc.id, svc.label)}
