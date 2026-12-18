@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — a `data/` folder for a Node.js or Python site
+
+- The panel makes `data/` in a node or python site folder for the site's user, next to `node_modules`, `.npm` or `venv`. The site folder itself stays root's, so an app that wrote a sqlite file or uploads next to its code got "permission denied"; it can now keep them in `data/`. An existing site gets the folder the next time its app is saved.
+
 ## [2.268.0]
 
 ### Added — the start command and port of a Node.js or Python site can be changed
