@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a service install's log no longer shows up half a minute late
+
+- Settings → Services showed "Provisioning..." for about 31 seconds after an install, update or uninstall had finished: nginx held the event stream back until it closed. Every event stream the panel sends (install logs, site provisioning, deploy logs, the notification stream) now carries `X-Accel-Buffering: no`, so nginx passes each event on as it is sent.
+
 ### Added — update the WAF's OWASP rules from the panel
 
 - Settings → Services → WAF now shows which OWASP Core Rule Set version is installed. A box that turned the WAF on with an older release kept its old rules for good (CRS 4.25.0 while new installs get 4.25.2), because the installer used whatever rule set it found. When the installed rules are older than the ones this release carries, the card says so and offers **Update rules**.

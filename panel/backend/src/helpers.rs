@@ -410,6 +410,30 @@ pub fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Tell the reverse proxy in front of the panel not to hold an event stream back.
+///
+/// nginx buffers a proxied response until its buffer fills or the upstream closes it,
+/// and a Server-Sent-Events stream does neither while it is live. Measured on a real
+/// box (2026-12-18): a service install's log reached the browser at +31 s through the
+/// panel's nginx, which is when the log's 30 s tail ended and the stream closed, against
+/// +1 s when read from the API directly. The Settings card sat on "Provisioning..." the
+/// whole time. `X-Accel-Buffering: no` is the per-response switch nginx honours, so
+/// every handler that streams events gets it from this one layer and a new one cannot
+/// forget it.
+pub async fn unbuffered_event_streams(mut res: axum::response::Response) -> axum::response::Response {
+    let is_stream = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+    if is_stream {
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-accel-buffering"),
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
+    res
+}
+
 #[cfg(test)]
 mod suspend_restore_tests {
     use super::role_to_restore;
@@ -2306,5 +2330,46 @@ mod html_escape_tests {
             super::html_escape("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
         );
+    }
+}
+
+#[cfg(test)]
+mod event_stream_tests {
+    use super::unbuffered_event_streams;
+    use axum::{body::Body, http::Request, response::sse::{Event, Sse}, routing::get, Router};
+    use std::convert::Infallible;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        use axum::response::IntoResponse;
+        // One fallback serves both answers, so the test needs no route table of its own.
+        Router::new()
+            .fallback(get(|req: Request<Body>| async move {
+                if req.uri().path() == "/stream" {
+                    Sse::new(futures::stream::iter([Ok::<_, Infallible>(Event::default().data("x"))]))
+                        .into_response()
+                } else {
+                    axum::Json(serde_json::json!({ "ok": true })).into_response()
+                }
+            }))
+            .layer(axum::middleware::map_response(unbuffered_event_streams))
+    }
+
+    async fn header_of(path: &str) -> Option<String> {
+        let res = app()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        res.headers().get("x-accel-buffering").map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_tells_nginx_not_to_buffer_it() {
+        assert_eq!(header_of("/stream").await.as_deref(), Some("no"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_response_is_left_alone() {
+        assert_eq!(header_of("/json").await, None);
     }
 }
