@@ -117,12 +117,16 @@ pub async fn cmd_sites_list(token: &str, output: &str, filter: Option<&str>) -> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_sites_create(
     token: &str,
     domain: &str,
     runtime: &str,
     proxy_port: Option<u16>,
     app_command: Option<&str>,
+    memory_mb: Option<u32>,
+    cpu_quota: Option<u32>,
+    x_frame_options: Option<&str>,
     ssl: bool,
     ssl_email: Option<&str>,
 ) -> Result<(), String> {
@@ -137,6 +141,23 @@ pub async fn cmd_sites_create(
     {
         return Err(format!("--app-command is required for {runtime} runtime"));
     }
+    if let Some(m) = memory_mb
+        && !(64..=16_384).contains(&m)
+    {
+        return Err("--memory-mb must be between 64 and 16384".to_string());
+    }
+    if let Some(c) = cpu_quota
+        && !(10..=800).contains(&c)
+    {
+        return Err("--cpu-quota must be between 10 and 800".to_string());
+    }
+    if let Some(xfo) = x_frame_options
+        && !(xfo.eq_ignore_ascii_case("SAMEORIGIN")
+            || xfo.eq_ignore_ascii_case("DENY")
+            || xfo.eq_ignore_ascii_case("off"))
+    {
+        return Err("--x-frame-options must be SAMEORIGIN, DENY, or off".to_string());
+    }
     if ssl && ssl_email.is_none() {
         return Err("--ssl-email is required when using --ssl".to_string());
     }
@@ -150,6 +171,15 @@ pub async fn cmd_sites_create(
     }
     if let Some(cmd) = app_command.filter(|c| !c.trim().is_empty()) {
         body["app_command"] = json!(cmd.trim());
+    }
+    if let Some(m) = memory_mb {
+        body["app_memory_mb"] = json!(m);
+    }
+    if let Some(c) = cpu_quota {
+        body["app_cpu_quota"] = json!(c);
+    }
+    if let Some(xfo) = x_frame_options {
+        body["x_frame_options"] = json!(xfo);
     }
 
     println!("Creating site {domain} ({runtime})...");
@@ -337,12 +367,17 @@ pub async fn cmd_sites_workers_set(
     stop_grace_secs: u32,
     restart_on_deploy: bool,
     enabled: bool,
+    socket_path: Option<&str>,
 ) -> Result<(), String> {
     if !matches!(runtime, "rust" | "node" | "python" | "php") {
         return Err("--runtime must be rust, node, python, or php".to_string());
     }
+    let clean_socket = socket_path.map(str::trim).filter(|s| !s.is_empty());
+    if clean_socket.is_some() && numprocs != 1 {
+        return Err("--socket-path requires --numprocs 1".to_string());
+    }
     let id = name.trim().to_ascii_lowercase();
-    let body = json!({
+    let mut body = json!({
         "name": id,
         "command": command.trim(),
         "runtime": runtime,
@@ -354,6 +389,9 @@ pub async fn cmd_sites_workers_set(
         "enabled": enabled,
         "start_now": enabled,
     });
+    if let Some(sock) = clean_socket {
+        body["socket_path"] = json!(sock);
+    }
     let resp = client::agent_put(&format!("/sites/{domain}/workers/{id}"), &body, token).await?;
     let state = resp["status"]["state"].as_str().unwrap_or("ok");
     println!("\x1b[32m✓\x1b[0m Worker {id} synced for {domain} (state: {state})");
@@ -414,6 +452,116 @@ pub async fn cmd_sites_workers_logs(
             }
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_sites_proxy_routes_set(
+    token: &str,
+    domain: &str,
+    prefix: &str,
+    socket: Option<&str>,
+    port: Option<u16>,
+    websocket: bool,
+    proxy_buffering: bool,
+    no_logs: bool,
+    no_store: bool,
+    max_body_kb: u32,
+    read_timeout_secs: u32,
+) -> Result<(), String> {
+    let (target_type, target_socket, target_port) = match (socket, port) {
+        (Some(s), None) => ("unix", Some(s.trim()), None),
+        (None, Some(p)) => ("tcp", None, Some(p)),
+        _ => return Err("Provide either --socket <relpath> or --port <1024-65535>".to_string()),
+    };
+    let body = json!({
+        "routes": [{
+            "path_prefix": prefix.trim(),
+            "target_type": target_type,
+            "target_socket": target_socket,
+            "target_port": target_port,
+            "websocket": websocket,
+            "proxy_buffering": proxy_buffering,
+            "no_logs": no_logs,
+            "no_store": no_store,
+            "max_body_kb": max_body_kb,
+            "read_timeout_secs": read_timeout_secs,
+        }]
+    });
+    client::agent_put(&format!("/nginx/proxy-routes/{domain}"), &body, token).await?;
+    println!("\x1b[32m✓\x1b[0m Synced sub-path proxy route {prefix} for {domain}");
+    Ok(())
+}
+
+pub async fn cmd_sites_proxy_routes_clear(token: &str, domain: &str) -> Result<(), String> {
+    client::agent_put(
+        &format!("/nginx/proxy-routes/{domain}"),
+        &json!({ "routes": [] }),
+        token,
+    )
+    .await?;
+    println!("\x1b[32m✓\x1b[0m Cleared sub-path proxy routes for {domain}");
+    Ok(())
+}
+
+pub async fn cmd_sites_redirects_list(token: &str, domain: &str, output: &str) -> Result<(), String> {
+    let resp = client::agent_get(&format!("/nginx/redirects/{domain}"), token).await?;
+    if output == "json" {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+        return Ok(());
+    }
+    let rules = resp["redirects"].as_array().cloned().unwrap_or_default();
+    if rules.is_empty() {
+        println!("No redirects configured for {domain}.");
+        return Ok(());
+    }
+    println!("\x1b[1m{:<6} {:<8} {:<24} TARGET\x1b[0m", "CODE", "MATCH", "SOURCE");
+    for r in &rules {
+        let code = r["type"].as_str().unwrap_or("301");
+        let kind = r["match_type"].as_str().unwrap_or("exact");
+        let src = r["source"].as_str().unwrap_or("/");
+        let tgt = r["target"].as_str().unwrap_or("");
+        let suffix = if r["preserve_path"].as_bool() == Some(true) { "$request_uri" } else { "" };
+        println!("{:<6} {:<8} {:<24} {}{}", code, kind, src, tgt, suffix);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_sites_redirects_add(
+    token: &str,
+    domain: &str,
+    source: &str,
+    target: &str,
+    redirect_type: &str,
+    match_type: &str,
+    preserve_path: bool,
+) -> Result<(), String> {
+    let body = json!({
+        "domain": domain,
+        "source": source,
+        "target": target,
+        "redirect_type": redirect_type,
+        "match_type": match_type,
+        "preserve_path": preserve_path,
+    });
+    client::agent_post("/nginx/redirects/add", &body, token).await?;
+    println!("\x1b[32m✓\x1b[0m Added {redirect_type} [{match_type}] redirect {source} → {target} on {domain}");
+    Ok(())
+}
+
+pub async fn cmd_sites_redirects_remove(
+    token: &str,
+    domain: &str,
+    source: &str,
+    match_type: Option<&str>,
+) -> Result<(), String> {
+    let mut body = json!({ "source": source });
+    if let Some(mt) = match_type {
+        body["match_type"] = json!(mt);
+    }
+    client::agent_post(&format!("/nginx/redirects/{domain}/remove"), &body, token).await?;
+    println!("\x1b[32m✓\x1b[0m Removed redirect {source} from {domain}");
     Ok(())
 }
 

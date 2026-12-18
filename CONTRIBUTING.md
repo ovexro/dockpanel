@@ -61,9 +61,9 @@ panel/
 │   ├── src/routes/     # HTTP endpoint handlers (39 files)
 │   └── src/services/   # Business logic (40 files)
 ├── backend/     # Rust — API server, auth, DB, multi-server dispatch
-│   ├── src/routes/     # REST endpoints (62 files)
+│   ├── src/routes/     # REST endpoints (64 files)
 │   ├── src/services/   # Background tasks (36 files)
-│   └── migrations/     # SQL migrations (150 files)
+│   └── migrations/     # SQL migrations (151 files)
 ├── cli/         # Rust — CLI tool (clap-based)
 │   └── src/commands/   # Subcommand handlers (11 files)
 └── frontend/    # React 19 + TypeScript + Tailwind 4

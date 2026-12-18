@@ -135,6 +135,15 @@ enum SitesCmd {
         /// Start command (required for node, python, or rust — e.g. './app serve')
         #[arg(long)]
         app_command: Option<String>,
+        /// App systemd MemoryMax limit in MB (64-16384, default 512)
+        #[arg(long)]
+        memory_mb: Option<u32>,
+        /// App systemd CPUQuota percent (10-800, default 100)
+        #[arg(long)]
+        cpu_quota: Option<u32>,
+        /// X-Frame-Options header: SAMEORIGIN (default), DENY, or off
+        #[arg(long)]
+        x_frame_options: Option<String>,
         /// Enable SSL (auto-provision with Let's Encrypt)
         #[arg(long)]
         ssl: bool,
@@ -182,6 +191,16 @@ enum SitesCmd {
         #[command(subcommand)]
         command: SiteWorkersCmd,
     },
+    /// Manage structured same-origin sub-path reverse-proxy routes
+    ProxyRoutes {
+        #[command(subcommand)]
+        command: SiteProxyRoutesCmd,
+    },
+    /// Manage HTTP redirects (exact, prefix, or whole-domain)
+    Redirects {
+        #[command(subcommand)]
+        command: SiteRedirectsCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -221,6 +240,9 @@ enum SiteWorkersCmd {
         /// Create in disabled/stopped state
         #[arg(long)]
         disabled: bool,
+        /// Optional site-local Unix socket path relative to site root (e.g. shared/run/peerjs.sock; enforces numprocs=1)
+        #[arg(long)]
+        socket_path: Option<String>,
     },
     /// Remove a background worker
     Remove {
@@ -250,6 +272,87 @@ enum SiteWorkersCmd {
         /// Specific process index (0-based)
         #[arg(long)]
         instance: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteProxyRoutesCmd {
+    /// Replace a site's sub-path proxy route file with a single structured route
+    Set {
+        /// Domain name
+        domain: String,
+        /// Path prefix (e.g. /peerjs/)
+        #[arg(long)]
+        prefix: String,
+        /// Site-local Unix socket relative path (e.g. shared/run/peerjs.sock)
+        #[arg(long, conflicts_with = "port")]
+        socket: Option<String>,
+        /// Loopback TCP port (1024-65535)
+        #[arg(long, conflicts_with = "socket")]
+        port: Option<u16>,
+        /// Disable WebSocket upgrade headers
+        #[arg(long)]
+        no_websocket: bool,
+        /// Enable proxy buffering (disabled by default)
+        #[arg(long)]
+        buffering: bool,
+        /// Disable nginx access and error logs for this location
+        #[arg(long)]
+        no_logs: bool,
+        /// Add Cache-Control: no-store always
+        #[arg(long)]
+        no_store: bool,
+        /// Maximum request body size in KB (default 1024)
+        #[arg(long, default_value_t = 1024)]
+        max_body_kb: u32,
+        /// Proxy read/send timeout in seconds (default 75)
+        #[arg(long, default_value_t = 75)]
+        read_timeout: u32,
+    },
+    /// Clear all sub-path proxy routes for a site
+    Clear {
+        /// Domain name
+        domain: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteRedirectsCmd {
+    /// List configured redirects for a site
+    List {
+        /// Domain name
+        domain: String,
+    },
+    /// Add an exact, prefix, or whole-domain redirect
+    Add {
+        /// Domain name
+        domain: String,
+        /// Target URL (e.g. https://example.com) or path
+        #[arg(long)]
+        target: String,
+        /// Source path (e.g. /old-page, /old/; defaults to / for whole-domain)
+        #[arg(long, default_value = "/")]
+        source: String,
+        /// Redirect status: 301 or 302
+        #[arg(long, default_value = "301")]
+        code: String,
+        /// Match mode: exact, prefix, or domain
+        #[arg(long, default_value = "exact")]
+        match_type: String,
+        /// Append $request_uri to the target URL
+        #[arg(long)]
+        preserve_path: bool,
+    },
+    /// Remove a redirect rule
+    Remove {
+        /// Domain name
+        domain: String,
+        /// Source path (use / for whole-domain redirects)
+        #[arg(long, default_value = "/")]
+        source: String,
+        /// Optional match mode filter: exact, prefix, or domain
+        #[arg(long)]
+        match_type: Option<String>,
     },
 }
 
@@ -541,9 +644,24 @@ async fn main() {
                 runtime,
                 proxy_port,
                 app_command,
+                memory_mb,
+                cpu_quota,
+                x_frame_options,
                 ssl,
                 ssl_email,
-            }) => commands::sites::cmd_sites_create(&token, &domain, &runtime, proxy_port, app_command.as_deref(), ssl, ssl_email.as_deref()).await,
+            }) => commands::sites::cmd_sites_create(
+                &token,
+                &domain,
+                &runtime,
+                proxy_port,
+                app_command.as_deref(),
+                memory_mb,
+                cpu_quota,
+                x_frame_options.as_deref(),
+                ssl,
+                ssl_email.as_deref(),
+            )
+            .await,
             Some(SitesCmd::DeployRelease {
                 domain,
                 archive,
@@ -582,6 +700,7 @@ async fn main() {
                     stop_grace_secs,
                     no_restart_on_deploy,
                     disabled,
+                    socket_path,
                 } => {
                     commands::sites::cmd_sites_workers_set(
                         &token,
@@ -595,6 +714,7 @@ async fn main() {
                         stop_grace_secs,
                         !no_restart_on_deploy,
                         !disabled,
+                        socket_path.as_deref(),
                     )
                     .await
                 }
@@ -622,6 +742,75 @@ async fn main() {
                 } => {
                     commands::sites::cmd_sites_workers_logs(&token, &domain, &worker_id, lines, instance)
                         .await
+                }
+            },
+            Some(SitesCmd::ProxyRoutes { command }) => match command {
+                SiteProxyRoutesCmd::Set {
+                    domain,
+                    prefix,
+                    socket,
+                    port,
+                    no_websocket,
+                    buffering,
+                    no_logs,
+                    no_store,
+                    max_body_kb,
+                    read_timeout,
+                } => {
+                    commands::sites::cmd_sites_proxy_routes_set(
+                        &token,
+                        &domain,
+                        &prefix,
+                        socket.as_deref(),
+                        port,
+                        !no_websocket,
+                        buffering,
+                        no_logs,
+                        no_store,
+                        max_body_kb,
+                        read_timeout,
+                    )
+                    .await
+                }
+                SiteProxyRoutesCmd::Clear { domain } => {
+                    commands::sites::cmd_sites_proxy_routes_clear(&token, &domain).await
+                }
+            },
+            Some(SitesCmd::Redirects { command }) => match command {
+                SiteRedirectsCmd::List { domain } => {
+                    commands::sites::cmd_sites_redirects_list(&token, &domain, &output).await
+                }
+                SiteRedirectsCmd::Add {
+                    domain,
+                    target,
+                    source,
+                    code,
+                    match_type,
+                    preserve_path,
+                } => {
+                    commands::sites::cmd_sites_redirects_add(
+                        &token,
+                        &domain,
+                        &source,
+                        &target,
+                        &code,
+                        &match_type,
+                        preserve_path,
+                    )
+                    .await
+                }
+                SiteRedirectsCmd::Remove {
+                    domain,
+                    source,
+                    match_type,
+                } => {
+                    commands::sites::cmd_sites_redirects_remove(
+                        &token,
+                        &domain,
+                        &source,
+                        match_type.as_deref(),
+                    )
+                    .await
                 }
             },
         },

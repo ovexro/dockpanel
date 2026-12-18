@@ -32,6 +32,7 @@ interface SiteWorker {
   stop_grace_secs: number;
   restart_on_deploy: boolean;
   enabled: boolean;
+  socket_path: string | null;
   state: "running" | "degraded" | "stopped" | "disabled" | "none" | "unknown";
   running_count: number;
   total_count: number;
@@ -44,6 +45,7 @@ interface WorkerPreset {
   command: string;
   runtime: string;
   stopGraceSecs: number;
+  socketPath?: string;
 }
 
 const STATE_META: Record<SiteWorker["state"], { label: string; badge: string }> = {
@@ -87,11 +89,12 @@ function presetsForSite(site: WorkerSite): WorkerPreset[] {
         stopGraceSecs: 30,
       },
       {
-        label: "Node sidecar",
+        label: "PeerJS socket",
         name: "peerjs",
         command: "node ops/peerjs/server.cjs",
         runtime: "node",
         stopGraceSecs: 15,
+        socketPath: "shared/run/peerjs.sock",
       },
     ];
   }
@@ -176,6 +179,7 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
   const [stopGraceSecs, setStopGraceSecs] = useState("30");
   const [restartOnDeploy, setRestartOnDeploy] = useState(true);
   const [enabled, setEnabled] = useState(true);
+  const [socketPath, setSocketPath] = useState("");
   const [saving, setSaving] = useState(false);
 
   // Delete confirm
@@ -214,6 +218,7 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
     setStopGraceSecs("30");
     setRestartOnDeploy(true);
     setEnabled(true);
+    setSocketPath("");
   };
 
   const openCreate = () => {
@@ -234,6 +239,7 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
     setStopGraceSecs(String(w.stop_grace_secs));
     setRestartOnDeploy(w.restart_on_deploy);
     setEnabled(w.enabled);
+    setSocketPath(w.socket_path || "");
     setShowForm(true);
     setError("");
     setNotice("");
@@ -244,6 +250,10 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
     setCommand(p.command);
     setRuntime(p.runtime);
     setStopGraceSecs(String(p.stopGraceSecs));
+    setSocketPath(p.socketPath || "");
+    if (p.socketPath) {
+      setNumprocs("1");
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -251,16 +261,18 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
     setSaving(true);
     setError("");
     setNotice("");
+    const cleanSocket = socketPath.trim();
     const payload = {
       name: name.trim(),
       command: command.trim(),
       runtime,
-      numprocs: Number(numprocs) || 1,
+      numprocs: cleanSocket ? 1 : Number(numprocs) || 1,
       memory_mb: Number(memoryMb) || 512,
       cpu_quota: Number(cpuQuota) || 100,
       stop_grace_secs: Number(stopGraceSecs) || 30,
       restart_on_deploy: restartOnDeploy,
       enabled,
+      socket_path: cleanSocket,
     };
     try {
       if (editingId) {
@@ -522,6 +534,26 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
             </label>
           </div>
 
+          <div>
+            <label className="block text-xs text-dark-200">
+              Private Unix socket path (optional, relative to site root)
+              <input
+                type="text"
+                value={socketPath}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSocketPath(val);
+                  if (val.trim()) setNumprocs("1");
+                }}
+                placeholder="shared/run/peerjs.sock"
+                className="mt-1 w-full px-3 py-1.5 border border-dark-500 rounded-md text-sm font-mono bg-dark-800 focus:ring-2 focus:ring-accent-500 outline-none"
+              />
+            </label>
+            <p className="mt-1 text-[11px] text-dark-400">
+              When set, DockPanel enforces 1 process, creates the socket directory with private permissions, unlinks stale sockets on restart, and passes <code className="font-mono">WORKER_SOCKET</code>.
+            </p>
+          </div>
+
           <div className="flex items-center justify-between flex-wrap gap-3 pt-1">
             <div className="flex items-center gap-4 text-xs text-dark-200">
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -589,6 +621,7 @@ export default function SiteWorkersCard({ site }: { site: WorkerSite }) {
                     <p className="mt-1 text-xs font-mono text-dark-200 break-all">{w.command}</p>
                     <p className="mt-1 text-[11px] text-dark-400">
                       {w.memory_mb} MB RAM · {w.cpu_quota}% CPU · {w.stop_grace_secs}s stop grace
+                      {w.socket_path ? ` · unix:${w.socket_path}` : ""}
                     </p>
                   </div>
 

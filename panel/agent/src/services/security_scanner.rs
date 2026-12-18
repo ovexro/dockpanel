@@ -841,10 +841,19 @@ fn check_nginx_config_headers(filename: &str, path: &Path, content: &str) -> Vec
 
     let domain = filename.trim_end_matches(".conf");
     let active_lower = active_lines.join("\n").to_ascii_lowercase();
+    // Sites configured with `x_frame_options = off` deliberately defer
+    // X-Frame-Options to the upstream application (e.g. Rust/Laravel apps
+    // emitting their own DENY header to avoid duplicate conflicting headers).
+    let xfo_deferred = content
+        .lines()
+        .any(|l| l.trim() == "# DockPanel-X-Frame-Options: off");
     let mut findings = Vec::new();
 
     for (header, description) in required_headers {
         if *header == "Strict-Transport-Security" && !has_ssl {
+            continue;
+        }
+        if *header == "X-Frame-Options" && xfo_deferred {
             continue;
         }
         if !active_lower.contains(&header.to_ascii_lowercase()) {

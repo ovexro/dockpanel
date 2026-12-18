@@ -154,6 +154,9 @@ fn proxy_site_config(port: u16) -> SiteConfig {
         csp_policy: None,
         permissions_policy: None,
         bot_protection: None,
+        x_frame_options: None,
+        app_memory_mb: None,
+        app_cpu_quota: None,
         pool_user: None,
         pool_group: None,
     }

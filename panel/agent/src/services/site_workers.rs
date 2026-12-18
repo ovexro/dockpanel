@@ -51,6 +51,33 @@ pub fn is_valid_worker_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// Validate a site-local relative Unix socket path (e.g. `shared/run/peerjs.sock`).
+/// Never allows absolute paths, traversal (`..`), hidden segments, or non-`.sock` files.
+pub fn validate_socket_relpath(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err("socket_path must be 1-160 characters".into());
+    }
+    if trimmed.starts_with('/') || trimmed.contains("..") || trimmed.contains('\0') {
+        return Err("socket_path must be a relative path under the site directory (no leading '/' or '..')".into());
+    }
+    if !trimmed.ends_with(".sock") {
+        return Err("socket_path must end with '.sock'".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
+        return Err("socket_path contains invalid characters".into());
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err("socket_path contains an invalid path segment".into());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Systemd unit name (without `.service`) for one worker process instance.
 pub fn unit_name(worker_id: &str, index: u32) -> String {
     format!("{WORKER_PREFIX}{worker_id}-{index}")
@@ -83,6 +110,12 @@ pub struct WorkerSpec {
     /// without starting processes.
     #[serde(default = "default_true")]
     pub start_now: bool,
+    /// Optional site-local relative Unix socket path (e.g. `shared/run/peerjs.sock`).
+    /// When set, enforces `numprocs == 1`, applies `UMask=0077`, creates the
+    /// socket parent directory owned by the site user, and clears any stale
+    /// socket via `env_exec` on each start.
+    #[serde(default)]
+    pub socket_path: Option<String>,
 }
 
 fn default_numprocs() -> u32 {
@@ -225,6 +258,34 @@ fn render_worker_unit(
     let site_dir = format!("/var/www/{}", spec.domain);
     let extra_env = runtime_env_lines(&site_dir, &spec.runtime);
     let env_flag = crate::services::env_exec::FLAG;
+    let (socket_header, socket_env, umask_line) = match spec
+        .socket_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rel) => {
+            let rel = rel.trim_start_matches("./");
+            let full = format!("{site_dir}/{rel}");
+            let unlink_var = crate::services::env_exec::UNLINK_SOCKET_ENV;
+            // Default shared web user (www-data/nginx) owns both the worker and
+            // nginx, so UMask=0077 produces a 0600 socket readable only by that
+            // uid. Isolated SFTP site users need group-access (0660) via the
+            // setgid socket directory owned by `<site_user>:<web_user>`.
+            let web_user = crate::safe_cmd::web_user_name();
+            let umask = if run_user == web_user {
+                "UMask=0077\n"
+            } else {
+                "UMask=0007\n"
+            };
+            (
+                format!("# DockPanel-Worker-Socket: {rel}\n"),
+                format!("Environment=WORKER_SOCKET={full}\nEnvironment={unlink_var}={full}\n"),
+                umask,
+            )
+        }
+        None => (String::new(), String::new(), ""),
+    };
     format!(
         r#"[Unit]
 Description=DockPanel Worker: {domain} ({name} #{index})
@@ -234,13 +295,13 @@ Description=DockPanel Worker: {domain} ({name} #{index})
 # DockPanel-Worker-Index: {index}
 # DockPanel-Restart-On-Deploy: {restart_on_deploy}
 # DockPanel-Enabled: {enabled}
-After=network.target
+{socket_header}After=network.target
 
 [Service]
 Type=simple
 User={run_user}
 Group={run_group}
-WorkingDirectory={working_dir}
+{umask_line}WorkingDirectory={working_dir}
 ExecStart={AGENT_BIN} {env_flag} /var/www/{domain}/.env -- {exec_start}
 Restart=always
 RestartSec=5
@@ -248,7 +309,7 @@ KillSignal=SIGTERM
 TimeoutStopSec={stop_grace_secs}
 Environment=WORKER_NAME={name}
 Environment=WORKER_INDEX={index}
-{extra_env}# Resource limits
+{socket_env}{extra_env}# Resource limits
 MemoryMax={memory_mb}M
 CPUQuota={cpu_quota}%
 LimitNOFILE=65536
@@ -484,6 +545,14 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), String> {
     if !(5..=300).contains(&spec.stop_grace_secs) {
         return Err("stop_grace_secs must be between 5 and 300".into());
     }
+    if let Some(ref sock) = spec.socket_path
+        && !sock.trim().is_empty()
+    {
+        validate_socket_relpath(sock)?;
+        if spec.numprocs != 1 {
+            return Err("A worker with a Unix socket_path must use numprocs = 1".into());
+        }
+    }
     command_filter::is_safe_worker_command(&spec.command, &spec.runtime)?;
     Ok(())
 }
@@ -533,6 +602,35 @@ pub async fn sync_worker(spec: &WorkerSpec) -> Result<WorkerRuntimeStatus, Strin
     if !Path::new(&site_dir).exists() {
         std::fs::create_dir_all(&site_dir).ok();
         crate::services::host_env::hand_tree_except_git(&site_dir);
+    }
+
+    // Ensure the parent directory of a site-local Unix socket exists and is
+    // owned so the site worker can create the socket and nginx can connect
+    // without making it world-accessible.
+    if let Some(ref raw_sock) = spec.socket_path
+        && !raw_sock.trim().is_empty()
+        && let Ok(rel_sock) = validate_socket_relpath(raw_sock)
+    {
+        let full_sock = Path::new(&site_dir).join(&rel_sock);
+        if let Some(parent) = full_sock.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create socket dir {}: {e}", parent.display()))?;
+            let (owner, mode) = if run_user == web_user {
+                (format!("{run_user}:{run_group}"), 0o700)
+            } else {
+                // Isolated SFTP site user: give nginx's group setgid traversal
+                // so newly bound sockets inherit the web group with 0660.
+                (format!("{run_user}:{web_user}"), 0o2750)
+            };
+            let _ = safe_command_sync("chown")
+                .args([owner.as_str(), parent.to_string_lossy().as_ref()])
+                .output();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
+            }
+        }
     }
 
     systemctl_sync(&["daemon-reload"])?;
@@ -984,6 +1082,7 @@ mod tests {
             restart_on_deploy: true,
             enabled: true,
             start_now: true,
+            socket_path: None,
         }
     }
 
@@ -1001,6 +1100,39 @@ mod tests {
         assert!(!is_valid_worker_name(""));
         assert!(!is_valid_worker_name("Queue"));
         assert!(!is_valid_worker_name("a b"));
+    }
+
+    #[test]
+    fn socket_path_worker_sets_umask_unlink_env_and_enforces_single_proc() {
+        assert_eq!(validate_socket_relpath("shared/run/peerjs.sock").unwrap(), "shared/run/peerjs.sock");
+        assert_eq!(validate_socket_relpath("./run/peerjs.sock").unwrap(), "run/peerjs.sock");
+        assert!(validate_socket_relpath("/run/peerjs/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("../other/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("shared/run/peerjs.txt").is_err());
+        assert!(validate_socket_relpath(".hidden/peerjs.sock").is_err());
+
+        let mut spec = sample_spec();
+        spec.name = "peerjs".into();
+        spec.runtime = "node".into();
+        spec.command = "node ops/peerjs/server.cjs".into();
+        spec.socket_path = Some("shared/run/peerjs.sock".into());
+        // numprocs = 2 must be rejected when socket_path is set
+        assert!(validate_spec(&spec).is_err());
+        spec.numprocs = 1;
+        assert!(validate_spec(&spec).is_ok());
+
+        let exec = resolve_worker_exec_start(&spec.command, &spec.runtime).unwrap();
+        let web = crate::safe_cmd::web_user_name();
+        let unit = render_worker_unit(&spec, 0, web, web, "/var/www/opentopeople.pt/current", &exec);
+        assert!(unit.contains("# DockPanel-Worker-Socket: shared/run/peerjs.sock\n"));
+        assert!(unit.contains("UMask=0077\n"));
+        assert!(unit.contains("Environment=WORKER_SOCKET=/var/www/opentopeople.pt/shared/run/peerjs.sock\n"));
+        assert!(unit.contains("Environment=DOCKPANEL_UNLINK_SOCKET=/var/www/opentopeople.pt/shared/run/peerjs.sock\n"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/dockpanel-agent --env-exec /var/www/opentopeople.pt/.env -- node ops/peerjs/server.cjs\n"));
+
+        // Dedicated SFTP site user uses UMask=0007 so nginx group can connect via 02750 socket dir.
+        let isolated = render_worker_unit(&spec, 0, "sftp30001", "sftpg30001", "/var/www/opentopeople.pt/current", &exec);
+        assert!(isolated.contains("UMask=0007\n"));
     }
 
     #[test]

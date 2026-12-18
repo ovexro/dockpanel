@@ -6,6 +6,8 @@ export interface AppSite {
   runtime: string;
   proxy_port: number | null;
   app_command: string | null;
+  app_memory_mb: number;
+  app_cpu_quota: number;
   enabled: boolean;
 }
 
@@ -33,6 +35,8 @@ export default function SiteAppCard<S extends AppSite>({
 }) {
   const [command, setCommand] = useState(site.app_command ?? "");
   const [port, setPort] = useState(site.proxy_port ? String(site.proxy_port) : "");
+  const [memoryMb, setMemoryMb] = useState(String(site.app_memory_mb ?? 512));
+  const [cpuQuota, setCpuQuota] = useState(String(site.app_cpu_quota ?? 100));
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState("");
@@ -66,9 +70,13 @@ export default function SiteAppCard<S extends AppSite>({
       const updated = await api.put<S>(`/sites/${site.id}/app`, {
         app_command: command,
         proxy_port: port ? Number(port) : null,
+        app_memory_mb: Number(memoryMb) || 512,
+        app_cpu_quota: Number(cpuQuota) || 100,
       });
       onSaved(updated);
       setPort(updated.proxy_port ? String(updated.proxy_port) : "");
+      setMemoryMb(String(updated.app_memory_mb ?? 512));
+      setCpuQuota(String(updated.app_cpu_quota ?? 100));
       setStatus(null);
       await check(true);
     } catch (err) {
@@ -156,6 +164,28 @@ export default function SiteAppCard<S extends AppSite>({
             min={1024}
             max={65535}
             placeholder="automatic"
+            className="mt-1 w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+          />
+        </label>
+        <label className="w-28 text-xs text-dark-200">
+          Memory (MB)
+          <input
+            type="number"
+            value={memoryMb}
+            onChange={(e) => setMemoryMb(e.target.value)}
+            min={64}
+            max={16384}
+            className="mt-1 w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+          />
+        </label>
+        <label className="w-24 text-xs text-dark-200">
+          CPU (%)
+          <input
+            type="number"
+            value={cpuQuota}
+            onChange={(e) => setCpuQuota(e.target.value)}
+            min={10}
+            max={800}
             className="mt-1 w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
           />
         </label>

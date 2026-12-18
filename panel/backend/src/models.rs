@@ -132,6 +132,9 @@ pub struct Site {
     pub waf_mode: String,
     pub csp_policy: Option<String>,
     pub permissions_policy: Option<String>,
+    pub x_frame_options: String,
+    pub app_memory_mb: i32,
+    pub app_cpu_quota: i32,
     pub bot_protection: String,
     /// Monthly bandwidth cap in MB. NULL = unlimited (default). Read by
     /// `traffic_accounting_scheduler` against the current month's

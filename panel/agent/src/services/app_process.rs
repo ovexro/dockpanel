@@ -496,15 +496,19 @@ async fn app_log(svc: &str) -> Vec<String> {
     }
 }
 
-/// Create and start a systemd service for an app.
+    /// Create and start a systemd service for an app.
 pub fn create_app_service(
     domain: &str,
     command: &str,
     port: u16,
     runtime: &str,
+    memory_mb: u32,
+    cpu_quota: u32,
 ) -> Result<(), String> {
     // Validate the command before doing anything else
     command_filter::is_safe_exec_start(command, runtime)?;
+    let memory_mb = memory_mb.clamp(64, 16_384);
+    let cpu_quota = cpu_quota.clamp(10, 800);
 
     let svc = service_name(domain);
     let site_dir = format!("/var/www/{domain}");
@@ -550,8 +554,8 @@ RestartSec=5
 {env_lines}
 {path_line}
 # Resource limits
-MemoryMax=512M
-CPUQuota=100%
+MemoryMax={memory_mb}M
+CPUQuota={cpu_quota}%
 LimitNOFILE=65536
 TasksMax=512
 

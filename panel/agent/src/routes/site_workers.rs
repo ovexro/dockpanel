@@ -35,6 +35,8 @@ struct SyncWorkerBody {
     enabled: bool,
     #[serde(default = "default_true")]
     start_now: bool,
+    #[serde(default)]
+    socket_path: Option<String>,
 }
 
 fn default_numprocs() -> u32 {
@@ -102,6 +104,7 @@ async fn sync_worker(
         restart_on_deploy: body.restart_on_deploy,
         enabled: body.enabled,
         start_now: body.start_now,
+        socket_path: body.socket_path,
     };
     let status = site_workers::sync_worker(&spec)
         .await

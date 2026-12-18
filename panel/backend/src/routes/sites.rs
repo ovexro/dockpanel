@@ -1826,6 +1826,10 @@ pub struct UpdateAppRequest {
     pub app_command: String,
     /// Keeps the site's port when absent; a site that has none is given one.
     pub proxy_port: Option<i32>,
+    /// Optional MemoryMax limit in MB (64..=16384); keeps existing value when absent.
+    pub app_memory_mb: Option<i32>,
+    /// Optional CPUQuota percentage (10..=800); keeps existing value when absent.
+    pub app_cpu_quota: Option<i32>,
 }
 
 /// PUT /api/sites/{id}/app — set a node or python site's start command and port.
@@ -1866,6 +1870,15 @@ pub async fn update_app(
     }
     validate_app_command(&site.runtime, &command)?;
 
+    let app_memory_mb = body.app_memory_mb.unwrap_or(site.app_memory_mb);
+    if !(64..=16_384).contains(&app_memory_mb) {
+        return Err(err(StatusCode::BAD_REQUEST, "App memory limit must be between 64 and 16384 MB"));
+    }
+    let app_cpu_quota = body.app_cpu_quota.unwrap_or(site.app_cpu_quota);
+    if !(10..=800).contains(&app_cpu_quota) {
+        return Err(err(StatusCode::BAD_REQUEST, "App CPU quota must be between 10 and 800%"));
+    }
+
     // Only a port the caller is changing is judged: the one the site already has
     // was accepted when it was set.
     let requested = body.proxy_port.filter(|p| Some(*p) != site.proxy_port);
@@ -1895,11 +1908,13 @@ pub async fn update_app(
     // another site has while nothing on disk has moved yet. Committed only if the
     // agent succeeds.
     let updated: Site = sqlx::query_as(
-        "UPDATE sites SET app_command = $1, proxy_port = $2, status = 'active', updated_at = NOW() \
-         WHERE id = $3 RETURNING *",
+        "UPDATE sites SET app_command = $1, proxy_port = $2, app_memory_mb = $3, app_cpu_quota = $4, \
+         status = 'active', updated_at = NOW() WHERE id = $5 RETURNING *",
     )
     .bind(&command)
     .bind(port)
+    .bind(app_memory_mb)
+    .bind(app_cpu_quota)
     .bind(id)
     .fetch_one(&mut *tx)
     .await
@@ -2730,14 +2745,23 @@ pub async fn list_redirects(
 
 #[derive(serde::Deserialize)]
 pub struct AddRedirectBody {
+    #[serde(default)]
     pub source: String,
     pub target: String,
     #[serde(default = "default_301")]
     pub redirect_type: String,
+    #[serde(default = "default_redirect_match_type")]
+    pub match_type: String,
+    #[serde(default)]
+    pub preserve_path: bool,
 }
 
 fn default_301() -> String {
     "301".to_string()
+}
+
+fn default_redirect_match_type() -> String {
+    "exact".to_string()
 }
 
 /// POST /api/sites/{id}/redirects — Add a redirect.
@@ -2747,16 +2771,31 @@ pub async fn add_redirect(
     Path(id): Path<Uuid>,
     Json(body): Json<AddRedirectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let match_type = body.match_type.trim().to_ascii_lowercase();
+    if !matches!(match_type.as_str(), "exact" | "prefix" | "domain") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect match_type: must be exact, prefix, or domain",
+        ));
+    }
+    let source = if match_type == "domain" {
+        "/".to_string()
+    } else {
+        body.source.trim().to_string()
+    };
     // Validate source: must start with / and contain no shell metacharacters
-    if !body.source.starts_with('/') || body.source.contains(|c: char| matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '\n' | '\r' | '\0')) {
+    if !source.starts_with('/') || source.contains(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '{' | '}' | '\n' | '\r' | '\0')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect source: must start with / and contain no shell metacharacters"));
     }
     // Validate target: must be a valid URL (http/https) or a valid path (starts with /)
     if !(body.target.starts_with("http://") || body.target.starts_with("https://") || body.target.starts_with('/')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect target: must be a URL (http/https) or path (starts with /)"));
     }
-    if body.target.contains(|c: char| matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '\n' | '\r' | '\0')) {
+    if body.target.contains(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '{' | '}' | '\n' | '\r' | '\0')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect target: contains shell metacharacters"));
+    }
+    if body.preserve_path && body.target.trim_end_matches('/').is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "preserve_path requires a full target URL or non-root path prefix"));
     }
 
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
@@ -2765,9 +2804,11 @@ pub async fn add_redirect(
             "/nginx/redirects/add",
             Some(serde_json::json!({
                 "domain": domain,
-                "source": body.source,
+                "source": source,
                 "target": body.target,
                 "redirect_type": body.redirect_type,
+                "match_type": match_type,
+                "preserve_path": body.preserve_path,
             })),
         )
         .await
@@ -4706,7 +4747,7 @@ pub async fn optimize_images(
 /// Choosing one enables loopback SSRF (`proxy_pass http://127.0.0.1:<port>`)
 /// into internal services AND lets the auto-firewall `ufw deny <port>/tcp`
 /// clobber a global allow rule (e.g. deny 443 → box-wide HTTPS outage).
-fn is_safe_proxy_port(port: i32) -> bool {
+pub(crate) fn is_safe_proxy_port(port: i32) -> bool {
     const RESERVED: [i32; 20] = [
         22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 3306, 5432, 6379,
         27017, 11211, 3080, 8443, 9443, 2019,
@@ -4753,6 +4794,9 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
         "php_max_workers": site.php_max_workers,
         "csp_policy": site.csp_policy,
         "permissions_policy": site.permissions_policy,
+        "x_frame_options": site.x_frame_options,
+        "app_memory_mb": site.app_memory_mb,
+        "app_cpu_quota": site.app_cpu_quota,
         "bot_protection": site.bot_protection,
     });
     if let Some(ref preset) = site.php_preset {
@@ -4811,8 +4855,32 @@ pub async fn update_security_headers(
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    let csp = body.get("csp_policy").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let perms = body.get("permissions_policy").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let csp = match body.get("csp_policy") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        None => site.csp_policy.clone(),
+    };
+    let perms = match body.get("permissions_policy") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        None => site.permissions_policy.clone(),
+    };
+    let x_frame_options = match body.get("x_frame_options").and_then(|v| v.as_str()) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("SAMEORIGIN") {
+                "SAMEORIGIN".to_string()
+            } else if trimmed.eq_ignore_ascii_case("DENY") {
+                "DENY".to_string()
+            } else if trimmed.eq_ignore_ascii_case("off") {
+                "off".to_string()
+            } else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "x_frame_options must be SAMEORIGIN, DENY, or off",
+                ));
+            }
+        }
+        None => site.x_frame_options.clone(),
+    };
 
     // Validate CSP (max 4KB, no nginx directive injection). Both values render
     // verbatim into `add_header ... "<value>" always;`, so a `"` (or `\`/brace)
@@ -4837,18 +4905,22 @@ pub async fn update_security_headers(
     }
 
     // Update DB
-    sqlx::query("UPDATE sites SET csp_policy = $1, permissions_policy = $2, updated_at = NOW() WHERE id = $3")
-        .bind(&csp)
-        .bind(&perms)
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| internal_error("security headers", e))?;
+    sqlx::query(
+        "UPDATE sites SET csp_policy = $1, permissions_policy = $2, x_frame_options = $3, updated_at = NOW() WHERE id = $4",
+    )
+    .bind(&csp)
+    .bind(&perms)
+    .bind(&x_frame_options)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("security headers", e))?;
 
     // Rebuild nginx with updated headers
     let mut updated_site = site.clone();
     updated_site.csp_policy = csp.clone();
     updated_site.permissions_policy = perms.clone();
+    updated_site.x_frame_options = x_frame_options.clone();
     let agent_body = build_nginx_body(&updated_site);
 
     agent.put(
@@ -4867,6 +4939,7 @@ pub async fn update_security_headers(
         "ok": true,
         "csp_policy": csp,
         "permissions_policy": perms,
+        "x_frame_options": x_frame_options,
     })))
 }
 

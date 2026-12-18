@@ -34,6 +34,7 @@ pub struct SiteWorker {
     pub stop_grace_secs: i32,
     pub restart_on_deploy: bool,
     pub enabled: bool,
+    pub socket_path: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -78,6 +79,8 @@ pub struct CreateWorkerRequest {
     pub restart_on_deploy: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub socket_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -91,6 +94,7 @@ pub struct UpdateWorkerRequest {
     pub stop_grace_secs: Option<i32>,
     pub restart_on_deploy: Option<bool>,
     pub enabled: Option<bool>,
+    pub socket_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -168,6 +172,36 @@ fn effective_worker_runtime(site_runtime: &str, worker_runtime: &str) -> Result<
             "Select an explicit worker runtime (rust, node, python, or php) for static/proxy sites",
         ))
     }
+}
+
+/// Validate a site-local relative Unix socket path (e.g. `shared/run/peerjs.sock`).
+/// Shared by both site workers and sub-path proxy routes.
+pub(crate) fn validate_socket_relpath(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(err(StatusCode::BAD_REQUEST, "socket_path must be 1-160 characters"));
+    }
+    if trimmed.starts_with('/') || trimmed.contains("..") || trimmed.contains('\0') {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "socket_path must be a relative path under the site directory (no leading '/' or '..')",
+        ));
+    }
+    if !trimmed.ends_with(".sock") {
+        return Err(err(StatusCode::BAD_REQUEST, "socket_path must end with '.sock'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "socket_path contains invalid characters"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err(err(StatusCode::BAD_REQUEST, "socket_path contains an invalid path segment"));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_worker_limits(
@@ -342,6 +376,7 @@ fn sync_payload(worker: &SiteWorker, effective_runtime: &str, site_enabled: bool
         "restart_on_deploy": worker.restart_on_deploy,
         "enabled": worker.enabled,
         "start_now": worker.enabled && site_enabled,
+        "socket_path": worker.socket_path,
     })
 }
 
@@ -402,6 +437,18 @@ pub async fn create(
     let eff_runtime = effective_worker_runtime(&site.runtime, &runtime)?;
     let command = validate_worker_command(&eff_runtime, &body.command)?;
     validate_worker_limits(body.numprocs, body.memory_mb, body.cpu_quota, body.stop_grace_secs)?;
+    let socket_path = match body.socket_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if body.numprocs != 1 {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "A worker with a Unix socket_path must use numprocs = 1",
+                ));
+            }
+            Some(validate_socket_relpath(raw)?)
+        }
+        None => None,
+    };
 
     let (existing_count, existing_procs): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(numprocs), 0) FROM site_workers WHERE site_id = $1",
@@ -425,8 +472,8 @@ pub async fn create(
     }
 
     let worker: SiteWorker = sqlx::query_as(
-        "INSERT INTO site_workers (site_id, name, command, runtime, numprocs, memory_mb, cpu_quota, stop_grace_secs, restart_on_deploy, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
+        "INSERT INTO site_workers (site_id, name, command, runtime, numprocs, memory_mb, cpu_quota, stop_grace_secs, restart_on_deploy, enabled, socket_path) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *",
     )
     .bind(id)
     .bind(&name)
@@ -438,6 +485,7 @@ pub async fn create(
     .bind(body.stop_grace_secs)
     .bind(body.restart_on_deploy)
     .bind(body.enabled)
+    .bind(&socket_path)
     .fetch_one(&state.db)
     .await
     .map_err(|e| {
@@ -522,8 +570,19 @@ pub async fn update(
     let stop_grace_secs = body.stop_grace_secs.unwrap_or(existing.stop_grace_secs);
     let restart_on_deploy = body.restart_on_deploy.unwrap_or(existing.restart_on_deploy);
     let enabled = body.enabled.unwrap_or(existing.enabled);
+    let socket_path = match body.socket_path.as_deref() {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(validate_socket_relpath(s)?),
+        None => existing.socket_path.clone(),
+    };
 
     validate_worker_limits(numprocs, memory_mb, cpu_quota, stop_grace_secs)?;
+    if socket_path.is_some() && numprocs != 1 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "A worker with a Unix socket_path must use numprocs = 1",
+        ));
+    }
 
     let other_procs: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(numprocs), 0) FROM site_workers WHERE site_id = $1 AND id != $2",
@@ -551,6 +610,7 @@ pub async fn update(
         stop_grace_secs,
         restart_on_deploy,
         enabled,
+        socket_path: socket_path.clone(),
         ..existing.clone()
     };
 
@@ -579,7 +639,7 @@ pub async fn update(
     let updated: SiteWorker = sqlx::query_as(
         "UPDATE site_workers SET name = $1, command = $2, runtime = $3, numprocs = $4, \
          memory_mb = $5, cpu_quota = $6, stop_grace_secs = $7, restart_on_deploy = $8, \
-         enabled = $9, updated_at = NOW() WHERE id = $10 AND site_id = $11 RETURNING *",
+         enabled = $9, socket_path = $10, updated_at = NOW() WHERE id = $11 AND site_id = $12 RETURNING *",
     )
     .bind(&name)
     .bind(&command)
@@ -590,6 +650,7 @@ pub async fn update(
     .bind(stop_grace_secs)
     .bind(restart_on_deploy)
     .bind(enabled)
+    .bind(&socket_path)
     .bind(worker_id)
     .bind(id)
     .fetch_one(&state.db)
@@ -875,5 +936,15 @@ mod tests {
         assert!(validate_worker_limits(1, 32, 100, 30).is_err());
         assert!(validate_worker_limits(1, 512, 500, 30).is_err());
         assert!(validate_worker_limits(1, 512, 100, 1).is_err());
+    }
+
+    #[test]
+    fn socket_relpath_validation_allows_site_local_and_blocks_escapes() {
+        assert_eq!(validate_socket_relpath("shared/run/peerjs.sock").unwrap(), "shared/run/peerjs.sock");
+        assert_eq!(validate_socket_relpath("./run/peerjs.sock").unwrap(), "run/peerjs.sock");
+        assert!(validate_socket_relpath("/run/peerjs/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("../other/peerjs.sock").is_err());
+        assert!(validate_socket_relpath(".hidden/peerjs.sock").is_err());
+        assert!(validate_socket_relpath("shared/run/peerjs.pid").is_err());
     }
 }

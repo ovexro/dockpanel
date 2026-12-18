@@ -37,6 +37,7 @@ pub mod settings;
 pub mod stacks;
 pub mod staging;
 pub mod sites;
+pub mod site_proxy_routes;
 pub mod site_workers;
 pub mod system_logs;
 pub mod teams;
@@ -1133,6 +1134,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/workers/{worker_id}", put(site_workers::update).delete(site_workers::remove))
         .route("/api/sites/{id}/workers/{worker_id}/action", post(site_workers::action))
         .route("/api/sites/{id}/workers/{worker_id}/logs", get(site_workers::logs))
+        .route("/api/sites/{id}/proxy-routes", get(site_proxy_routes::list).post(site_proxy_routes::create))
+        .route("/api/sites/{id}/proxy-routes/{route_id}", put(site_proxy_routes::update).delete(site_proxy_routes::remove))
         .route("/api/sites/{id}/limits", put(sites::update_limits))
         .route("/api/sites/{id}/bandwidth-usage", get(sites::bandwidth_usage))
         .route("/api/sites/{id}/domain", put(sites::rename_domain))

@@ -7,6 +7,7 @@ import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequ
 import PhpVersionPicker from "../components/PhpVersionPicker";
 import SiteAppCard from "../components/SiteAppCard";
 import SiteWorkersCard from "../components/SiteWorkersCard";
+import SiteProxyRoutesCard from "../components/SiteProxyRoutesCard";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -37,6 +38,9 @@ interface Site {
   waf_mode: string;
   csp_policy: string | null;
   permissions_policy: string | null;
+  x_frame_options: string;
+  app_memory_mb: number;
+  app_cpu_quota: number;
   bot_protection: string;
   sftp_enabled: boolean;
   sftp_uid: number | null;
@@ -123,10 +127,14 @@ export default function SiteDetail() {
   const [showStagingForm, setShowStagingForm] = useState(false);
 
   // Redirects
-  const [redirects, setRedirects] = useState<{ source: string; target: string; type: string }[]>([]);
+  const [redirects, setRedirects] = useState<
+    { source: string; target: string; type: string; match_type?: string; preserve_path?: boolean }[]
+  >([]);
   const [redirectSource, setRedirectSource] = useState("");
   const [redirectTarget, setRedirectTarget] = useState("");
   const [redirectType, setRedirectType] = useState("301");
+  const [redirectMatchType, setRedirectMatchType] = useState<"exact" | "prefix" | "domain">("exact");
+  const [redirectPreservePath, setRedirectPreservePath] = useState(false);
   const [redirectMsg, setRedirectMsg] = useState("");
   const [showRedirects, setShowRedirects] = useState(false);
 
@@ -263,6 +271,7 @@ export default function SiteDetail() {
   // Security Headers (CSP)
   const [cspPolicy, setCspPolicy] = useState("");
   const [permsPolicy, setPermsPolicy] = useState("");
+  const [xFrameOptions, setXFrameOptions] = useState("SAMEORIGIN");
   const [headersSaving, setHeadersSaving] = useState(false);
   const [headersMsg, setHeadersMsg] = useState("");
 
@@ -484,6 +493,7 @@ export default function SiteDetail() {
         setCustomNginx(s.custom_nginx || "");
         setCspPolicy(s.csp_policy || "");
         setPermsPolicy(s.permissions_policy || "");
+        setXFrameOptions(s.x_frame_options || "SAMEORIGIN");
         setBotMode(s.bot_protection || "off");
         setBandwidthQuota(s.bandwidth_quota_mb != null ? String(s.bandwidth_quota_mb) : "");
       })
@@ -1366,6 +1376,8 @@ export default function SiteDetail() {
         <SiteWorkersCard key={`workers-${site.id}`} site={site} />
       )}
 
+      <SiteProxyRoutesCard key={`proxy-routes-${site.id}`} site={site} />
+
       {/* Quick actions */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mt-6">
         <Link
@@ -2091,6 +2103,21 @@ export default function SiteDetail() {
               className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
             />
           </div>
+          <div>
+            <label className="block text-sm font-medium text-dark-100 mb-1">X-Frame-Options</label>
+            <select
+              value={xFrameOptions}
+              onChange={(e) => setXFrameOptions(e.target.value)}
+              className="w-full sm:w-80 px-3 py-2 border border-dark-500 rounded-lg text-sm bg-dark-800 focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+            >
+              <option value="SAMEORIGIN">SAMEORIGIN (default)</option>
+              <option value="DENY">DENY</option>
+              <option value="off">Off — defer to upstream application</option>
+            </select>
+            <p className="text-xs text-dark-400 mt-1">
+              Choose <code className="font-mono">Off</code> or <code className="font-mono">DENY</code> when your app already emits its own <code className="font-mono">X-Frame-Options</code> header to avoid duplicate headers.
+            </p>
+          </div>
           {headersMsg && <p className={`text-xs ${headersMsg.includes("Saved") ? "text-rust-400" : "text-danger-400"}`}>{headersMsg}</p>}
           <button
             onClick={async () => {
@@ -2099,8 +2126,9 @@ export default function SiteDetail() {
                 await api.put(`/sites/${id}/security-headers`, {
                   csp_policy: cspPolicy || null,
                   permissions_policy: permsPolicy || null,
+                  x_frame_options: xFrameOptions,
                 });
-                setSite(s => s ? { ...s, csp_policy: cspPolicy || null, permissions_policy: permsPolicy || null } : s);
+                setSite(s => s ? { ...s, csp_policy: cspPolicy || null, permissions_policy: permsPolicy || null, x_frame_options: xFrameOptions } : s);
                 setHeadersMsg("Saved — nginx reloaded");
               } catch (e) { setHeadersMsg(e instanceof Error ? e.message : "Failed"); }
               finally { setHeadersSaving(false); }
@@ -2456,20 +2484,28 @@ export default function SiteDetail() {
                 <div className="space-y-2">
                   {redirects.map((r, i) => (
                     <div key={i} className="flex items-center justify-between bg-dark-900 rounded-lg px-4 py-3">
-                      <div className="flex items-center gap-3 text-sm">
+                      <div className="flex items-center gap-3 text-sm flex-wrap">
                         <span className={`px-2 py-0.5 rounded text-xs font-medium ${r.type === "301" ? "bg-rust-500/10 text-rust-400" : "bg-warn-500/10 text-warn-400"}`}>
                           {r.type}
                         </span>
-                        <span className="text-dark-100 font-mono">{r.source}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-dark-700 text-dark-300 text-[11px] font-mono">
+                          {r.match_type || "exact"}
+                        </span>
+                        <span className="text-dark-100 font-mono">{r.match_type === "domain" ? "* (whole domain)" : r.source}</span>
                         <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
                           <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 4.5L21 12m0 0l-7.5 7.5M21 12H3" />
                         </svg>
-                        <span className="text-dark-200 font-mono truncate max-w-[300px]">{r.target}</span>
+                        <span className="text-dark-200 font-mono truncate max-w-[300px]">
+                          {r.target}{r.preserve_path ? "$request_uri" : ""}
+                        </span>
                       </div>
                       <button
                         onClick={async () => {
                           try {
-                            await api.post(`/sites/${id}/redirects/remove`, { source: r.source });
+                            await api.post(`/sites/${id}/redirects/remove`, {
+                              source: r.source,
+                              match_type: r.match_type,
+                            });
                             loadRedirects();
                             setRedirectMsg("Redirect removed");
                           } catch (e) {
@@ -2489,60 +2525,94 @@ export default function SiteDetail() {
               )}
 
               {/* Add redirect form */}
-              <div className="flex items-end gap-3">
-                <div className="flex-1">
-                  <label className="block text-xs font-medium text-dark-200 mb-1">Source Path</label>
-                  <input
-                    type="text"
-                    value={redirectSource}
-                    onChange={(e) => setRedirectSource(e.target.value)}
-                    placeholder="/old-page"
-                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
-                  />
-                </div>
-                <div className="flex-1">
-                  <label className="block text-xs font-medium text-dark-200 mb-1">Target URL</label>
-                  <input
-                    type="text"
-                    value={redirectTarget}
-                    onChange={(e) => setRedirectTarget(e.target.value)}
-                    placeholder="https://example.com/new-page"
-                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
-                  />
-                </div>
-                <div className="w-24">
-                  <label className="block text-xs font-medium text-dark-200 mb-1">Type</label>
-                  <select
-                    value={redirectType}
-                    onChange={(e) => setRedirectType(e.target.value)}
-                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm bg-dark-800 focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              <div className="space-y-3">
+                <div className="flex items-end gap-3 flex-wrap">
+                  <div className="w-36">
+                    <label className="block text-xs font-medium text-dark-200 mb-1">Match</label>
+                    <select
+                      value={redirectMatchType}
+                      onChange={(e) => {
+                        const next = e.target.value as "exact" | "prefix" | "domain";
+                        setRedirectMatchType(next);
+                        if (next === "domain") {
+                          setRedirectSource("/");
+                          setRedirectPreservePath(true);
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm bg-dark-800 focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+                    >
+                      <option value="exact">Exact path</option>
+                      <option value="prefix">Path prefix</option>
+                      <option value="domain">Whole domain</option>
+                    </select>
+                  </div>
+                  <div className="flex-1 min-w-[10rem]">
+                    <label className="block text-xs font-medium text-dark-200 mb-1">Source Path</label>
+                    <input
+                      type="text"
+                      value={redirectMatchType === "domain" ? "/" : redirectSource}
+                      onChange={(e) => setRedirectSource(e.target.value)}
+                      disabled={redirectMatchType === "domain"}
+                      placeholder={redirectMatchType === "prefix" ? "/old-section/" : "/old-page"}
+                      className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none disabled:opacity-50"
+                    />
+                  </div>
+                  <div className="flex-1 min-w-[12rem]">
+                    <label className="block text-xs font-medium text-dark-200 mb-1">Target URL</label>
+                    <input
+                      type="text"
+                      value={redirectTarget}
+                      onChange={(e) => setRedirectTarget(e.target.value)}
+                      placeholder={redirectMatchType === "domain" ? "https://example.com" : "https://example.com/new-page"}
+                      className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+                    />
+                  </div>
+                  <div className="w-24">
+                    <label className="block text-xs font-medium text-dark-200 mb-1">Type</label>
+                    <select
+                      value={redirectType}
+                      onChange={(e) => setRedirectType(e.target.value)}
+                      className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm bg-dark-800 focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+                    >
+                      <option value="301">301</option>
+                      <option value="302">302</option>
+                    </select>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      const effectiveSource = redirectMatchType === "domain" ? "/" : redirectSource;
+                      if (!effectiveSource || !redirectTarget) return;
+                      setRedirectMsg("");
+                      try {
+                        await api.post(`/sites/${id}/redirects`, {
+                          source: effectiveSource,
+                          target: redirectTarget,
+                          redirect_type: redirectType,
+                          match_type: redirectMatchType,
+                          preserve_path: redirectPreservePath,
+                        });
+                        setRedirectSource("");
+                        setRedirectTarget("");
+                        loadRedirects();
+                        setRedirectMsg("Redirect added");
+                      } catch (e) {
+                        setRedirectMsg(e instanceof Error ? e.message : "Failed");
+                      }
+                    }}
+                    className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 transition-colors"
                   >
-                    <option value="301">301</option>
-                    <option value="302">302</option>
-                  </select>
+                    Add
+                  </button>
                 </div>
-                <button
-                  onClick={async () => {
-                    if (!redirectSource || !redirectTarget) return;
-                    setRedirectMsg("");
-                    try {
-                      await api.post(`/sites/${id}/redirects`, {
-                        source: redirectSource,
-                        target: redirectTarget,
-                        redirect_type: redirectType,
-                      });
-                      setRedirectSource("");
-                      setRedirectTarget("");
-                      loadRedirects();
-                      setRedirectMsg("Redirect added");
-                    } catch (e) {
-                      setRedirectMsg(e instanceof Error ? e.message : "Failed");
-                    }
-                  }}
-                  className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 transition-colors"
-                >
-                  Add
-                </button>
+                <label className="inline-flex items-center gap-2 text-xs text-dark-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={redirectPreservePath}
+                    onChange={(e) => setRedirectPreservePath(e.target.checked)}
+                    className="rounded border-dark-500"
+                  />
+                  Preserve original path &amp; query string (<code className="font-mono">$request_uri</code>)
+                </label>
               </div>
 
               {redirectMsg && (

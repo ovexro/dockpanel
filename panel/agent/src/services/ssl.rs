@@ -1184,6 +1184,9 @@ pub(crate) async fn enable_ssl_for_site_locked(
         csp_policy: site_config.csp_policy.clone(),
         permissions_policy: site_config.permissions_policy.clone(),
         bot_protection: site_config.bot_protection.clone(),
+        x_frame_options: site_config.x_frame_options.clone(),
+        app_memory_mb: site_config.app_memory_mb,
+        app_cpu_quota: site_config.app_cpu_quota,
         pool_user: site_config.pool_user.clone(),
         pool_group: site_config.pool_group.clone(),
     };
