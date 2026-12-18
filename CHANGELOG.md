@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — source build on a low-memory box
+
+- `BUILD_FROM_SOURCE` installs now make sure RAM plus swap reaches 4 GB before compiling, by adding a temporary swap file for the gap. Before, a swap file was added only under 1.5 GB of RAM, and a 4 GB box without swap ran out of memory while building the API and froze.
+
 ## [2.269.0]
 
 ### Added — a `data/` folder for a Node.js or Python site

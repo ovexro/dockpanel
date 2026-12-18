@@ -507,7 +507,7 @@ configure_selinux() {
        && command -v semodule &> /dev/null; then
         if (
             se_tmp=$(mktemp -d) || exit 1
-            trap 'rm -rf "$se_tmp"' EXIT
+            trap 'rm -rf "${se_tmp:?}"' EXIT
             cat > "$se_tmp/dockpanel-agent.te" << 'SELINUX_TE'
 module dockpanel-agent 1.0;
 
@@ -619,22 +619,29 @@ detect_os() {
         *) error "Unsupported architecture: $ARCH"; exit 1 ;;
     esac
 
-    # Check for swap on low-memory systems (Rust compilation needs ~1.5GB RAM)
+    # Memory for a source build. Measured 2026-11-24 on a 4 GB box with no swap:
+    # rustc (API crate, LTO) peaked at 3.3 GB RSS, was OOM-killed and hung the
+    # whole machine for minutes. So RAM + swap must reach 4 GB, not just "RAM
+    # above 1.5 GB". The swap file covers the gap (at least 1 GB) and lasts
+    # only until the next reboot (no fstab entry).
     if [ "$INSTALL_FROM_RELEASE" != "1" ]; then
         local total_mem
         total_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "0")
         local swap_total
         swap_total=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "0")
 
-        if [ "$total_mem" -lt 1500 ] && [ "$swap_total" -lt 512 ]; then
-            warn "Low memory detected (${total_mem}MB RAM, ${swap_total}MB swap)"
-            warn "Rust compilation may fail. Creating 2GB swap file..."
+        local swap_mb=$(( 4096 - total_mem - swap_total ))
+
+        if [ "$total_mem" -gt 0 ] && [ "$swap_mb" -gt 0 ]; then
+            [ "$swap_mb" -lt 1024 ] && swap_mb=1024
+            warn "Low memory for a source build (${total_mem}MB RAM, ${swap_total}MB swap; rustc needs ~3.3GB)"
+            warn "Creating a ${swap_mb}MB swap file until the next reboot..."
             if [ ! -f /swapfile ]; then
-                dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+                dd if=/dev/zero of=/swapfile bs=1M count="$swap_mb" status=none
                 chmod 600 /swapfile
                 mkswap /swapfile > /dev/null 2>&1
                 swapon /swapfile
-                log "Temporary 2GB swap file created"
+                log "Temporary ${swap_mb}MB swap file created"
             else
                 log "Swap file already exists"
             fi
@@ -2356,7 +2363,7 @@ if ! gunzip -c "$OUT" | tail -20 | grep -c 'PostgreSQL database dump complete' >
 fi
 # Keep last 7 days — only ever reached once today's backup is known good, so a
 # bad run can never evict a good one.
-find "$BACKUP_DIR" -name "*.sql.gz" -mtime +7 -delete
+find "${BACKUP_DIR:?}" -name "*.sql.gz" -mtime +7 -delete
 BKEOF
     chmod +x "$BACKUP_SCRIPT"
 
