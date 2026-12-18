@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="790" viewBox="0 0 1200 790" role="img" aria-labelledby="title desc">
+  <title id="title">Bare-metal hosting in DockPanel</title>
+  <desc id="desc">A prebuilt Rust release runs under systemd on a Linux host. nginx can route a path to a worker over a Unix socket or loopback TCP. Each worker supports one to eight processes, or one for a socket. Native MySQL is optional and separate from DockPanel's PostgreSQL database.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#142e40}
+      .label{font-size:21px;font-weight:700;letter-spacing:2px;fill:#02695f}
+      .heading{font-size:34px;font-weight:700;letter-spacing:-.7px}
+      .body{font-size:25px;fill:#354e60}
+      .note{font-size:23px;fill:#dce7ed}
+      .icon{stroke:#153447;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .pipe{stroke:#04786c;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    </style>
+    <g id="process" class="icon">
+      <rect x="0" y="0" width="48" height="32" rx="6" fill="#d0eee6"/>
+      <path d="M10 10l6 6-6 6m14 0h12"/>
+    </g>
+  </defs>
+  <rect width="1200" height="790" rx="20" fill="#f7f8f4"/>
+  <path fill="#132f40" d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V157H0Z"/>
+  <text x="52" y="75" style="font-size:53px;font-weight:730;letter-spacing:-1.6px;fill:#fff">Bare-metal hosting in DockPanel</text>
+  <text x="54" y="121" style="font-size:26px;fill:#bcdcd8">Run a prebuilt Rust app and its workers directly on a Linux host.</text>
+  <g transform="translate(1012 36)" class="icon" stroke="#eff9f7" style="stroke:#e6f4f0">
+    <rect width="132" height="36" rx="7"/><rect y="47" width="132" height="36" rx="7"/>
+    <path d="M16 18h42M16 65h42"/><path d="M98 18h1m14 0h1M98 65h1m14 0h1" style="stroke:#fa985f;stroke-width:7"/>
+  </g>
+  <path d="M600 197v460M54 424h1092" stroke="#c6d3d4" stroke-width="2"/>
+  <g transform="translate(54 194)">
+    <g class="icon" transform="translate(0 1)">
+      <path d="M3 19L37 2l34 17-34 18Z" fill="#ffdec4"/><path d="M3 19v39l34 18V37Z" fill="#fff"/><path d="M71 19v39L37 76V37Z" fill="#f5a46f"/>
+      <path d="M20 11l34 17v15M13 40l12 6"/>
+    </g>
+    <text class="label" x="98" y="26">01 / RELEASE</text>
+    <text class="heading" x="97" y="70">Rust runtime</text>
+    <text class="body" y="120">Upload a .tar.gz bundle up to 256 MiB.</text>
+    <text class="body" y="156">Switch the active release, then restart</text>
+    <text class="body" y="192">the app under systemd.</text>
+  </g>
+  <g transform="translate(648 194)">
+    <g transform="translate(0 3)">
+      <path class="pipe" d="M22 37h15q9 0 9-9V16q0-7 7-7h21M37 37q9 0 9 9v12q0 7 7 7h21"/>
+      <circle class="icon" fill="#fff" style="fill:#fff" cx="12" cy="37" r="10"/>
+      <path class="pipe" d="M67 1l8 8-8 8M67 57l8 8-8 8"/>
+    </g>
+    <text class="label" x="99" y="26">02 / TRAFFIC</text>
+    <text class="heading" x="98" y="70">nginx routing</text>
+    <text class="body" y="120">Send a path to a Unix socket or</text>
+    <text class="body" y="156">loopback TCP. Set WebSocket, logging</text>
+    <text class="body" y="192">and buffering options per route.</text>
+  </g>
+  <g transform="translate(54 461)">
+    <g transform="translate(0 2)">
+      <path class="pipe" d="M3 56V39h70v17M38 40V26"/>
+      <use href="#process" x="14"/><rect class="icon" x="0" y="51" width="28" height="21" rx="4" style="fill:#fff"/>
+      <rect class="icon" x="49" y="51" width="28" height="21" rx="4" style="fill:#fff"/>
+    </g>
+    <text class="label" x="98" y="26">03 / JOBS</text>
+    <text class="heading" x="97" y="70">Background workers</text>
+    <text class="body" y="120">Run 1–8 processes per worker, or one</text>
+    <text class="body" y="156">for a socket. Set CPU and memory limits</text>
+    <text class="body" y="192">and choose which restart on deploy.</text>
+  </g>
+  <g transform="translate(648 461)">
+    <g class="icon" transform="translate(3 3)">
+      <path d="M2 14v45c0 18 68 18 68 0V14" fill="#ffdec4"/>
+      <ellipse cx="36" cy="14" rx="34" ry="13" fill="#fff"/>
+      <path d="M2 36c0 18 68 18 68 0"/>
+    </g>
+    <text class="label" x="99" y="26">04 / DATA</text>
+    <text class="heading" x="98" y="70">Native MySQL</text>
+    <text class="body" y="120">Install MySQL from host packages or</text>
+    <text class="body" y="156">connect an existing local server.</text>
+    <text class="body" y="192">Register it as a database source.</text>
+  </g>
+  <path fill="#132f40" d="M0 700H1200V770Q1200 790 1180 790H20Q0 790 0 770Z"/>
+  <circle cx="61" cy="745" r="7" fill="#f5a46f"/>
+  <text class="note" x="85" y="753">MySQL is optional. DockPanel still uses PostgreSQL for its own data.</text>
+</svg>

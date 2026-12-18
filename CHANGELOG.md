@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — bare-metal application hosting
+
+- Run prebuilt Rust sites under systemd. Upload a `.tar.gz` release up to 256 MiB, keep shared data across releases, and switch back to a retained release. The file manager's upload limit is unchanged.
+- Manage background workers for Rust, Node.js, Python and PHP sites. Set process counts, resource limits and restart behavior, and read logs from journald. Set CPU and memory limits separately for the web process on Rust, Node.js and Python sites.
+- Route a URL prefix to a Unix socket or loopback port with per-route WebSocket, buffering, logging and cache controls. Preserve route, redirect and authentication includes when regenerating nginx configuration. Configure frame policy and exact, prefix or domain redirects per site.
+- Install host MySQL packages or register a local MySQL server as an application database source. Use installed MySQL clients where available. DockPanel itself still uses PostgreSQL.
+
 ## [2.270.0]
 
 ### Fixed — one site down no longer stops every deploy
