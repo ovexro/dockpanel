@@ -149,6 +149,12 @@ async fn put_site(
         })));
     }
 
+    let _site_guard = crate::site_lock::try_lock_site(&domain).ok_or_else(|| {
+        (StatusCode::CONFLICT, Json(NginxResponse {
+            success: false, message: "Site is busy; retry after deployment".into(),
+        }))
+    })?;
+
     // Create app service for node/python/rust runtimes
     if matches!(config.runtime.as_str(), "node" | "python" | "rust") {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
@@ -581,6 +587,12 @@ async fn delete_site(
             }),
         ));
     }
+
+    let _site_guard = crate::site_lock::try_lock_site(&domain).ok_or_else(|| {
+        (StatusCode::CONFLICT, Json(NginxResponse {
+            success: false, message: "Site is busy; retry after deployment".into(),
+        }))
+    })?;
 
     let config_path = format!("{}/{domain}.conf", services::nginx::sites_dir());
 
@@ -1032,6 +1044,7 @@ async fn rename_site(
         })));
     }
 
+    let _guards = crate::site_lock::lock_sites(&old_domain, new_domain).await;
     let old_conf = format!("{}/{old_domain}.conf", services::nginx::sites_dir());
     if !std::path::Path::new(&old_conf).exists() {
         return Err((StatusCode::NOT_FOUND, Json(NginxResponse {

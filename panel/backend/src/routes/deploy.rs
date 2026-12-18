@@ -37,6 +37,13 @@ pub struct DeployConfig {
     pub keep_releases: i32,
     pub rust_build: bool,
     pub rust_bin: Option<String>,
+    // Trigger-only snapshot, never part of the public deploy config.
+    #[serde(skip)]
+    #[sqlx(default)]
+    build_server: Option<Uuid>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    build_owner: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -219,7 +226,7 @@ pub async fn set_config(
         &state.config.jwt_secret,
     );
 
-    tracing::info!("Deploy config set for {domain}: {}", body.repo_url);
+    tracing::info!("Deploy config set for {domain}");
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "deploy.config",
         Some("deploy"), Some(&domain), Some(&body.repo_url), None, claims.key_id,
@@ -263,15 +270,22 @@ pub async fn trigger(
     // caller, took the host from them, and was left as it was. Both need the site's own row.
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
-    let config: DeployConfig = sqlx::query_as(
-        "SELECT * FROM deploy_configs WHERE site_id = $1",
-    )
+    let config: DeployConfig = sqlx::query_as(&format!(
+        "SELECT d.*, s.server_id AS build_server, s.user_id AS build_owner \
+         FROM deploy_configs d JOIN sites s ON d.site_id = s.id WHERE {}",
+        crate::helpers::SITE_CALLER_PREDICATE,
+    ))
     .bind(id)
+    .bind(claims.sub)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| internal_error("trigger", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "No deploy config found"))?;
 
+    let agent = if config.rust_build {
+        rust_build::preflight(&state.db, &config, &domain).await?;
+        crate::helpers::agent_for_site_server(&state, config.build_server, &domain).await?
+    } else { agent };
     let deploy_id = Uuid::new_v4();
 
     crate::helpers::register_provision_log(
@@ -424,7 +438,8 @@ pub async fn webhook(
 
     // Fetch the deploy config by site_id only (we'll compare the secret in constant time)
     let config: DeployConfig = sqlx::query_as(
-        "SELECT * FROM deploy_configs WHERE site_id = $1 AND auto_deploy = true",
+        "SELECT d.*, s.server_id AS build_server, s.user_id AS build_owner \
+         FROM deploy_configs d JOIN sites s ON d.site_id = s.id WHERE site_id = $1 AND auto_deploy = true",
     )
     .bind(site_id)
     .fetch_optional(&state.db)
@@ -486,6 +501,9 @@ pub async fn webhook(
         return Ok(Json(serde_json::json!({ "ok": false, "message": "Deploy skipped: active incident" })));
     }
 
+    if config.rust_build {
+        rust_build::preflight(&state.db, &config, &domain).await?;
+    }
     // Resolve the agent for the server this SITE lives on. A webhook has no
     // authenticated caller and therefore no `ServerScope`, which is why this
     // used to take the local agent — but the site row names its server, and

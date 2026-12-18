@@ -1,6 +1,8 @@
 //! Cargo executes repository code (including dependency build scripts). Treat the
 //! entire compiler tree as untrusted, before linking the site's shared data.
 mod egress;
+mod gate;
+pub(crate) use gate::Gate;
 mod quota;
 
 use super::{command_filter::rust_binary_relpath, files::PinnedDir};
@@ -24,6 +26,8 @@ pub(crate) struct Build {
     cpu_quota: u32,
     app_command: String,
     bin: Option<String>,
+    #[serde(skip)]
+    pub(crate) gate: Gate,
 }
 
 fn valid_target(name: &str) -> bool {
@@ -129,6 +133,7 @@ impl Build {
             .arg(&target)
             .arg(host_net.to_string())
             .kill_on_drop(true);
+        self.gate.confirm("compile").await?;
         // The unit lifetime, not the client process, is the hard deadline.
         let result = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(1840), cmd.output()) => result,
@@ -146,6 +151,7 @@ impl Build {
         }
         place_binary(&binary, source, &rel)
             .map_err(|e| format!("Cannot stage Rust binary: {e}"))?;
+        self.gate.confirm("activate").await?;
         Ok(format!(
             "Built {target} with Cargo (CPU quota {}%) → ./{rel}",
             self.cpu_quota
@@ -281,6 +287,7 @@ mod tests {
             cpu_quota: 25,
             app_command: "./bin/server serve".into(),
             bin: None,
+            gate: Gate::default(),
         }
     }
 
@@ -375,7 +382,22 @@ mod tests {
             assert!(fs::write("overwrite", "no").is_err());
             assert!(!Path::new("/var/www").exists());
         }"#).unwrap();
-        let build = spec();
+        let mut build = spec();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        build.gate = Gate::start(tx);
+        let approvals = tokio::spawn(async move {
+            for step in ["compile", "activate", "compile"] {
+                let request = rx.await.unwrap();
+                assert_eq!(request["confirm"], step);
+                let (tx, next) = tokio::sync::oneshot::channel();
+                assert!(Gate::resume(
+                    serde_json::from_value(request["ticket"].clone()).unwrap(),
+                    tx
+                ));
+                rx = next;
+            }
+            rx
+        });
         let result = build.compile(&source).await.unwrap();
         assert!(result.contains("25%"));
         let path = source.join("bin/server");
@@ -393,6 +415,7 @@ mod tests {
                 .unwrap_err()
                 .contains("intentional failure")
         );
+        let _reply = approvals.await.unwrap();
         assert!(!path.exists());
     }
 }

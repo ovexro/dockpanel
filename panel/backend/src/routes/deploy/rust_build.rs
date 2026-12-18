@@ -63,7 +63,7 @@ fn cpu_quota(site: i32, owner: i32) -> Result<i32, ApiError> {
 /// Resolve both limits in one snapshot. Only an absent policy gets the default;
 /// a corrupt row or a failed read must never turn into an unrestricted build.
 pub(super) async fn load(
-    db: &sqlx::PgPool,
+    db: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     site_id: Uuid,
     domain: &str,
     bin: Option<&str>,
@@ -71,7 +71,9 @@ pub(super) async fn load(
     let (owner_id, command, site, owner): (Uuid, Option<String>, i32, i32) = sqlx::query_as(
         "SELECT s.user_id, s.app_command, s.app_cpu_quota, \
                 CASE WHEN p.user_id IS NULL THEN 50 ELSE p.max_cpu_percent END \
-         FROM sites s LEFT JOIN container_policies p ON p.user_id = s.user_id \
+         FROM sites s JOIN users u ON u.id=s.user_id AND u.role <> 'suspended' \
+         JOIN lockdown_state l ON l.id=1 AND NOT l.active \
+         LEFT JOIN container_policies p ON p.user_id = s.user_id \
          WHERE s.id = $1 AND s.domain = $2 AND s.enabled AND s.runtime = 'rust'",
     )
     .bind(site_id)
@@ -100,6 +102,66 @@ pub(super) async fn load(
     }))
 }
 
+fn changed() -> ApiError {
+    err(
+        StatusCode::CONFLICT,
+        "Build authorization or deployment settings changed; retry deployment",
+    )
+}
+
+/// Fence a site transfer, server move, saved-config replacement or policy change.
+/// The locking read is used only for the final switch, never across compilation.
+async fn authorize(
+    conn: &mut sqlx::PgConnection,
+    config: &super::DeployConfig,
+    domain: &str,
+    final_step: bool,
+) -> Result<serde_json::Value, ApiError> {
+    let lock = if final_step {
+        " FOR SHARE OF s, d, l NOWAIT FOR UPDATE OF u NOWAIT"
+    } else {
+        ""
+    };
+    let allowed = sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT true FROM sites s JOIN users u ON s.user_id=u.id \
+         JOIN deploy_configs d ON d.site_id=s.id JOIN lockdown_state l ON l.id=1 \
+         WHERE s.id=$1 AND s.user_id=$2 AND s.server_id=$3 AND s.domain=$4 AND s.enabled \
+         AND s.runtime='rust' AND u.role <> 'suspended' AND NOT l.active \
+         AND d.id=$5 AND d.updated_at=$6 AND d.rust_build AND d.deploy_key_path IS NOT DISTINCT FROM $7{lock}"
+    )).bind(config.site_id).bind(config.build_owner).bind(config.build_server).bind(domain)
+      .bind(config.id).bind(config.updated_at).bind(&config.deploy_key_path)
+      .fetch_optional(&mut *conn).await.map_err(|e| internal_error("build authorization",e))?;
+    if allowed != Some(true) {
+        return Err(changed());
+    }
+    if final_step {
+        // Lock the existing policy; the FK to the locked owner fences insertion
+        // of a first policy while the previously policy-less site activates.
+        sqlx::query("SELECT user_id FROM container_policies WHERE user_id=$1 FOR SHARE NOWAIT")
+            .bind(config.build_owner)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| internal_error("lock build policy", e))?;
+    }
+    let snapshot = load(conn, config.site_id, domain, config.rust_bin.as_deref()).await?;
+    if snapshot["owner_id"] != serde_json::json!(config.build_owner) {
+        return Err(changed());
+    }
+    Ok(snapshot)
+}
+
+pub(super) async fn preflight(
+    db: &sqlx::PgPool,
+    config: &super::DeployConfig,
+    domain: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let mut conn = db
+        .acquire()
+        .await
+        .map_err(|e| internal_error("build preflight", e))?;
+    authorize(&mut conn, config, domain, false).await
+}
+
 pub(super) async fn dispatch(
     db: &sqlx::PgPool,
     agent: &crate::services::agent::AgentHandle,
@@ -114,11 +176,48 @@ pub(super) async fn dispatch(
         &config.branch,
     )?;
     body["shared_dirs"] = serde_json::json!(["storage", ".env"]);
-    body["rust_build"] = load(db, config.site_id, domain, config.rust_bin.as_deref()).await?;
-    agent
-        .post_long("/deploy/rust", Some(body), 2400)
+    const ROUTE: &str = "/deploy/rust/prepare";
+    let policy = preflight(db, config, domain).await?;
+    body["rust_build"] = policy.clone();
+    let mut report = agent
+        .post_long(ROUTE, Some(body), 340)
         .await
-        .map_err(|e| crate::error::agent_error("Rust build", e))
+        .map_err(|e| crate::error::agent_error("Rust checkout", e))?;
+    for step in ["compile", "activate"] {
+        if report["success"] == false {
+            return Ok(report);
+        }
+        if report["confirm"] != step
+            || crate::helpers::site_has_open_incident(db, config.site_id).await
+        {
+            return Err(changed());
+        }
+        let ticket =
+            serde_json::from_value::<Uuid>(report["ticket"].clone()).map_err(|_| changed())?;
+        let mut tx = db
+            .begin()
+            .await
+            .map_err(|e| internal_error("build checkpoint", e))?;
+        let activating = step == "activate";
+        if authorize(&mut tx, config, domain, activating).await? != policy {
+            return Err(changed());
+        }
+        let pending = agent.post_long(
+            ROUTE,
+            Some(serde_json::json!({"ticket":ticket})),
+            if activating { 120 } else { 1900 },
+        );
+        // Release the connection before starting a potentially long build.
+        if !activating {
+            tx.commit()
+                .await
+                .map_err(|e| internal_error("finish build check", e))?;
+        }
+        report = pending
+            .await
+            .map_err(|e| crate::error::agent_error("Rust build", e))?;
+    }
+    Ok(report)
 }
 
 /// Generic push senders may omit provider headers, but all declared event

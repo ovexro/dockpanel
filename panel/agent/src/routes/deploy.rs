@@ -208,18 +208,44 @@ async fn atomic_deploy(
     deploy_atomic_inner(body).await
 }
 
-// A distinct endpoint prevents an older agent ignoring an unknown build field
-// and activating an uncompiled tree as an ordinary atomic Git deployment.
-async fn rust_deploy(
-    Json(mut body): Json<AtomicDeployRequest>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    if body.rust_build.is_none() || body.script_as_root
-        || body.deploy_script.as_deref().is_some_and(|s| !s.is_empty())
-    {
-        return Err(err(StatusCode::BAD_REQUEST, "Expected a Rust build without deploy scripts"));
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RustStep {
+    Resume { ticket: uuid::Uuid },
+    Prepare(Box<AtomicDeployRequest>),
+}
+
+// A distinct route makes older agents fail closed instead of silently
+// treating this as an ordinary deployment, or bypassing the checkpoints.
+async fn rust_deploy(Json(step): Json<RustStep>) -> Result<Json<serde_json::Value>, ApiErr> {
+    use crate::services::rust_build::Gate;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    match step {
+        RustStep::Resume { ticket } => {
+            if !Gate::resume(ticket, tx) {
+                return Err(err(StatusCode::CONFLICT, "Build authorization expired"));
+            }
+        }
+        RustStep::Prepare(mut body) => {
+            let Some(build) = body.rust_build.as_mut() else {
+                return Err(err(StatusCode::BAD_REQUEST, "Missing Rust build"));
+            };
+            if body.script_as_root || body.deploy_script.as_deref().is_some_and(|s| !s.is_empty()) {
+                return Err(err(StatusCode::BAD_REQUEST, "Rust builds cannot run deploy scripts"));
+            }
+            let gate = Gate::start(tx);
+            build.gate = gate.clone();
+            body.shared_dirs = Some(vec!["storage".into(), ".env".into()]);
+            tokio::spawn(async move {
+                let value = match deploy_atomic_inner(*body).await {
+                    Ok(Json(report)) => report,
+                    Err((_, Json(error))) => serde_json::json!({"success":false, "output":error["error"]}),
+                };
+                gate.respond(value);
+            });
+        }
     }
-    body.shared_dirs = Some(vec!["storage".into(), ".env".into()]);
-    deploy_atomic_inner(body).await
+    rx.await.map(Json).map_err(|_| err(StatusCode::CONFLICT, "Rust build interrupted"))
 }
 
 async fn deploy_atomic_inner(body: AtomicDeployRequest) -> Result<Json<serde_json::Value>, ApiErr> {
@@ -254,9 +280,14 @@ async fn deploy_atomic_inner(body: AtomicDeployRequest) -> Result<Json<serde_jso
         }
     }
 
-    tracing::info!("Atomic deploy {} from {} ({}) keep={}", body.domain, body.repo_url, body.branch, keep);
+    tracing::info!("Atomic deploy {} ({}) keep={}", body.domain, body.branch, keep);
 
-    let _site_guard = crate::site_lock::lock_site(&body.domain).await;
+    let _site_guard = if body.rust_build.is_some() {
+        crate::site_lock::try_lock_site(&body.domain)
+            .ok_or_else(|| err(StatusCode::CONFLICT, "Site is busy; retry deployment later"))?
+    } else {
+        crate::site_lock::lock_site(&body.domain).await
+    };
     if body.rust_build.is_some() && (!crate::services::nginx::is_site_live(&body.domain)
         || crate::services::app_process::owned_service_name(&body.domain).is_none())
     {
@@ -520,7 +551,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/deploy/run", post(run_deploy))
         .route("/deploy/atomic", post(atomic_deploy))
-        .route("/deploy/rust", post(rust_deploy))
+        .route("/deploy/rust/prepare", post(rust_deploy))
         .route(
             "/deploy/upload/{domain}",
             post(upload_release).layer(DefaultBodyLimit::disable()),
