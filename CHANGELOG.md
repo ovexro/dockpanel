@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - The panel makes `data/` in a node or python site folder for the site's user, next to `node_modules`, `.npm` or `venv`. The site folder itself stays root's, so an app that wrote a sqlite file or uploads next to its code got "permission denied"; it can now keep them in `data/`. An existing site gets the folder the next time its app is saved.
 
+### Fixed — the Mail page's Logs tab shows a short time
+
+- Where the host logs through the journal and no syslog daemon writes `mail.log`, each line on the Logs tab began with the journal's full ISO stamp (`2026-12-16T10:11:12.123456+02:00`). It now shows the time in your own time zone, such as `Dec 16, 10:11:12`. Hosts with a mail log file already showed a short stamp and are unchanged.
+
 ## [2.268.0]
 
 ### Added — the start command and port of a Node.js or Python site can be changed
