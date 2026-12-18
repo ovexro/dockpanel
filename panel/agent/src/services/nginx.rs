@@ -1221,7 +1221,10 @@ pub fn security_headers_in(vhost: &str) -> Vec<String> {
             }
             continue;
         }
-        if t.is_empty() || (t.starts_with('#') && !t.starts_with("# DockPanel-X-Frame-Options:")) {
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') && !t.starts_with("# DockPanel-X-Frame-Options:") {
             break;
         }
         if t.starts_with("add_header ") && t.ends_with(';') {
@@ -2773,6 +2776,10 @@ mod tests {
         assert!(rendered_deny.contains("add_header X-Frame-Options \"DENY\" always;"));
         assert!(rendered_deny.contains("proxy_set_header X-Forwarded-Host \"\";"));
         assert_eq!(x_frame_options_in(&rendered_deny).as_deref(), Some("DENY"));
+        let deny_hdrs = security_headers_in(&rendered_deny);
+        assert!(deny_hdrs.iter().any(|h| h.contains("X-Content-Type-Options \"nosniff\"")));
+        assert!(deny_hdrs.iter().any(|h| h.contains("X-Frame-Options \"DENY\"")));
+        assert!(deny_hdrs.iter().any(|h| h.contains("Referrer-Policy")));
 
         let cfg_bad = make_cfg(serde_json::json!({
             "runtime": "static",

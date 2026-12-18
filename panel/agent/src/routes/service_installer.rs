@@ -158,7 +158,7 @@ async fn install_status() -> Result<Json<serde_json::Value>, ApiErr> {
             engine: "mysql".to_string(),
             host: "127.0.0.1".to_string(),
             port: 3306,
-            tls_mode: "disable".to_string(),
+            tls_mode: "prefer".to_string(),
             server_major: None,
         },
     )
@@ -1512,7 +1512,7 @@ async fn bootstrap_and_verify_local_mysql(
         engine: "mysql".to_string(),
         host: "127.0.0.1".to_string(),
         port,
-        tls_mode: "disable".to_string(),
+        tls_mode: "prefer".to_string(),
         server_major: None,
     };
     let admin = crate::services::external_db::AdminLogin {

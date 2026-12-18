@@ -412,6 +412,31 @@ pub fn restart_app_service(domain: &str) -> Result<bool, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    // `Type=simple` units return 0 from `systemctl restart` as soon as the
+    // process spawns, before an immediate crash on startup. Wait briefly and
+    // confirm it stayed active/running so deploy activation can roll back.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if let Ok(state) = safe_command_sync("systemctl")
+        .args(["show", "-p", "ActiveState", "-p", "SubState", &svc])
+        .output()
+        && state.status.success()
+    {
+        let text = String::from_utf8_lossy(&state.stdout);
+        let mut active = "";
+        let mut sub = "";
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("ActiveState=") {
+                active = v.trim();
+            } else if let Some(v) = line.strip_prefix("SubState=") {
+                sub = v.trim();
+            }
+        }
+        if active != "active" || sub != "running" {
+            return Err(format!(
+                "Service {svc} failed to stay running after restart ({active}/{sub})"
+            ));
+        }
+    }
     tracing::info!("App service restarted: {svc}");
     Ok(true)
 }

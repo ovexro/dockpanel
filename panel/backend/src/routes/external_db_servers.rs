@@ -1021,7 +1021,7 @@ pub(crate) async fn upsert_local_mysql_server(
                  (user_id, server_id, name, engine, host, port, tls_mode, \
                   admin_user, admin_password_enc, maintenance_db, user_host, \
                   server_version, can_provision, last_checked_at, last_check_ok, last_check_message) \
-                 VALUES ($1, $2, $3, 'mysql', '127.0.0.1', $4, 'disable', \
+                 VALUES ($1, $2, $3, 'mysql', '127.0.0.1', $4, 'prefer', \
                          $5, $6, 'mysql', '127.0.0.1', $7, true, NOW(), true, $8) \
                  ON CONFLICT (name) DO NOTHING \
                  RETURNING id",
