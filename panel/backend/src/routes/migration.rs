@@ -697,9 +697,9 @@ pub async fn import(
             // simply cannot be known from a file-tree scan.
             //
             // `detect_runtime` (agent's `services::migration`) only ever answers
-            // "php", "node", "python", or "static" — never anything requiring
+            // "php", "node", "python", "rust", or "static" — never anything requiring
             // MORE than a domain to configure, except that "php" needs a
-            // PHP-FPM socket and "node"/"python" need a port AND a start
+            // PHP-FPM socket and "node"/"python"/"rust" need a port AND a start
             // command, none of which a cPanel/Plesk/HestiaCP archive records.
             // Sending the agent `{"runtime": "php"}` with no `php_socket` does
             // NOT fail: `put_site` skips its entire validation/resolution block

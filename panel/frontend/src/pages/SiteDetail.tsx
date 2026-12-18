@@ -1027,7 +1027,7 @@ export default function SiteDetail() {
               </div>
             </dd>
           </div>
-          {site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && (
+          {site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && site.runtime !== "rust" && (
             <div className="px-5 py-4 grid grid-cols-3">
               <dt className="text-sm font-medium text-dark-200">Proxy Port</dt>
               <dd className="text-sm text-dark-50 col-span-2 font-mono">{site.proxy_port}</dd>
@@ -1357,7 +1357,7 @@ export default function SiteDetail() {
         </dl>
       </div>
 
-      {(site.runtime === "node" || site.runtime === "python") && (
+      {(site.runtime === "node" || site.runtime === "python" || site.runtime === "rust") && (
         <SiteAppCard key={site.id} site={site} onSaved={setSite} />
       )}
 

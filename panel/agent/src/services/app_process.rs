@@ -267,6 +267,151 @@ fn unit_path_line(site_dir: &str, runtime: &str) -> String {
     )
 }
 
+/// Default runtime environment lines written into the systemd unit.
+///
+/// A site's `.env` is loaded afterwards by `env_exec`, so explicit values in
+/// `.env` override these defaults. Rust apps receive both `PORT`/`HOST` and
+/// `SERVER_PORT`/`SERVER_HOST` bound to loopback so reverse-proxied frameworks
+/// (including Axum/Laravel Rust) bind straight onto the allocated port without
+/// exposing it on public interfaces.
+fn unit_env_lines(runtime: &str, port: u16) -> String {
+    if runtime == "rust" {
+        format!(
+            "Environment=PORT={port}\n\
+             Environment=HOST=127.0.0.1\n\
+             Environment=SERVER_PORT={port}\n\
+             Environment=SERVER_HOST=127.0.0.1"
+        )
+    } else {
+        format!(
+            "Environment=PORT={port}\n\
+             Environment=NODE_ENV=production\n\
+             Environment=HOST=0.0.0.0"
+        )
+    }
+}
+
+/// Normalize the `ExecStart` command passed after `--` to `env_exec`.
+fn resolve_exec_start(command: &str, runtime: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    match runtime {
+        "node" => {
+            if trimmed.starts_with("node ")
+                || trimmed.starts_with("npm ")
+                || trimmed.starts_with("npx ")
+                || trimmed.starts_with("yarn ")
+                || trimmed.starts_with("pnpm ")
+                || trimmed.starts_with('/')
+            {
+                Ok(trimmed.to_string())
+            } else {
+                Ok(format!("node {trimmed}"))
+            }
+        }
+        "python" => {
+            if trimmed.starts_with("python")
+                || trimmed.starts_with("gunicorn")
+                || trimmed.starts_with("uvicorn")
+                || trimmed.starts_with("flask")
+                || trimmed.starts_with("django")
+                || trimmed.starts_with('/')
+            {
+                Ok(trimmed.to_string())
+            } else {
+                Ok(format!("python3 {trimmed}"))
+            }
+        }
+        "rust" => {
+            let rel = command_filter::rust_binary_relpath(trimmed)?;
+            let rest = trimmed
+                .find(char::is_whitespace)
+                .map(|i| trimmed[i..].trim_start())
+                .unwrap_or("");
+            if rest.is_empty() {
+                Ok(format!("./{rel}"))
+            } else {
+                Ok(format!("./{rel} {rest}"))
+            }
+        }
+        _ => Ok(trimmed.to_string()),
+    }
+}
+
+/// Working directory for an app unit: prefers `/var/www/{domain}/current` once
+/// an atomic release symlink exists so `./<binary>` resolves inside the active
+/// release and reads that release's views, assets, and shared symlinks.
+fn effective_working_dir(site_dir: &str, runtime: &str) -> String {
+    if matches!(runtime, "node" | "python" | "rust") {
+        let current = format!("{site_dir}/current");
+        if std::path::Path::new(&current).exists() {
+            return current;
+        }
+    }
+    crate::services::nginx::document_root_for(site_dir, runtime)
+}
+
+/// Rewrite `WorkingDirectory=/var/www/{domain}` to `/var/www/{domain}/current`
+/// once atomic releases are active. Returns `None` when already pointing there.
+fn with_atomic_working_dir(unit: &str, domain: &str) -> Option<String> {
+    let plain = format!("WorkingDirectory=/var/www/{domain}");
+    let atomic = format!("WorkingDirectory=/var/www/{domain}/current");
+    let mut changed = false;
+    let mut out = String::with_capacity(unit.len() + 16);
+    for line in unit.lines() {
+        if line == plain {
+            changed = true;
+            out.push_str(&atomic);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    changed.then_some(out)
+}
+
+/// Restart `domain`'s managed app service if it owns one.
+///
+/// When `/var/www/{domain}/current` exists (atomic git or release-upload deploy),
+/// updates `WorkingDirectory` to `/current` first so the restarted binary runs
+/// from the newly activated release directory.
+pub fn restart_app_service(domain: &str) -> Result<bool, String> {
+    let Some(svc) = owned_service_name(domain) else {
+        return Ok(false);
+    };
+    let unit_path = format!("/etc/systemd/system/{svc}.service");
+    let current_path = format!("/var/www/{domain}/current");
+    if std::path::Path::new(&current_path).exists() {
+        let unit = std::fs::read_to_string(&unit_path)
+            .map_err(|e| format!("{unit_path}: {e}"))?;
+        if let Some(updated) = with_atomic_working_dir(&unit, domain) {
+            std::fs::write(&unit_path, updated)
+                .map_err(|e| format!("{unit_path}: {e}"))?;
+            let reload = safe_command_sync("systemctl")
+                .args(["daemon-reload"])
+                .output()
+                .map_err(|e| format!("systemctl daemon-reload: {e}"))?;
+            if !reload.status.success() {
+                return Err(format!(
+                    "systemctl daemon-reload: {}",
+                    String::from_utf8_lossy(&reload.stderr).trim()
+                ));
+            }
+        }
+    }
+    let out = safe_command_sync("systemctl")
+        .args(["restart", &svc])
+        .output()
+        .map_err(|e| format!("systemctl restart {svc}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl restart {svc}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    tracing::info!("App service restarted: {svc}");
+    Ok(true)
+}
+
 /// The folders a package install writes to, directly under the site folder.
 fn dependency_dirs(runtime: &str) -> &'static [&'static str] {
     match runtime {
@@ -378,39 +523,8 @@ pub fn create_app_service(
     // that into a permanent crash loop. `npm start` is the exception that hid it
     // for so long: npm walks up to the nearest package.json and re-roots the cwd
     // there, and it is the first of the three examples the site form offers.
-    let working_dir = crate::services::nginx::document_root_for(&site_dir, runtime);
-
-    // Determine the ExecStart based on runtime
-    let exec_start = match runtime {
-        "node" => {
-            // Check if it looks like a bare command (e.g., "server.js") vs full command
-            if command.starts_with("node ")
-                || command.starts_with("npm ")
-                || command.starts_with("npx ")
-                || command.starts_with("yarn ")
-                || command.starts_with("pnpm ")
-                || command.starts_with("/")
-            {
-                command.to_string()
-            } else {
-                format!("node {command}")
-            }
-        }
-        "python" => {
-            if command.starts_with("python")
-                || command.starts_with("gunicorn")
-                || command.starts_with("uvicorn")
-                || command.starts_with("flask")
-                || command.starts_with("django")
-                || command.starts_with("/")
-            {
-                command.to_string()
-            } else {
-                format!("python3 {command}")
-            }
-        }
-        _ => command.to_string(),
-    };
+    let working_dir = effective_working_dir(&site_dir, runtime);
+    let exec_start = resolve_exec_start(command, runtime)?;
 
     let web_user = crate::safe_cmd::web_user_name();
     // An SFTP site's tree is its own account's (see `site_user`), and so is the app.
@@ -419,6 +533,7 @@ pub fn create_app_service(
         _ => (web_user.to_string(), web_user.to_string()),
     };
     let path_line = unit_path_line(&site_dir, runtime);
+    let env_lines = unit_env_lines(runtime, port);
     let unit = format!(
         r#"[Unit]
 Description=DockPanel App: {domain}
@@ -432,9 +547,7 @@ WorkingDirectory={working_dir}
 ExecStart={AGENT_BIN} {env_flag} /var/www/{domain}/.env -- {exec_start}
 Restart=always
 RestartSec=5
-Environment=PORT={port}
-Environment=NODE_ENV=production
-Environment=HOST=0.0.0.0
+{env_lines}
 {path_line}
 # Resource limits
 MemoryMax=512M
@@ -669,5 +782,47 @@ mod rename_tests {
     fn a_longer_domain_sharing_the_prefix_is_left_alone() {
         let unit = "ExecStart=x /var/www/a.com.au/f /var/www/a.com\n";
         assert_eq!(with_domain(unit, "a.com", "b.org"), "ExecStart=x /var/www/a.com.au/f /var/www/b.org\n");
+    }
+
+    #[test]
+    fn atomic_current_working_dir_follows_rename() {
+        let unit = "WorkingDirectory=/var/www/a.com/current\n";
+        assert_eq!(with_domain(unit, "a.com", "b.org"), "WorkingDirectory=/var/www/b.org/current\n");
+    }
+}
+
+#[cfg(test)]
+mod rust_runtime_tests {
+    use super::{resolve_exec_start, unit_env_lines, with_atomic_working_dir};
+
+    #[test]
+    fn rust_env_lines_bind_loopback_and_set_server_port() {
+        let env = unit_env_lines("rust", 5001);
+        assert!(env.contains("Environment=PORT=5001"));
+        assert!(env.contains("Environment=HOST=127.0.0.1"));
+        assert!(env.contains("Environment=SERVER_PORT=5001"));
+        assert!(env.contains("Environment=SERVER_HOST=127.0.0.1"));
+        assert!(!env.contains("NODE_ENV"));
+
+        let node_env = unit_env_lines("node", 5002);
+        assert!(node_env.contains("Environment=NODE_ENV=production"));
+        assert!(node_env.contains("Environment=HOST=0.0.0.0"));
+    }
+
+    #[test]
+    fn rust_exec_start_normalizes_site_local_binary_paths() {
+        assert_eq!(resolve_exec_start("opentopeople serve", "rust").unwrap(), "./opentopeople serve");
+        assert_eq!(resolve_exec_start("./opentopeople serve", "rust").unwrap(), "./opentopeople serve");
+        assert_eq!(resolve_exec_start("./bin/web --threads 4", "rust").unwrap(), "./bin/web --threads 4");
+        assert_eq!(resolve_exec_start("mybin", "rust").unwrap(), "./mybin");
+        assert!(resolve_exec_start("/bin/sh -c id", "rust").is_err());
+    }
+
+    #[test]
+    fn atomic_working_dir_switches_once_and_is_idempotent() {
+        let base = "[Service]\nWorkingDirectory=/var/www/app.test\nExecStart=./app serve\n";
+        let moved = with_atomic_working_dir(base, "app.test").unwrap();
+        assert_eq!(moved, "[Service]\nWorkingDirectory=/var/www/app.test/current\nExecStart=./app serve\n");
+        assert_eq!(with_atomic_working_dir(&moved, "app.test"), None);
     }
 }

@@ -565,6 +565,78 @@ impl AgentClient {
         result
     }
 
+    /// Stream an arbitrary binary request body (e.g. a `.tar.gz` release archive)
+    /// directly to the local agent without buffering the upload in memory.
+    pub async fn post_stream(
+        &self,
+        path: &str,
+        body: axum::body::Body,
+        content_type: &str,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, AgentError> {
+        self.cb.check()?;
+        let (_permit, remaining) = permit_within(
+            &self.cb.long_semaphore,
+            Duration::from_secs(timeout_secs),
+            "long operation",
+        )
+        .await?;
+
+        let fut = async {
+            let stream = UnixStream::connect(&self.socket_path)
+                .await
+                .map_err(|e| AgentError::Connection(e.to_string()))?;
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io)
+                .await
+                .map_err(|e| AgentError::Connection(e.to_string()))?;
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    tracing::warn!("agent stream connection error: {e}");
+                }
+            });
+
+            let token = self.token.read().await;
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("http://localhost{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", content_type)
+                .body(body)
+                .map_err(|e| AgentError::Request(e.to_string()))?;
+            drop(token);
+
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| AgentError::Request(e.to_string()))?;
+            let status = resp.status();
+            let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_SIZE);
+            let collected = limited
+                .collect()
+                .await
+                .map_err(|e| AgentError::Response(e.to_string()))?;
+            let bytes = collected.to_bytes();
+            if !status.is_success() {
+                let msg = String::from_utf8_lossy(&bytes).to_string();
+                return Err(AgentError::Status(status.as_u16(), msg));
+            }
+            serde_json::from_slice(&bytes).map_err(|e| AgentError::Parse(e.to_string()))
+        };
+
+        let result = tokio::time::timeout(remaining, fut)
+            .await
+            .map_err(|_| AgentError::Request(format!("agent upload timed out after {timeout_secs}s")))?;
+
+        match &result {
+            Ok(_) => self.cb.record_success(),
+            Err(AgentError::Connection(_)) => self.cb.record_failure(),
+            _ => {}
+        }
+
+        result
+    }
+
     /// POST with streaming NDJSON response. Reads the agent response body frame-by-frame,
     /// parses newline-delimited JSON, and calls `on_line` for each parsed JSON value.
     /// Used for long-running operations that stream output (e.g. apt updates).
@@ -1065,6 +1137,52 @@ impl RemoteAgentClient {
         }
     }
 
+    /// Stream an arbitrary binary request body to a remote agent.
+    pub async fn post_stream(
+        &self,
+        path: &str,
+        body: axum::body::Body,
+        content_type: &str,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, AgentError> {
+        self.cb.check()?;
+        let (_permit, remaining) = permit_within(
+            &self.cb.long_semaphore,
+            Duration::from_secs(timeout_secs),
+            "long operation",
+        )
+        .await?;
+
+        let url = format!("{}{}", self.base_url, path);
+        let req_body = reqwest::Body::wrap_stream(body.into_data_stream());
+        let result = self
+            .http
+            .post(&url)
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", content_type)
+            .timeout(remaining)
+            .body(req_body)
+            .send()
+            .await;
+
+        match result {
+            Ok(resp) => {
+                self.cb.record_success();
+                let status = resp.status();
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| AgentError::Response(e.to_string()))?;
+                if !status.is_success() {
+                    let msg = String::from_utf8_lossy(&bytes).to_string();
+                    return Err(AgentError::Status(status.as_u16(), msg));
+                }
+                serde_json::from_slice(&bytes).map_err(|e| AgentError::Parse(e.to_string()))
+            }
+            Err(e) => Err(remote_send_error(&self.cb, e)),
+        }
+    }
+
     /// POST with streaming NDJSON response (remote). Reads response chunks and
     /// calls `on_line` for each parsed JSON line. Used for streamed operations.
     ///
@@ -1237,6 +1355,19 @@ impl AgentHandle {
         match self {
             Self::Local(c) => c.post_long(path, body, timeout_secs).await,
             Self::Remote(c) => c.post_long(path, body, timeout_secs).await,
+        }
+    }
+
+    pub async fn post_stream(
+        &self,
+        path: &str,
+        body: axum::body::Body,
+        content_type: &str,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, AgentError> {
+        match self {
+            Self::Local(c) => c.post_stream(path, body, content_type, timeout_secs).await,
+            Self::Remote(c) => c.post_stream(path, body, content_type, timeout_secs).await,
         }
     }
 

@@ -51,7 +51,7 @@ pub fn is_placeholder_page(path: &std::path::Path) -> bool {
 
 pub fn document_root_for(site_dir: &str, runtime: &str) -> String {
     match runtime {
-        "proxy" | "node" | "python" => site_dir.to_string(),
+        "proxy" | "node" | "python" | "rust" => site_dir.to_string(),
         _ => format!("{site_dir}/public"),
     }
 }
@@ -1232,9 +1232,9 @@ pub fn render_site_config_with(
     }
 
     match config.runtime.as_str() {
-        "proxy" | "node" | "python" => {
+        "proxy" | "node" | "python" | "rust" => {
             ctx.insert("proxy_port", &config.proxy_port.unwrap_or(3000));
-            // Node/Python use same proxy template as "proxy" runtime
+            // Node/Python/Rust use same proxy template as "proxy" runtime
             ctx.insert("runtime", &"proxy");
             if ssl {
                 templates.render("https.conf", &ctx)
@@ -2334,6 +2334,24 @@ mod tests {
         .unwrap();
         assert_eq!(proxy_https.matches("server_tokens off;").count(), 2);
         assert!(proxy_https.contains("proxy_hide_header X-Powered-By;"));
+        assert!(proxy_http.contains("proxy_set_header X-Forwarded-Port $server_port;"));
+        assert!(proxy_https.contains("proxy_set_header X-Forwarded-Port $server_port;"));
+
+        let rust_https = render_site_config(
+            &templates,
+            "rust.example.com",
+            &make_cfg(serde_json::json!({
+                "runtime": "rust",
+                "proxy_port": 5001,
+                "ssl": true,
+                "ssl_cert": "/etc/dockpanel/ssl/rust.example.com/fullchain.pem",
+                "ssl_key": "/etc/dockpanel/ssl/rust.example.com/privkey.pem"
+            })),
+        )
+        .unwrap();
+        assert!(rust_https.contains("proxy_pass http://127.0.0.1:5001;"));
+        assert!(rust_https.contains("proxy_set_header X-Forwarded-Port $server_port;"));
+        assert_eq!(document_root_for("/var/www/rust.example.com", "rust"), "/var/www/rust.example.com");
     }
 
     #[test]

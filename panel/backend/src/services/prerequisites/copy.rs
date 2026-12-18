@@ -976,10 +976,11 @@ pub static FIELDS: &[Field] = &[
         // Tooltip-only: the line under this select already describes whichever
         // runtime is currently chosen, which is more useful than anything static.
         help: "",
-        more: "Static serves files as they are. PHP runs them through PHP-FPM. Node and Python \
-               get a managed systemd process with nginx in front. Reverse Proxy is the one to \
-               pick when something else already listens on a port — a Docker app, or a service \
-               you run yourself — and DockPanel then owns only the front end and the certificate.",
+        more: "Static serves files as they are. PHP runs them through PHP-FPM. Node, Python, \
+               and Rust get a managed systemd process with nginx in front. Reverse Proxy is the \
+               one to pick when something else already listens on a port — a Docker app, or a \
+               service you run yourself — and DockPanel then owns only the front end and the \
+               certificate.",
         escalates_to: "",
     },
     Field {

@@ -253,6 +253,7 @@ pub fn systemd_unit(path: &str, domain: &str) -> Owner {
         &[
             format!("WorkingDirectory=/var/www/{domain}"),
             format!("WorkingDirectory=/var/www/{domain}/public"),
+            format!("WorkingDirectory=/var/www/{domain}/current"),
             format!("Description=DockPanel App: {domain}"),
         ],
     )

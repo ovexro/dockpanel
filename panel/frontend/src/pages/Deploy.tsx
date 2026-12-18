@@ -49,6 +49,7 @@ export default function Deploy() {
   // Deploy scripts run as root: the API accepts one only on an administrator's site.
   const isAdmin = user?.role === "admin";
   const [siteDomain, setSiteDomain] = useState<string | null>(null);
+  const [siteRuntime, setSiteRuntime] = useState<string | null>(null);
   const [config, setConfig] = useState<DeployConfig | null>(null);
   const [logs, setLogs] = useState<DeployLog[]>([]);
   const [releases, setReleases] = useState<ReleaseInfo[]>([]);
@@ -58,6 +59,11 @@ export default function Deploy() {
   const [deployId, setDeployId] = useState<string | null>(null);
   const [generatingKey, setGeneratingKey] = useState(false);
   const [rollingBack, setRollingBack] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [releaseLabel, setReleaseLabel] = useState("");
+  const [sharedDirs, setSharedDirs] = useState("");
+  const [runMigrate, setRunMigrate] = useState(false);
   const [message, setMessage] = useState({ text: "", type: "" });
   const [expandedLog, setExpandedLog] = useState<string | null>(null);
   const [showSecret, setShowSecret] = useState(false);
@@ -78,9 +84,10 @@ export default function Deploy() {
   // logs fetch looked identical to "never configured". See Databases.tsx's
   // loadTableDetails for the same fix applied to the same class of bug.
   const load = async () => {
-    const [cfgResult, logsResult] = await Promise.allSettled([
+    const [cfgResult, logsResult, releasesResult] = await Promise.allSettled([
       api.get<DeployConfig | null>(`/sites/${id}/deploy`),
       api.get<DeployLog[]>(`/sites/${id}/deploy/logs?limit=20`),
+      api.get<ReleaseInfo[]>(`/sites/${id}/deploy/releases`),
     ]);
 
     if (cfgResult.status === "fulfilled") {
@@ -94,14 +101,11 @@ export default function Deploy() {
         setAutoDeploy(cfg.auto_deploy);
         setAtomicDeploy(cfg.atomic_deploy);
         setKeepReleases(cfg.keep_releases);
-        // Load releases if atomic deploy is enabled
-        if (cfg.atomic_deploy) {
-          try {
-            const rel = await api.get<ReleaseInfo[]>(`/sites/${id}/deploy/releases`);
-            setReleases(rel);
-          } catch { /* no releases yet */ }
-        }
       }
+    }
+
+    if (releasesResult.status === "fulfilled") {
+      setReleases(releasesResult.value);
     }
 
     if (logsResult.status === "fulfilled") {
@@ -127,8 +131,51 @@ export default function Deploy() {
   // best-effort fetch Backups.tsx/Crons.tsx/Files.tsx already do for their
   // own "Sites / {domain} / ..." trail.
   useEffect(() => {
-    api.get<{ domain: string }>(`/sites/${id}`).then((s) => setSiteDomain(s.domain)).catch(() => {});
+    api
+      .get<{ domain: string; runtime?: string }>(`/sites/${id}`)
+      .then((s) => {
+        setSiteDomain(s.domain);
+        if (s.runtime) {
+          setSiteRuntime(s.runtime);
+          if (s.runtime === "rust") {
+            setSharedDirs((prev) => prev || "storage");
+          }
+        }
+      })
+      .catch(() => {});
   }, [id]);
+
+  const handleUploadRelease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!archiveFile) return;
+    setUploading(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const params = new URLSearchParams();
+      if (releaseLabel.trim()) params.set("commit", releaseLabel.trim());
+      if (sharedDirs.trim()) params.set("shared_dirs", sharedDirs.trim());
+      if (siteRuntime === "rust" && runMigrate) params.set("migrate", "true");
+      const qs = params.toString();
+      const log = await api.postBinary<DeployLog>(
+        `/sites/${id}/deploy/upload${qs ? `?${qs}` : ""}`,
+        archiveFile,
+        "application/gzip"
+      );
+      setArchiveFile(null);
+      setReleaseLabel("");
+      if (log.status === "success") {
+        setMessage({ text: "Release archive uploaded and activated.", type: "success" });
+      } else {
+        setMessage({ text: "Release deploy failed — inspect deploy log below.", type: "error" });
+      }
+      setExpandedLog(log.id);
+      await load();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Upload failed", type: "error" });
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -423,8 +470,76 @@ export default function Deploy() {
         </div>
       </div>
 
-      {/* Releases (atomic deploy only) */}
-      {config?.atomic_deploy && releases.length > 0 && (
+      {/* Prebuilt Release Archive Upload */}
+      <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
+        <div className="px-5 py-4 border-b border-dark-600">
+          <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Release Archive Upload</h2>
+          <p className="text-xs text-dark-200 mt-1">
+            Deploy a prebuilt <code className="font-mono">.tar.gz</code> artifact atomically without Docker or on-server compilation (up to 256 MiB).
+          </p>
+        </div>
+        <form onSubmit={handleUploadRelease} className="p-5 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Archive (.tar.gz)</label>
+              <input
+                type="file"
+                accept=".tar.gz,.tgz,application/gzip"
+                onChange={(e) => setArchiveFile(e.target.files?.[0] ?? null)}
+                className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm text-dark-100 file:mr-3 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:bg-dark-700 file:text-dark-100 hover:file:bg-dark-600"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Version / Commit (optional)</label>
+              <input
+                type="text"
+                value={releaseLabel}
+                onChange={(e) => setReleaseLabel(e.target.value)}
+                placeholder="v1.0.0 or short SHA"
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Shared Paths (comma-separated)</label>
+              <input
+                type="text"
+                value={sharedDirs}
+                onChange={(e) => setSharedDirs(e.target.value)}
+                placeholder={siteRuntime === "rust" ? "storage" : "storage, uploads"}
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              />
+            </div>
+          </div>
+          {siteRuntime === "rust" && (
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={runMigrate}
+                onChange={(e) => setRunMigrate(e.target.checked)}
+                className="w-4 h-4 text-rust-500 border-dark-500 rounded focus:ring-accent-500"
+              />
+              <span className="text-sm text-dark-100">
+                Run <code className="font-mono text-xs">migrate --force</code> before activating release
+              </span>
+            </label>
+          )}
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <button
+              type="submit"
+              disabled={uploading || !archiveFile}
+              className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+            >
+              {uploading ? "Uploading & Deploying..." : "Upload & Deploy Release"}
+            </button>
+            <p className="text-xs text-dark-400 font-mono">
+              CI: curl -X POST -H &quot;Authorization: Bearer $KEY&quot; --data-binary @release.tar.gz /api/sites/{id}/deploy/upload
+            </p>
+          </div>
+        </form>
+      </div>
+
+      {/* Releases (atomic git deploys and uploaded release archives) */}
+      {releases.length > 0 && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
           <div className="px-5 py-4 border-b border-dark-600">
             <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Releases</h2>

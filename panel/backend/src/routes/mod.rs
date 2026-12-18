@@ -1126,6 +1126,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/php", put(sites::switch_php))
         .route("/api/sites/{id}/runtime", put(sites::switch_runtime))
         .route("/api/sites/{id}/app", get(sites::app_status).put(sites::update_app))
+        .route("/api/sites/{id}/app/restart", post(sites::restart_app))
         .route("/api/sites/{id}/limits", put(sites::update_limits))
         .route("/api/sites/{id}/bandwidth-usage", get(sites::bandwidth_usage))
         .route("/api/sites/{id}/domain", put(sites::rename_domain))
@@ -1432,6 +1433,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/deploy/trigger", post(deploy::trigger))
         .route("/api/sites/{id}/deploy/keygen", post(deploy::keygen))
         .route("/api/sites/{id}/deploy/logs", get(deploy::logs))
+        .route(
+            "/api/sites/{id}/deploy/upload",
+            post(deploy::upload_release).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/api/sites/{id}/deploy/releases", get(deploy::list_releases))
         .route("/api/sites/{id}/deploy/rollback/{release_id}", post(deploy::rollback_release))
         // Uptime Monitors

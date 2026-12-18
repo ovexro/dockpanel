@@ -360,6 +360,16 @@ pub fn is_safe_exec_start(command: &str, runtime: &str) -> Result<(), String> {
         }
     }
 
+    // Reject parent traversal before per-runtime checks
+    if command.contains("..") {
+        return Err("Command must not contain '..'".into());
+    }
+
+    if runtime == "rust" {
+        rust_binary_relpath(command)?;
+        return Ok(());
+    }
+
     // Whitelist allowed command prefixes per runtime
     let allowed_prefixes: &[&str] = match runtime {
         "node" => &[
@@ -387,12 +397,45 @@ pub fn is_safe_exec_start(command: &str, runtime: &str) -> Result<(), String> {
         }
     }
 
-    // Reject absolute paths that escape the working directory
-    if command.contains("..") {
-        return Err("Command must not contain '..'".into());
+    Ok(())
+}
+
+/// Extract and validate the site-local binary relative path from a Rust `app_command`.
+///
+/// A Rust site runs a compiled executable inside its own working directory
+/// (e.g. `./opentopeople serve`, `opentopeople serve`, `target/release/app`).
+/// Leading `/` and host binaries are rejected so a tenant cannot point `ExecStart`
+/// at system tools like `/bin/sh`.
+pub fn rust_binary_relpath(command: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    let program = trimmed
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "Command cannot be empty".to_string())?;
+
+    if program.starts_with('/') {
+        return Err("Command for rust runtime must use a site-local binary path (e.g. ./app serve), not an absolute path".into());
+    }
+    if program.starts_with('-') {
+        return Err("Command for rust runtime must start with a binary name, not a flag".into());
+    }
+    if !program
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err("Binary path for rust runtime contains invalid characters".into());
     }
 
-    Ok(())
+    let rel = program.strip_prefix("./").unwrap_or(program);
+    if rel.is_empty() {
+        return Err("Command for rust runtime must name a binary file".into());
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("Binary path for rust runtime contains an invalid path segment".into());
+        }
+    }
+    Ok(rel.to_string())
 }
 
 #[cfg(test)]
@@ -520,6 +563,27 @@ mod tests {
         assert!(is_safe_exec_start("npm start%h", "node").is_err());
         assert!(is_safe_exec_start("node %u", "node").is_err());
         assert!(is_safe_exec_start("node server.js %t", "node").is_err());
+
+        // Rust site-local binaries
+        assert!(is_safe_exec_start("./opentopeople serve", "rust").is_ok());
+        assert!(is_safe_exec_start("opentopeople serve", "rust").is_ok());
+        assert!(is_safe_exec_start("./opentopeople reverb:start --host 127.0.0.1", "rust").is_ok());
+        assert!(is_safe_exec_start("target/release/app --workers 2", "rust").is_ok());
+        assert_eq!(rust_binary_relpath("./opentopeople serve").unwrap(), "opentopeople");
+        assert_eq!(rust_binary_relpath("opentopeople").unwrap(), "opentopeople");
+        assert_eq!(rust_binary_relpath("./bin/server --port 5000").unwrap(), "bin/server");
+
+        // Rust rejections: absolute host paths, traversal, flags, empty/dot segments, shell chars
+        assert!(is_safe_exec_start("/bin/sh -c id", "rust").is_err());
+        assert!(is_safe_exec_start("/usr/bin/env bash", "rust").is_err());
+        assert!(is_safe_exec_start("../other/app serve", "rust").is_err());
+        assert!(is_safe_exec_start("./", "rust").is_err());
+        assert!(is_safe_exec_start(".", "rust").is_err());
+        assert!(is_safe_exec_start("./.", "rust").is_err());
+        assert!(is_safe_exec_start("bin//app", "rust").is_err());
+        assert!(is_safe_exec_start("--help", "rust").is_err());
+        assert!(is_safe_exec_start("./app; rm -rf /", "rust").is_err());
+        assert!(is_safe_exec_start("./app %h", "rust").is_err());
     }
 
     #[test]

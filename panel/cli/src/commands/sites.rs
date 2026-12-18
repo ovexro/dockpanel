@@ -122,11 +122,20 @@ pub async fn cmd_sites_create(
     domain: &str,
     runtime: &str,
     proxy_port: Option<u16>,
+    app_command: Option<&str>,
     ssl: bool,
     ssl_email: Option<&str>,
 ) -> Result<(), String> {
-    if runtime == "proxy" && proxy_port.is_none() {
-        return Err("--proxy-port is required for proxy runtime".to_string());
+    if !matches!(runtime, "static" | "php" | "proxy" | "node" | "python" | "rust") {
+        return Err("--runtime must be static, php, proxy, node, python, or rust".to_string());
+    }
+    if matches!(runtime, "proxy" | "node" | "python" | "rust") && proxy_port.is_none() {
+        return Err(format!("--proxy-port is required for {runtime} runtime"));
+    }
+    if matches!(runtime, "node" | "python" | "rust")
+        && app_command.is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(format!("--app-command is required for {runtime} runtime"));
     }
     if ssl && ssl_email.is_none() {
         return Err("--ssl-email is required when using --ssl".to_string());
@@ -138,6 +147,9 @@ pub async fn cmd_sites_create(
 
     if let Some(port) = proxy_port {
         body["proxy_port"] = json!(port);
+    }
+    if let Some(cmd) = app_command.filter(|c| !c.trim().is_empty()) {
+        body["app_command"] = json!(cmd.trim());
     }
 
     println!("Creating site {domain} ({runtime})...");
@@ -220,4 +232,83 @@ pub async fn cmd_sites_info(token: &str, domain: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_sites_deploy_release(
+    token: &str,
+    domain: &str,
+    archive: &str,
+    runtime: &str,
+    app_command: Option<&str>,
+    commit: Option<&str>,
+    shared_dirs: Option<&str>,
+    migrate: bool,
+    keep_releases: u32,
+) -> Result<(), String> {
+    let archive_path = std::path::Path::new(archive);
+    if !archive_path.is_file() {
+        return Err(format!("Archive not found: {archive}"));
+    }
+    if !matches!(runtime, "static" | "php" | "proxy" | "node" | "python" | "rust") {
+        return Err("--runtime must be static, php, proxy, node, python, or rust".to_string());
+    }
+
+    let mut qs = vec![
+        format!("runtime={}", encode_query_component(runtime)),
+        format!("keep_releases={}", keep_releases.clamp(2, 20)),
+    ];
+    if let Some(c) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("commit={}", encode_query_component(c)));
+    }
+    if let Some(cmd) = app_command.map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("app_command={}", encode_query_component(cmd)));
+    }
+    if let Some(sd) = shared_dirs.map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("shared_dirs={}", encode_query_component(sd)));
+    }
+    if migrate {
+        qs.push("migrate=true".to_string());
+    }
+
+    let path = format!("/deploy/upload/{domain}?{}", qs.join("&"));
+    println!("Uploading release archive {archive} to {domain} ({runtime})...");
+    let result = client::agent_post_file(&path, archive_path, "application/gzip", token).await?;
+
+    if let Some(output) = result["output"].as_str() {
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
+    if result["success"].as_bool() == Some(true) {
+        println!("\x1b[32m✓\x1b[0m Release deployed to {domain}");
+        Ok(())
+    } else {
+        Err(format!("Release deploy failed for {domain}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_query_component;
+
+    #[test]
+    fn encodes_rust_command_and_paths() {
+        assert_eq!(encode_query_component("./opentopeople serve"), ".%2Fopentopeople%20serve");
+        assert_eq!(encode_query_component("storage,uploads"), "storage%2Cuploads");
+        assert_eq!(encode_query_component("v1.2.3-rc_1"), "v1.2.3-rc_1");
+    }
 }

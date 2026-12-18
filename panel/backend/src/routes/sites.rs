@@ -368,10 +368,10 @@ pub async fn create(
     .await?;
 
     let runtime = body.runtime.as_deref().unwrap_or("static");
-    if !["static", "php", "proxy", "node", "python"].contains(&runtime) {
+    if !["static", "php", "proxy", "node", "python", "rust"].contains(&runtime) {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "Runtime must be static, php, proxy, node, or python",
+            "Runtime must be static, php, proxy, node, python, or rust",
         ));
     }
 
@@ -408,11 +408,11 @@ pub async fn create(
         }
     }
 
-    // Node/Python require app_command
-    if (runtime == "node" || runtime == "python") && body.app_command.as_ref().map_or(true, |c| c.trim().is_empty()) {
+    // Node/Python/Rust require app_command
+    if is_managed_app_runtime(runtime) && body.app_command.as_ref().is_none_or(|c| c.trim().is_empty()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "app_command is required for node/python runtime",
+            "app_command is required for node, python, and rust runtimes",
         ));
     }
 
@@ -454,8 +454,8 @@ pub async fn create(
     let mut tx = state.db.begin().await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Transaction start failed: {e}")))?;
 
-    // Auto-allocate port for node/python runtimes
-    let effective_proxy_port = if (runtime == "node" || runtime == "python") && body.proxy_port.is_none() {
+    // Auto-allocate port for node/python/rust runtimes
+    let effective_proxy_port = if is_managed_app_runtime(runtime) && body.proxy_port.is_none() {
         first_free_app_port(&mut tx, server_id).await?
     } else {
         body.proxy_port
@@ -1720,6 +1720,41 @@ fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
             return Err(err(StatusCode::BAD_REQUEST,
                 "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
         }
+    } else if runtime == "rust" {
+        validate_rust_app_command(cmd)?;
+    }
+    Ok(())
+}
+
+fn is_managed_app_runtime(runtime: &str) -> bool {
+    matches!(runtime, "node" | "python" | "rust")
+}
+
+/// Validate a Rust `app_command` mirrors the agent's `rust_binary_relpath` rule:
+/// the executable must be a relative path inside the site directory (e.g. `./app serve`).
+fn validate_rust_app_command(cmd: &str) -> Result<(), ApiError> {
+    let trimmed = cmd.trim();
+    let raw_bin = trimmed.split_whitespace().next().unwrap_or("");
+    if raw_bin.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command is required for rust runtime"));
+    }
+    if raw_bin.starts_with('-') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must start with a binary path, not a flag"));
+    }
+    if raw_bin.starts_with('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must be a site-local relative binary path (e.g. ./app serve)"));
+    }
+    let rel = raw_bin.strip_prefix("./").unwrap_or(raw_bin);
+    if rel.is_empty() || rel.ends_with('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must name an executable file inside the site directory"));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(err(StatusCode::BAD_REQUEST, "app_command for rust contains an invalid path segment"));
+        }
+        if !seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Err(err(StatusCode::BAD_REQUEST, "app_command binary path contains disallowed characters"));
+        }
     }
     Ok(())
 }
@@ -1811,8 +1846,8 @@ pub async fn update_app(
         .map_err(|e| internal_error("update app", e))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
 
-    if site.runtime != "node" && site.runtime != "python" {
-        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
     }
     // Writing the unit starts the app, which a disabled site must not do.
     if !site.enabled {
@@ -1947,8 +1982,8 @@ pub async fn app_status(
         .map_err(|e| internal_error("app status", e))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
 
-    if site.runtime != "node" && site.runtime != "python" {
-        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
     }
     let (Some(_), Some(port)) = (site.app_command.as_ref(), site.proxy_port) else {
         return Ok(Json(serde_json::json!({ "state": "unconfigured", "log": [] })));
@@ -1962,6 +1997,52 @@ pub async fn app_status(
         Err(AgentError::Status(404, _)) => Ok(Json(serde_json::json!({ "state": "unknown", "log": [] }))),
         Err(e) => Err(agent_error("App status", e)),
     }
+}
+
+/// POST /api/sites/{id}/app/restart — restart a managed Node.js, Python, or Rust app service.
+pub async fn restart_app(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("restart app", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
+    }
+    if !site.enabled {
+        return Err(err(StatusCode::BAD_REQUEST, "Enable the site before restarting its app"));
+    }
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+    let result = agent
+        .post(&format!("/nginx/sites/{}/app/restart", site.domain), None)
+        .await
+        .map_err(|e| agent_error("App restart", e))?;
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "site.app_restart",
+        Some("site"),
+        Some(&site.domain),
+        None,
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(result))
 }
 
 /// GET /api/php/versions — List available PHP versions (proxy to agent).
@@ -4693,7 +4774,7 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
             body["ssl_key"] = serde_json::json!(key);
         }
     }
-    if site.runtime == "proxy" || site.runtime == "node" || site.runtime == "python" {
+    if site.runtime == "proxy" || is_managed_app_runtime(&site.runtime) {
         body["proxy_port"] = serde_json::json!(site.proxy_port);
     }
     if site.sftp_enabled
@@ -5116,5 +5197,18 @@ mod deny_rule_tests {
             { "number": 4, "to": "5000/tcp", "action": "DENY IN", "from": "10.0.0.1" },
         ]});
         assert_eq!(deny_rule_numbers(&status, 5000), vec![4, 2]);
+    }
+
+    #[test]
+    fn rust_app_command_accepts_site_local_binaries_and_rejects_escapes() {
+        assert!(super::validate_app_command("rust", "./opentopeople serve").is_ok());
+        assert!(super::validate_app_command("rust", "opentopeople serve --host 127.0.0.1").is_ok());
+        assert!(super::validate_app_command("rust", "target/release/app").is_ok());
+        assert!(super::validate_app_command("rust", "/bin/sh -c id").is_err());
+        assert!(super::validate_app_command("rust", "../outside/bin").is_err());
+        assert!(super::validate_app_command("rust", "././app serve").is_err());
+        assert!(super::validate_app_command("rust", "--flag").is_err());
+        assert!(super::validate_app_command("rust", "./app; id").is_err());
+        assert!(super::validate_app_command("rust", "").is_err());
     }
 }

@@ -140,8 +140,8 @@ async fn put_site(
         })));
     }
 
-    // Create app service for node/python runtimes
-    if config.runtime == "node" || config.runtime == "python" {
+    // Create app service for node/python/rust runtimes
+    if matches!(config.runtime.as_str(), "node" | "python" | "rust") {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
             if let Err(e) = services::app_process::create_app_service(
                 &domain, cmd, port, &config.runtime,
@@ -503,7 +503,7 @@ struct AppStatusQuery {
     wait: bool,
 }
 
-/// GET /nginx/sites/:domain/app — is a node/python site's app up, and what did it say.
+/// GET /nginx/sites/:domain/app — is a node/python/rust site's app up, and what did it say.
 async fn app_status(
     Path(domain): Path<String>,
     axum::extract::Query(query): axum::extract::Query<AppStatusQuery>,
@@ -512,6 +512,28 @@ async fn app_status(
         return Err((StatusCode::BAD_REQUEST, "Invalid domain".into()));
     }
     Ok(Json(services::app_process::app_status(&domain, query.port, query.wait).await))
+}
+
+/// POST /nginx/sites/:domain/app/restart — restart a managed app service.
+async fn restart_app(
+    Path(domain): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_valid_domain(&domain) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid domain" })),
+        ));
+    }
+    match services::app_process::restart_app_service(&domain) {
+        Ok(restarted) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "restarted": restarted,
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to restart app service: {e}") })),
+        )),
+    }
 }
 
 /// DELETE /nginx/sites/:domain — Remove site and all associated resources.
@@ -3186,6 +3208,7 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/sites/{domain}/disable", post(disable_site))
         .route("/nginx/sites/{domain}/enable", post(enable_site))
         .route("/nginx/sites/{domain}/app", get(app_status))
+        .route("/nginx/sites/{domain}/app/restart", post(restart_app))
         .route("/nginx/sites/{domain}/cache/purge", post(purge_cache))
         .route("/nginx/sites/{domain}/redis/enable", post(redis_enable))
         .route("/nginx/sites/{domain}/redis/disable", post(redis_disable))

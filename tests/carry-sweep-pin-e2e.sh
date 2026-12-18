@@ -231,21 +231,21 @@ eq "C1 no entry point acquires a permit outside the shared helper" "$RAW" 0
 eq "C2 the helper is defined once" "$(occ "$F_AGENT" "asyncfnpermit_within<'a>(")" 1
 LONG=$(occ "$F_AGENT" "&self.cb.long_semaphore,")
 QUICK=$(occ "$F_AGENT" "&self.cb.semaphore,")
-eq "C3 six entry points are long-pool (3 local + 3 remote)" "$LONG" 6
+eq "C3 eight entry points are long-pool (4 local + 4 remote)" "$LONG" 8
 eq "C4 four remain quick-pool" "$QUICK" 4
-eq "C5 every acquisition goes through the helper" "$(occ "$F_AGENT" "permit_within(")" 10
+eq "C5 every acquisition goes through the helper" "$(occ "$F_AGENT" "permit_within(")" 12
 # ⛔ A queued request is not an offline agent, and the small pool makes queueing
 # likely. Counting a timeout as a breaker failure reports a working agent as down.
 has "C6 a remote timeout is not counted against the breaker" "$F_AGENT" "ife.is_timeout(){AgentError::Request(e.to_string())}else{"
-eq "C7 and every remote send is classified in one place" "$(occ "$F_AGENT" "remote_send_error(&self.cb,e)")" 4
+eq "C7 and every remote send is classified in one place" "$(occ "$F_AGENT" "remote_send_error(&self.cb,e)")" 5
 
 echo "── §D  the permit wait is spent INSIDE the caller's budget"
 has "D1 the helper bounds the wait by the budget" "$F_AGENT" "tokio::time::timeout(budget,sem.acquire())"
 has "D2 and reports what is left of it" "$F_AGENT" "Ok((permit,budget.saturating_sub(start.elapsed())))"
 # ⭐ Returning the FULL budget again would restore the defect while keeping the
 # shape, so the remainder must actually reach the request.
-eq "D3 the remainder is what the request is given" "$(occ "$F_AGENT" "tokio::time::timeout(remaining,")" 4
-eq "D4 and what the remote requests are given" "$(occ "$F_AGENT" ".timeout(remaining)")" 3
+eq "D3 the remainder is what the request is given" "$(occ "$F_AGENT" "tokio::time::timeout(remaining,")" 5
+eq "D4 and what the remote requests are given" "$(occ "$F_AGENT" ".timeout(remaining)")" 4
 hasnt "D5 no entry point re-derives the full budget for the call" \
       "$F_AGENT" "tokio::time::timeout(Duration::from_secs(timeout_secs),self.request_inner"
 # A wait that never started is not a run that overran; #662 is why it says so.

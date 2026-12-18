@@ -23,7 +23,7 @@ const STATE_TEXT: Record<AppStatus["state"], { label: string; tone: string }> = 
   unknown: { label: "Unknown: update the agent on this server, then save again", tone: "text-warn-400" },
 };
 
-/** The start command and port of a Node.js or Python site, and what its app is doing. */
+/** The start command and port of a Node.js, Python, or Rust site, and what its app is doing. */
 export default function SiteAppCard<S extends AppSite>({
   site,
   onSaved,
@@ -34,6 +34,7 @@ export default function SiteAppCard<S extends AppSite>({
   const [command, setCommand] = useState(site.app_command ?? "");
   const [port, setPort] = useState(site.proxy_port ? String(site.proxy_port) : "");
   const [saving, setSaving] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [checking, setChecking] = useState(false);
@@ -77,7 +78,22 @@ export default function SiteAppCard<S extends AppSite>({
     }
   };
 
-  const node = site.runtime === "node";
+  const restart = async () => {
+    setRestarting(true);
+    setError("");
+    try {
+      await api.post(`/sites/${site.id}/app/restart`);
+      setStatus(null);
+      await check(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not restart");
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const isNode = site.runtime === "node";
+  const isRust = site.runtime === "rust";
   const state = status && STATE_TEXT[status.state];
 
   return (
@@ -90,11 +106,21 @@ export default function SiteAppCard<S extends AppSite>({
           ) : (
             state && <span className={state.tone}>{state.label}</span>
           )}
+          {site.app_command && site.enabled && (
+            <button
+              type="button"
+              onClick={restart}
+              disabled={checking || saving || restarting}
+              className="text-dark-200 hover:text-dark-50 disabled:opacity-50"
+            >
+              {restarting ? "Restarting..." : "Restart"}
+            </button>
+          )}
           {site.app_command && (
             <button
               type="button"
               onClick={() => check(false)}
-              disabled={checking || saving}
+              disabled={checking || saving || restarting}
               className="text-dark-300 hover:text-dark-100 disabled:opacity-50"
             >
               Refresh
@@ -117,7 +143,7 @@ export default function SiteAppCard<S extends AppSite>({
             value={command}
             onChange={(e) => setCommand(e.target.value)}
             required
-            placeholder={node ? "npm start" : "gunicorn app:app"}
+            placeholder={isRust ? "./app serve" : isNode ? "npm start" : "gunicorn app:app"}
             className="mt-1 w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
           />
         </label>
@@ -135,7 +161,7 @@ export default function SiteAppCard<S extends AppSite>({
         </label>
         <button
           type="submit"
-          disabled={saving || !site.enabled}
+          disabled={saving || restarting || !site.enabled}
           className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
         >
           {saving ? "Starting..." : "Save and restart"}
@@ -144,20 +170,30 @@ export default function SiteAppCard<S extends AppSite>({
 
       <p className="mt-2 text-xs text-dark-400">
         {!site.enabled && "Enable the site to change its app. "}
-        The app gets its port in the PORT variable and must listen on 127.0.0.1 or 0.0.0.0.
-        Packages are not installed for you: after the first save, run in the site terminal{" "}
-        {node ? (
+        {isRust ? (
           <>
-            <code className="font-mono">npm install --no-save</code> (Node.js itself is installed
-            from Settings → Services)
+            The binary runs as a managed systemd service bound to <code className="font-mono">127.0.0.1</code> with{" "}
+            <code className="font-mono">PORT</code> and <code className="font-mono">SERVER_PORT</code> set automatically.{" "}
+            Upload a prebuilt <code className="font-mono">.tar.gz</code> release on the Deploy page (or place the binary in the site directory), then restart.
           </>
         ) : (
           <>
-            <code className="font-mono">python3 -m venv venv</code> and then{" "}
-            <code className="font-mono">venv/bin/pip install -r requirements.txt</code>
+            The app gets its port in the PORT variable and must listen on 127.0.0.1 or 0.0.0.0.
+            Packages are not installed for you: after the first save, run in the site terminal{" "}
+            {isNode ? (
+              <>
+                <code className="font-mono">npm install --no-save</code> (Node.js itself is installed
+                from Settings → Services)
+              </>
+            ) : (
+              <>
+                <code className="font-mono">python3 -m venv venv</code> and then{" "}
+                <code className="font-mono">venv/bin/pip install -r requirements.txt</code>
+              </>
+            )}
+            , then save again.
           </>
         )}
-        , then save again.
       </p>
 
       {error && <p className="mt-3 text-sm text-danger-400">{error}</p>}

@@ -1,4 +1,5 @@
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
@@ -532,7 +533,15 @@ async fn execute_deploy(
 
     // Choose atomic or standard deploy path
     let result = if config.atomic_deploy {
-        let agent_body = serde_json::json!({
+        let site_meta: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT runtime, php_preset FROM sites WHERE id = $1",
+        )
+        .bind(site_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        let mut agent_body = serde_json::json!({
             "domain": domain,
             "repo_url": config.repo_url,
             "branch": config.branch,
@@ -541,6 +550,11 @@ async fn execute_deploy(
             "key_path": config.deploy_key_path,
             "keep_releases": config.keep_releases,
         });
+        if let Some((ref rt, ref preset)) = site_meta
+            && (rt == "rust" || (rt == "php" && preset.as_deref() == Some("laravel")))
+        {
+            agent_body["shared_dirs"] = serde_json::json!(["storage", ".env"]);
+        }
         agent
             .post("/deploy/atomic", Some(agent_body))
             .await
@@ -842,4 +856,191 @@ pub async fn rollback_release(
     let _ = agent.post("/nginx/reload", None::<serde_json::Value>).await;
 
     Ok(Json(result))
+}
+
+#[derive(serde::Deserialize)]
+pub struct UploadReleaseQuery {
+    pub commit: Option<String>,
+    pub shared_dirs: Option<String>,
+    #[serde(default)]
+    pub migrate: bool,
+}
+
+/// POST /api/sites/{id}/deploy/upload — Stream a prebuilt `.tar.gz` release archive
+/// directly to the site's agent and activate it atomically.
+pub async fn upload_release(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(query): Query<UploadReleaseQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<DeployLog>, ApiError> {
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let active_incidents: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM managed_incidents \
+         WHERE status NOT IN ('resolved', 'postmortem') \
+         AND severity IN ('critical', 'major')",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or((0,));
+    if active_incidents.0 > 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Deploy blocked: active critical/major incident in progress. Resolve the incident first.",
+        ));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+
+    let (runtime, app_command, ssl_enabled): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT runtime, app_command, ssl_enabled FROM sites WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("upload release site lookup", e))?;
+
+    let keep_releases: i32 = sqlx::query_scalar(
+        "SELECT keep_releases FROM deploy_configs WHERE site_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(5)
+    .clamp(2, 20);
+
+    let mut qs = vec![
+        format!("runtime={}", urlencoding::encode(&runtime)),
+        format!("keep_releases={keep_releases}"),
+    ];
+    if let Some(c) = query.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("commit={}", urlencoding::encode(c)));
+    }
+    if let Some(cmd) = app_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("app_command={}", urlencoding::encode(cmd)));
+    }
+    if let Some(sd) = query.shared_dirs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("shared_dirs={}", urlencoding::encode(sd)));
+    }
+    if query.migrate {
+        qs.push("migrate=true".to_string());
+    }
+    let agent_path = format!("/deploy/upload/{domain}?{}", qs.join("&"));
+
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("application/gzip");
+
+    let result = agent
+        .post_stream(&agent_path, body, content_type, crate::services::agent::DB_RESTORE_TIMEOUT_SECS)
+        .await
+        .map_err(|e| agent_error("Release upload deploy", e))?;
+
+    let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    let output = result.get("output").and_then(|v| v.as_str()).unwrap_or("");
+    let commit_hash = result.get("commit_hash").and_then(|v| v.as_str());
+    let duration_ms = result.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
+    let status = if success { "success" } else { "failed" };
+
+    let log: DeployLog = sqlx::query_as(
+        "INSERT INTO deploy_logs (site_id, commit_hash, status, output, triggered_by, duration_ms) \
+         VALUES ($1, $2, $3, $4, 'upload', $5) RETURNING *",
+    )
+    .bind(id)
+    .bind(commit_hash)
+    .bind(status)
+    .bind(output)
+    .bind(duration_ms)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("upload release log", e))?;
+
+    sqlx::query(
+        "UPDATE deploy_configs SET last_deploy = NOW(), last_status = $1, updated_at = NOW() WHERE site_id = $2",
+    )
+    .bind(status)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .ok();
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "deploy.upload",
+        Some("deploy"),
+        Some(&domain),
+        commit_hash,
+        Some(status),
+        claims.key_id,
+    )
+    .await;
+
+    if success {
+        notifications::notify_panel(
+            &state.db,
+            Some(claims.sub),
+            &format!("Release deployed: {domain}"),
+            "Uploaded release archive activated successfully",
+            "info",
+            "deploy",
+            Some(&format!("/sites/{id}")),
+        )
+        .await;
+        // Non-blocking post-deploy health check.
+        let db = state.db.clone();
+        let check_domain = domain.clone();
+        let uid = claims.sub;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let check_url = if ssl_enabled {
+                format!("https://{check_domain}")
+            } else {
+                format!("http://{check_domain}")
+            };
+            if let Ok(client) = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(10))
+                .build()
+                && let Ok(resp) = client.get(&check_url).send().await
+            {
+                let code = resp.status().as_u16();
+                if code >= 500 {
+                    notifications::notify_panel(
+                        &db,
+                        Some(uid),
+                        &format!("Deploy warning: {check_domain} returning HTTP {code}"),
+                        "Uploaded release activated, but the site returned a 5xx response. Check app logs.",
+                        "warning",
+                        "deploy",
+                        Some(&format!("/sites/{id}")),
+                    )
+                    .await;
+                }
+            }
+        });
+    } else {
+        notifications::notify_panel(
+            &state.db,
+            Some(claims.sub),
+            &format!("Release deploy failed: {domain}"),
+            output,
+            "critical",
+            "deploy",
+            Some(&format!("/sites/{id}")),
+        )
+        .await;
+    }
+
+    Ok(Json(log))
 }

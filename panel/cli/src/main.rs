@@ -126,18 +126,46 @@ enum SitesCmd {
     Create {
         /// Domain name
         domain: String,
-        /// Runtime type: static, php, or proxy
+        /// Runtime type: static, php, proxy, node, python, or rust
         #[arg(long, default_value = "static")]
         runtime: String,
-        /// Proxy port (required for --runtime proxy)
+        /// Proxy port (required for proxy, node, python, or rust)
         #[arg(long)]
         proxy_port: Option<u16>,
+        /// Start command (required for node, python, or rust — e.g. './app serve')
+        #[arg(long)]
+        app_command: Option<String>,
         /// Enable SSL (auto-provision with Let's Encrypt)
         #[arg(long)]
         ssl: bool,
         /// Email for Let's Encrypt (required with --ssl)
         #[arg(long)]
         ssl_email: Option<String>,
+    },
+    /// Deploy a prebuilt .tar.gz release archive atomically
+    DeployRelease {
+        /// Domain name
+        domain: String,
+        /// Path to the .tar.gz release archive
+        archive: String,
+        /// Runtime type (default: rust)
+        #[arg(long, default_value = "rust")]
+        runtime: String,
+        /// Start command to verify binary in archive (e.g. './opentopeople serve')
+        #[arg(long)]
+        app_command: Option<String>,
+        /// Optional commit or version label
+        #[arg(long)]
+        commit: Option<String>,
+        /// Comma-separated persistent paths under shared/ (default: storage for rust)
+        #[arg(long)]
+        shared_dirs: Option<String>,
+        /// Run `./<binary> migrate --force` before activating the release
+        #[arg(long)]
+        migrate: bool,
+        /// Number of releases to retain (2-20)
+        #[arg(long, default_value_t = 5)]
+        keep_releases: u32,
     },
     /// Delete a site
     Delete {
@@ -413,9 +441,31 @@ async fn main() {
                 domain,
                 runtime,
                 proxy_port,
+                app_command,
                 ssl,
                 ssl_email,
-            }) => commands::sites::cmd_sites_create(&token, &domain, &runtime, proxy_port, ssl, ssl_email.as_deref()).await,
+            }) => commands::sites::cmd_sites_create(&token, &domain, &runtime, proxy_port, app_command.as_deref(), ssl, ssl_email.as_deref()).await,
+            Some(SitesCmd::DeployRelease {
+                domain,
+                archive,
+                runtime,
+                app_command,
+                commit,
+                shared_dirs,
+                migrate,
+                keep_releases,
+            }) => commands::sites::cmd_sites_deploy_release(
+                &token,
+                &domain,
+                &archive,
+                &runtime,
+                app_command.as_deref(),
+                commit.as_deref(),
+                shared_dirs.as_deref(),
+                migrate,
+                keep_releases,
+            )
+            .await,
             Some(SitesCmd::Delete { domain }) => commands::sites::cmd_sites_delete(&token, &domain).await,
             Some(SitesCmd::Info { domain }) => commands::sites::cmd_sites_info(&token, &domain).await,
         },

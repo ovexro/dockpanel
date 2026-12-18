@@ -129,6 +129,16 @@ export const api = {
       method: "PUT",
       body: body ? JSON.stringify(body) : undefined,
     }),
+  postBinary: <T = unknown>(
+    path: string,
+    body: Blob | File,
+    contentType = "application/gzip"
+  ) =>
+    request<T>(path, {
+      method: "POST",
+      body,
+      headers: { "Content-Type": contentType },
+    }),
   delete: <T = unknown>(path: string) =>
     request<T>(path, { method: "DELETE" }),
 };

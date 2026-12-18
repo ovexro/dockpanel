@@ -33,11 +33,17 @@ export const statusColors: Record<string, string> = {
 export const runtimeLabels: Record<string, string> = {
   static: "Static",
   php: "PHP",
+  node: "Node.js",
+  python: "Python",
+  rust: "Rust",
   proxy: "Reverse Proxy",
 };
 
 export const runtimeLabelsDetailed: Record<string, string> = {
   static: "Static (HTML/CSS/JS)",
   php: "PHP",
+  node: "Node.js",
+  python: "Python",
+  rust: "Rust (Native Binary)",
   proxy: "Reverse Proxy",
 };

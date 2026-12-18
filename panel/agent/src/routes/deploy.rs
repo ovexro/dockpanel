@@ -1,10 +1,14 @@
 use axum::{
-    extract::Path,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
+use tokio_stream::StreamExt;
 
 use super::{is_valid_domain, AppState};
 use crate::safe_cmd::site_command;
@@ -129,6 +133,21 @@ async fn run_deploy(
                     "stage": "script",
                 })));
             }
+        }
+    }
+
+    match crate::services::app_process::restart_app_service(&body.domain) {
+        Ok(true) => total_output.push_str("\n==> Restarted app service\n"),
+        Ok(false) => {}
+        Err(e) => {
+            total_output.push_str(&format!("\n==> Failed to restart app service: {e}\n"));
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "output": total_output,
+                "commit_hash": git_result.commit_hash,
+                "duration_ms": total_duration,
+                "stage": "restart",
+            })));
         }
     }
 
@@ -306,10 +325,159 @@ async fn laravel_migrate(
     }
 }
 
+#[derive(Deserialize)]
+pub struct UploadReleaseQuery {
+    pub commit: Option<String>,
+    pub keep_releases: Option<u32>,
+    pub runtime: Option<String>,
+    pub app_command: Option<String>,
+    /// Comma-separated relative paths persisted in `/var/www/{domain}/shared/`.
+    pub shared_dirs: Option<String>,
+    #[serde(default)]
+    pub migrate: bool,
+}
+
+/// RAII guard so a staged upload tarball is always removed on error or exit.
+struct TempArchive(PathBuf);
+
+impl Drop for TempArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// POST /deploy/upload/{domain} — Stream a prebuilt `.tar.gz` release archive
+/// and activate it atomically under `/var/www/{domain}/releases/{timestamp}`.
+async fn upload_release(
+    Path(domain): Path<String>,
+    Query(query): Query<UploadReleaseQuery>,
+    body: Body,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
+    }
+    if let Some(ref c) = query.commit {
+        if c.len() > 64
+            || !c
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | '@' | '+'))
+        {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid commit/version label"));
+        }
+    }
+    let runtime = query.runtime.as_deref().unwrap_or("rust");
+    if !matches!(runtime, "static" | "php" | "proxy" | "node" | "python" | "rust") {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid runtime"));
+    }
+    let keep = query.keep_releases.unwrap_or(5).clamp(2, 20);
+
+    let shared_owned: Vec<String> = match query.shared_dirs {
+        Some(ref raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => match runtime {
+            "rust" => vec!["storage".to_string()],
+            "php" => vec!["wp-content/uploads".to_string()],
+            _ => Vec::new(),
+        },
+    };
+    for s in &shared_owned {
+        if s.contains("..") || s.starts_with('/') {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Shared paths must not contain '..' or start with '/'",
+            ));
+        }
+    }
+    let shared_refs: Vec<&str> = shared_owned.iter().map(String::as_str).collect();
+
+    // Stage under `/var/lib/dockpanel/run` (inside the agent's ReadWritePaths).
+    let stage_dir = if cfg!(test) {
+        std::env::temp_dir().join("dockpanel-upload-stage")
+    } else {
+        PathBuf::from("/var/lib/dockpanel/run")
+    };
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot create upload staging dir: {e}")))?;
+    let archive_path = stage_dir.join(format!("release-{}-{}.tar.gz", domain, uuid::Uuid::new_v4()));
+    let _guard = TempArchive(archive_path.clone());
+
+    let mut file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(&archive_path)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Cannot create temp archive: {e}")))?
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut total_bytes: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk
+            .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("Upload stream error: {e}")))?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > deploy::MAX_RELEASE_ARCHIVE_BYTES {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "Release archive exceeds {} MiB limit",
+                    deploy::MAX_RELEASE_ARCHIVE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed writing archive: {e}")))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed flushing archive: {e}")))?;
+    drop(file);
+
+    if total_bytes == 0 {
+        return Err(err(StatusCode::BAD_REQUEST, "Uploaded release archive is empty"));
+    }
+
+    tracing::info!(
+        "Deploying uploaded release archive for {} ({} bytes, runtime={})",
+        domain,
+        total_bytes,
+        runtime
+    );
+
+    let result = deploy::deploy_release_archive(
+        &domain,
+        &archive_path,
+        query.commit.as_deref(),
+        keep,
+        &shared_refs,
+        query.app_command.as_deref(),
+        runtime,
+        query.migrate,
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+
+    Ok(Json(serde_json::json!({
+        "success": result.success,
+        "output": result.output,
+        "commit_hash": result.commit_hash,
+        "duration_ms": result.duration_ms,
+    })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/deploy/run", post(run_deploy))
         .route("/deploy/atomic", post(atomic_deploy))
+        .route(
+            "/deploy/upload/{domain}",
+            post(upload_release).layer(DefaultBodyLimit::disable()),
+        )
         .route("/deploy/releases/{domain}", get(list_releases))
         .route("/deploy/activate", post(activate_release))
         .route("/deploy/keygen", post(keygen))
