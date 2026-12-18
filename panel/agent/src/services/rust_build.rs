@@ -1,14 +1,16 @@
 //! Cargo executes repository code (including dependency build scripts). Treat the
 //! entire compiler tree as untrusted, before linking the site's shared data.
+mod egress;
 mod quota;
 
 use super::{command_filter::rust_binary_relpath, files::PinnedDir};
 use crate::safe_cmd::safe_command;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -67,6 +69,11 @@ impl Build {
             .map_err(|e| format!("Cannot prepare build output: {e}"))?;
         let log = output.0.join("cargo.log");
         let binary = output.0.join("binary");
+        let socket = output.0.join("registry.sock");
+        let listener = egress::listen(&socket).map_err(|e| format!("Registry socket: {e}"))?;
+        let host_net = fs::metadata("/proc/self/ns/net")
+            .map_err(|e| e.to_string())?
+            .ino();
         let mut cmd = safe_command("systemd-run");
         // PID 1 reserves this name atomically. Two sites of one owner cannot
         // multiply the allowance, even across concurrent agent processes.
@@ -82,7 +89,9 @@ impl Build {
                 "-pPrivateDevices=yes",
                 "-pProtectProc=invisible",
                 "-pProtectControlGroups=yes",
-                "-pPrivateTmp=yes",
+                "-pTemporaryFileSystem=/tmp:rw,size=512M,mode=1777",
+                "-pPrivateNetwork=yes",
+                "-pRestrictAddressFamilies=AF_INET AF_UNIX",
                 "-pRestrictNamespaces=yes",
                 "-pRestrictSUIDSGID=yes",
                 "-pProtectKernelTunables=yes",
@@ -98,6 +107,10 @@ impl Build {
                 "--working-directory=/run/src",
             ])
             .arg(format!("-pBindReadOnlyPaths={}:/run/src", source.display()))
+            .arg(format!(
+                "-pBindReadOnlyPaths={}:/run/registry.sock",
+                socket.display()
+            ))
             .arg(format!("-pStandardOutput=file:{}", binary.display()))
             .arg(format!("-pStandardError=file:{}", log.display()))
             .args([
@@ -114,12 +127,15 @@ impl Build {
             ])
             .arg(self.cpu_quota.to_string())
             .arg(&target)
+            .arg(host_net.to_string())
             .kill_on_drop(true);
         // The unit lifetime, not the client process, is the hard deadline.
-        let result = tokio::time::timeout(Duration::from_secs(1840), cmd.output())
-            .await
-            .map_err(|_| "Timed out waiting for Rust build unit")?
-            .map_err(|e| format!("Cannot start CPU-limited build: {e}"))?;
+        let result = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(1840), cmd.output()) => result,
+            _ = egress::serve(listener) => return Err("Registry proxy stopped".into()),
+        }
+        .map_err(|_| "Timed out waiting for Rust build unit")?
+        .map_err(|e| format!("Cannot start CPU-limited build: {e}"))?;
         if !result.status.success() {
             let reason = log_tail(&log)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&result.stderr).into_owned());
@@ -190,8 +206,8 @@ fn place_binary(binary: &Path, source: &Path, rel: &str) -> io::Result<()> {
 
 /// Invoked *inside* the transient unit. Refuse to launch any tenant code until
 /// the kernel reports the actual cgroup v2 ceiling, not just a successful D-Bus call.
-pub(crate) fn run(args: &[String]) -> Result<(), String> {
-    let [percent, target] = args else {
+pub(crate) async fn run(args: &[String]) -> Result<(), String> {
+    let [percent, target, host_net] = args else {
         return Err("Expected quota and target".into());
     };
     let cpu: u32 = percent.parse().map_err(|_| "Invalid CPU quota")?;
@@ -208,7 +224,23 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     if !quota::enforced(&value, cpu) {
         return Err("Rust build CPU limit was not enforced".into());
     }
-    let status = Command::new("/usr/bin/cargo")
+    let local_net = fs::metadata("/proc/self/ns/net")
+        .map_err(|e| e.to_string())?
+        .ino();
+    if host_net
+        .parse::<u64>()
+        .ok()
+        .is_none_or(|host| host == local_net)
+    {
+        return Err("Rust build network was not isolated".into());
+    }
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let proxy = listener.local_addr().map_err(|e| e.to_string())?;
+    let mut cargo = tokio::process::Command::new("/usr/bin/cargo");
+    cargo
+        .env("CARGO_HTTP_PROXY", format!("http://{proxy}"))
         .args([
             "build",
             "--locked",
@@ -222,10 +254,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         .arg(cpu.div_ceil(100).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .status()
-        .map_err(|e| {
-            format!("Cannot start system Cargo; install cargo, rustc and a linker: {e}")
-        })?;
+        .kill_on_drop(true);
+    let status = tokio::select! {
+        result = cargo.status() => result,
+        _ = egress::bridge(listener) => return Err("Cargo proxy stopped".into()),
+    }
+    .map_err(|e| format!("Cannot start system Cargo; install cargo, rustc and a linker: {e}"))?;
     if !status.success() {
         return Err(format!("Cargo exited with {status}"));
     }
