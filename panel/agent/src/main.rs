@@ -246,6 +246,7 @@ async fn main() {
         .merge(routes::diagnostics::router())
         .merge(routes::mail::router())
         .merge(routes::sftp::router())
+        .merge(routes::site_workers::router())
         .merge(routes::migration::router())
         .merge(routes::service_installer::router())
         .merge(routes::server_utils::router())

@@ -6,6 +6,7 @@ import { statusColors, runtimeLabelsDetailed as runtimeLabels } from "../constan
 import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequisite";
 import PhpVersionPicker from "../components/PhpVersionPicker";
 import SiteAppCard from "../components/SiteAppCard";
+import SiteWorkersCard from "../components/SiteWorkersCard";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -1359,6 +1360,10 @@ export default function SiteDetail() {
 
       {(site.runtime === "node" || site.runtime === "python" || site.runtime === "rust") && (
         <SiteAppCard key={site.id} site={site} onSaved={setSite} />
+      )}
+
+      {(site.runtime === "node" || site.runtime === "python" || site.runtime === "rust" || site.runtime === "php") && (
+        <SiteWorkersCard key={`workers-${site.id}`} site={site} />
       )}
 
       {/* Quick actions */}

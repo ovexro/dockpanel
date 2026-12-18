@@ -301,6 +301,122 @@ pub async fn cmd_sites_deploy_release(
     }
 }
 
+pub async fn cmd_sites_workers_list(token: &str, domain: &str, output: &str) -> Result<(), String> {
+    let resp = client::agent_get(&format!("/sites/{domain}/workers"), token).await?;
+    if output == "json" {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+        return Ok(());
+    }
+    let workers = resp["workers"].as_array().cloned().unwrap_or_default();
+    if workers.is_empty() {
+        println!("No background workers for {domain}.");
+        return Ok(());
+    }
+    println!("\x1b[1m{:<20} {:<12} {:<10} ID\x1b[0m", "NAME", "STATE", "PROCS");
+    for w in &workers {
+        let name = w["name"].as_str().unwrap_or("-");
+        let state = w["state"].as_str().unwrap_or("unknown");
+        let running = w["running_count"].as_u64().unwrap_or(0);
+        let total = w["total_count"].as_u64().unwrap_or(0);
+        let id = w["worker_id"].as_str().unwrap_or("-");
+        println!("{:<20} {:<12} {:<10} {}", name, state, format!("{running}/{total}"), id);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_sites_workers_set(
+    token: &str,
+    domain: &str,
+    name: &str,
+    command: &str,
+    runtime: &str,
+    numprocs: u32,
+    memory_mb: u32,
+    cpu_quota: u32,
+    stop_grace_secs: u32,
+    restart_on_deploy: bool,
+    enabled: bool,
+) -> Result<(), String> {
+    if !matches!(runtime, "rust" | "node" | "python" | "php") {
+        return Err("--runtime must be rust, node, python, or php".to_string());
+    }
+    let id = name.trim().to_ascii_lowercase();
+    let body = json!({
+        "name": id,
+        "command": command.trim(),
+        "runtime": runtime,
+        "numprocs": numprocs,
+        "memory_mb": memory_mb,
+        "cpu_quota": cpu_quota,
+        "stop_grace_secs": stop_grace_secs,
+        "restart_on_deploy": restart_on_deploy,
+        "enabled": enabled,
+        "start_now": enabled,
+    });
+    let resp = client::agent_put(&format!("/sites/{domain}/workers/{id}"), &body, token).await?;
+    let state = resp["status"]["state"].as_str().unwrap_or("ok");
+    println!("\x1b[32m✓\x1b[0m Worker {id} synced for {domain} (state: {state})");
+    Ok(())
+}
+
+pub async fn cmd_sites_workers_remove(token: &str, domain: &str, worker_id: &str) -> Result<(), String> {
+    client::agent_delete(&format!("/sites/{domain}/workers/{worker_id}"), token).await?;
+    println!("\x1b[32m✓\x1b[0m Worker {worker_id} removed from {domain}");
+    Ok(())
+}
+
+pub async fn cmd_sites_workers_action(
+    token: &str,
+    domain: &str,
+    action: &str,
+    worker_id: Option<&str>,
+) -> Result<(), String> {
+    let action = action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+        return Err("action must be start, stop, or restart".to_string());
+    }
+    if let Some(wid) = worker_id {
+        let resp = client::agent_post(
+            &format!("/sites/{domain}/workers/{wid}/action"),
+            &json!({ "action": action }),
+            token,
+        )
+        .await?;
+        let state = resp["status"]["state"].as_str().unwrap_or("ok");
+        println!("\x1b[32m✓\x1b[0m Worker {wid} {action}ed for {domain} (state: {state})");
+    } else if action == "restart" {
+        let resp = client::agent_post(&format!("/sites/{domain}/workers/restart-all"), &json!({}), token).await?;
+        let count = resp["restarted"].as_u64().unwrap_or(0);
+        println!("\x1b[32m✓\x1b[0m Restarted {count} worker process(es) for {domain}");
+    } else {
+        return Err("worker_id is required for start/stop (omit only for restart-all)".to_string());
+    }
+    Ok(())
+}
+
+pub async fn cmd_sites_workers_logs(
+    token: &str,
+    domain: &str,
+    worker_id: &str,
+    lines: u32,
+    instance: Option<u32>,
+) -> Result<(), String> {
+    let path = match instance {
+        Some(idx) => format!("/sites/{domain}/workers/{worker_id}/logs?lines={lines}&instance={idx}"),
+        None => format!("/sites/{domain}/workers/{worker_id}/logs?lines={lines}"),
+    };
+    let resp = client::agent_get(&path, token).await?;
+    if let Some(arr) = resp["lines"].as_array() {
+        for line in arr {
+            if let Some(s) = line.as_str() {
+                println!("{s}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::encode_query_component;

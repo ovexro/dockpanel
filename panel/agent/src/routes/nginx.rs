@@ -657,9 +657,12 @@ async fn delete_site(
         std::fs::remove_file(&log_path).ok();
     }
 
-    // App process service (Node.js/Python)
+    // App process service (Node.js/Python/Rust) and background workers
     if let Err(e) = services::app_process::remove_app_service(&domain) {
         tracing::warn!("Failed to remove app service for {domain}: {e}");
+    }
+    if let Err(e) = services::site_workers::remove_all_workers(&domain) {
+        tracing::warn!("Failed to remove background workers for {domain}: {e}");
     }
 
     // WordPress auto-update cron
@@ -1384,6 +1387,7 @@ async fn rename_site(
             // Read before the account moves: that kills every process of the account,
             // the app included, and a unit that looks stopped would stay stopped.
             let app_was_running = services::app_process::app_service_running(&old_domain);
+            let running_workers = services::site_workers::running_worker_units(&old_domain);
             if let Some(uid) = sftp_uid {
                 if let Err(e) = services::sftp_accounts::move_account(&old_domain, new_domain, uid).await {
                     tracing::error!("SFTP did not follow {old_domain} to {new_domain}: {e}");
@@ -1398,6 +1402,12 @@ async fn rename_site(
                 tracing::error!("App service did not follow {old_domain} to {new_domain}: {e}");
                 warnings.push(format!(
                     "The app process did not follow the new name ({e})."
+                ));
+            }
+            if let Err(e) = services::site_workers::rename_all_workers(&old_domain, new_domain, &running_workers) {
+                tracing::error!("Background workers did not follow {old_domain} to {new_domain}: {e}");
+                warnings.push(format!(
+                    "Background workers did not follow the new name ({e})."
                 ));
             }
             if let Err(e) = services::wordpress::rename_auto_update_line(&old_domain, new_domain).await {
@@ -2533,10 +2543,16 @@ async fn set_env(Path(domain): Path<String>, Json(body): Json<serde_json::Value>
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
-    // Restart the app service if it's a Node/Python site — if the unit at that
+    // Restart the app service if it's a Node/Python/Rust site — if the unit at that
     // name is in fact this site's. The name is not injective.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["restart", &svc]).output().await;
+    }
+    let (_, parked) = services::nginx::vhost_paths(&domain);
+    if !std::path::Path::new(&parked).exists() {
+        if let Err(e) = services::site_workers::restart_enabled_workers(&domain) {
+            tracing::warn!("Failed to restart workers for {domain} after .env update: {e}");
+        }
     }
 
     tracing::info!("Environment variables updated for {domain}");
@@ -2587,10 +2603,11 @@ async fn disable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Val
     std::fs::write(&conf_path, &disabled_conf)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Write disabled config: {e}")))?;
 
-    // Stop app process if it exists (node/python) — and is this site's.
+    // Stop app process and background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["stop", &svc]).output().await;
     }
+    let _ = services::site_workers::stop_all_workers(&domain);
 
     // Reload nginx
     services::nginx::reload().await
@@ -2630,9 +2647,12 @@ async fn enable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Valu
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Restore config: {e}")))?;
     std::fs::remove_file(&backup_path).ok();
 
-    // Restart app process if it exists (node/python) — and is this site's.
+    // Restart app process and enabled background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["restart", &svc]).output().await;
+    }
+    if let Err(e) = services::site_workers::start_enabled_workers(&domain) {
+        tracing::warn!("Failed to restart workers for {domain} on enable: {e}");
     }
 
     // Reload nginx

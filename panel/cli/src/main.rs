@@ -177,6 +177,80 @@ enum SitesCmd {
         /// Domain name
         domain: String,
     },
+    /// Manage per-site background workers
+    Workers {
+        #[command(subcommand)]
+        command: SiteWorkersCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteWorkersCmd {
+    /// List background workers for a site
+    List {
+        /// Domain name
+        domain: String,
+    },
+    /// Create or update a background worker systemd service
+    Set {
+        /// Domain name
+        domain: String,
+        /// Worker name / ID (e.g. queue, scheduler, reverb)
+        name: String,
+        /// Command to run (e.g. './opentopeople queue:work database --queue=default,webpush --sleep=3')
+        #[arg(long)]
+        command: String,
+        /// Worker runtime: rust, node, python, or php
+        #[arg(long, default_value = "rust")]
+        runtime: String,
+        /// Number of worker processes (1-8)
+        #[arg(long, default_value_t = 1)]
+        numprocs: u32,
+        /// Memory limit per process in MB (64-4096)
+        #[arg(long, default_value_t = 512)]
+        memory_mb: u32,
+        /// CPU quota per process in percent (10-400)
+        #[arg(long, default_value_t = 100)]
+        cpu_quota: u32,
+        /// Graceful stop timeout in seconds (5-300)
+        #[arg(long, default_value_t = 30)]
+        stop_grace_secs: u32,
+        /// Skip automatic restart on deploys and rollbacks
+        #[arg(long)]
+        no_restart_on_deploy: bool,
+        /// Create in disabled/stopped state
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a background worker
+    Remove {
+        /// Domain name
+        domain: String,
+        /// Worker ID / name
+        worker_id: String,
+    },
+    /// Start, stop, or restart a worker (or restart all workers when worker_id is omitted)
+    Action {
+        /// Domain name
+        domain: String,
+        /// Action: start, stop, or restart
+        action: String,
+        /// Worker ID / name (omit with 'restart' to restart all enabled workers)
+        worker_id: Option<String>,
+    },
+    /// Show journal logs for a worker
+    Logs {
+        /// Domain name
+        domain: String,
+        /// Worker ID / name
+        worker_id: String,
+        /// Number of log lines (1-500)
+        #[arg(long, short = 'n', default_value_t = 100)]
+        lines: u32,
+        /// Specific process index (0-based)
+        #[arg(long)]
+        instance: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -468,6 +542,63 @@ async fn main() {
             .await,
             Some(SitesCmd::Delete { domain }) => commands::sites::cmd_sites_delete(&token, &domain).await,
             Some(SitesCmd::Info { domain }) => commands::sites::cmd_sites_info(&token, &domain).await,
+            Some(SitesCmd::Workers { command }) => match command {
+                SiteWorkersCmd::List { domain } => {
+                    commands::sites::cmd_sites_workers_list(&token, &domain, &output).await
+                }
+                SiteWorkersCmd::Set {
+                    domain,
+                    name,
+                    command,
+                    runtime,
+                    numprocs,
+                    memory_mb,
+                    cpu_quota,
+                    stop_grace_secs,
+                    no_restart_on_deploy,
+                    disabled,
+                } => {
+                    commands::sites::cmd_sites_workers_set(
+                        &token,
+                        &domain,
+                        &name,
+                        &command,
+                        &runtime,
+                        numprocs,
+                        memory_mb,
+                        cpu_quota,
+                        stop_grace_secs,
+                        !no_restart_on_deploy,
+                        !disabled,
+                    )
+                    .await
+                }
+                SiteWorkersCmd::Remove { domain, worker_id } => {
+                    commands::sites::cmd_sites_workers_remove(&token, &domain, &worker_id).await
+                }
+                SiteWorkersCmd::Action {
+                    domain,
+                    action,
+                    worker_id,
+                } => {
+                    commands::sites::cmd_sites_workers_action(
+                        &token,
+                        &domain,
+                        &action,
+                        worker_id.as_deref(),
+                    )
+                    .await
+                }
+                SiteWorkersCmd::Logs {
+                    domain,
+                    worker_id,
+                    lines,
+                    instance,
+                } => {
+                    commands::sites::cmd_sites_workers_logs(&token, &domain, &worker_id, lines, instance)
+                        .await
+                }
+            },
         },
         Commands::Db { filter, command } => match command {
             None => commands::db::cmd_db_list(&token, &output, filter.as_deref()).await,

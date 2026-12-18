@@ -151,6 +151,21 @@ async fn run_deploy(
         }
     }
 
+    match crate::services::site_workers::restart_deploy_workers(&body.domain) {
+        Ok(0) => {}
+        Ok(n) => total_output.push_str(&format!("==> Restarted {n} worker process(es)\n")),
+        Err(e) => {
+            total_output.push_str(&format!("\n==> Failed to restart workers: {e}\n"));
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "output": total_output,
+                "commit_hash": git_result.commit_hash,
+                "duration_ms": total_duration,
+                "stage": "restart",
+            })));
+        }
+    }
+
     tracing::info!(
         "Deploy complete for {} (commit: {:?})",
         body.domain,

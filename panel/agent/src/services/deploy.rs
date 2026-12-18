@@ -1034,6 +1034,20 @@ pub async fn atomic_deploy(
         }
     }
 
+    match crate::services::site_workers::restart_deploy_workers(domain) {
+        Ok(0) => {}
+        Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash,
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
     output_buf.push_str("==> Zero-downtime deploy complete\n");
 
     Ok(DeployResult {
@@ -1582,6 +1596,20 @@ pub async fn deploy_release_archive(
         }
     }
 
+    match crate::services::site_workers::restart_deploy_workers(domain) {
+        Ok(0) => {}
+        Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash: commit_label.map(String::from),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
     output_buf.push_str("==> Release upload deploy complete\n");
     Ok(DeployResult {
         success: true,
@@ -1608,6 +1636,9 @@ pub fn activate_release(domain: &str, release_id: &str) -> Result<(), String> {
     swap_current(&site, &format!("{site_dir}/releases/{release_id}"), release_id)?;
     crate::services::app_process::restart_app_service(domain).map_err(|e| {
         format!("Release {release_id} activated, but failed to restart app service: {e}")
+    })?;
+    crate::services::site_workers::restart_deploy_workers(domain).map_err(|e| {
+        format!("Release {release_id} activated, but failed to restart workers: {e}")
     })?;
     Ok(())
 }

@@ -37,6 +37,7 @@ pub mod settings;
 pub mod stacks;
 pub mod staging;
 pub mod sites;
+pub mod site_workers;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1127,6 +1128,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/runtime", put(sites::switch_runtime))
         .route("/api/sites/{id}/app", get(sites::app_status).put(sites::update_app))
         .route("/api/sites/{id}/app/restart", post(sites::restart_app))
+        .route("/api/sites/{id}/workers", get(site_workers::list).post(site_workers::create))
+        .route("/api/sites/{id}/workers/restart-all", post(site_workers::restart_all))
+        .route("/api/sites/{id}/workers/{worker_id}", put(site_workers::update).delete(site_workers::remove))
+        .route("/api/sites/{id}/workers/{worker_id}/action", post(site_workers::action))
+        .route("/api/sites/{id}/workers/{worker_id}/logs", get(site_workers::logs))
         .route("/api/sites/{id}/limits", put(sites::update_limits))
         .route("/api/sites/{id}/bandwidth-usage", get(sites::bandwidth_usage))
         .route("/api/sites/{id}/domain", put(sites::rename_domain))
