@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 875 REST endpoints (562 backend + 313 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 876 REST endpoints (562 backend + 314 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -376,6 +376,12 @@ beside the per-domain tree; the panel keeps the alias and the metadata. Administ
 | DELETE | `/api/tls-certificates/{id}` | Remove it; 409 naming the stacks while any still uses it |
 
 ---
+
+## Native Rust site builds
+
+Read or replace the site deploy configuration with `GET` or `PUT /api/sites/{id}/deploy`. To opt in on an enabled Rust site, send `repo_url`, `branch`, `atomic_deploy: true` and `rust_build: true`. `rust_bin` is an optional Cargo target name, not a path. Omit scripts and root execution. Build CPU limits come from the site and its owner, never the request. Omitting `rust_build` on PUT turns it off.
+
+Use `POST /api/sites/{id}/deploy/trigger` to deploy the saved branch and `GET /api/sites/{id}/deploy/logs` to check the result. With `auto_deploy: true`, send a JSON push with `ref: "refs/heads/<branch>"` to `POST /api/webhooks/deploy/{site_id}/{secret}`. See [Native Rust sites](guides/git-deploy.md#native-rust-sites) for host requirements and limits.
 
 ## Git Deploy (16 endpoints)
 

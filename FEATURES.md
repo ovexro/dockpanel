@@ -15,7 +15,7 @@
 
 | Feature | Description | Backend | Agent | Frontend | DB Tables |
 |---------|-------------|---------|-------|----------|-----------|
-| **Sites** | Static, PHP (8.1–8.5), Node.js, Python and native Rust sites with nginx. Domain rename, auto-firewall for proxy ports, Laravel auto-migrations, prebuilt release uploads, systemd workers, app resource limits and per-path proxy rules. [Bare-metal hosting overview](docs/bare-metal-hosting.svg) | `routes/sites.rs`, `ssl.rs`, `files.rs`, `deploy.rs`, `site_workers.rs`, `site_proxy_routes.rs` | `nginx.rs`, `php.rs`, `ssl.rs`, `files.rs`, `cms.rs`, `app_process.rs`, `deploy.rs`, `site_workers.rs` | `Sites.tsx`, `SiteDetail.tsx`, `Files.tsx`, `Deploy.tsx`, `SiteAppCard.tsx`, `SiteWorkersCard.tsx`, `SiteProxyRoutesCard.tsx` | `sites`, `site_workers`, `site_proxy_routes` |
+| **Sites** | Static, PHP (8.1–8.5), Node.js, Python and native Rust sites with nginx. Domain rename, auto-firewall for proxy ports, Laravel auto-migrations, prebuilt release uploads, [CPU-limited Rust builds on push](docs/guides/git-deploy.md#native-rust-sites), systemd workers, app resource limits and per-path proxy rules. [Bare-metal hosting overview](docs/bare-metal-hosting.svg) | `routes/sites.rs`, `ssl.rs`, `files.rs`, `deploy.rs`, `site_workers.rs`, `site_proxy_routes.rs` | `nginx.rs`, `php.rs`, `ssl.rs`, `files.rs`, `cms.rs`, `app_process.rs`, `deploy.rs`, `site_workers.rs` | `Sites.tsx`, `SiteDetail.tsx`, `Files.tsx`, `Deploy.tsx`, `SiteAppCard.tsx`, `SiteWorkersCard.tsx`, `SiteProxyRoutesCard.tsx` | `sites`, `site_workers`, `site_proxy_routes` |
 | **Databases** | MySQL/PostgreSQL via Docker, native MySQL installation and registration, external database sources, SQL browser, schema viewer, password reset | `routes/databases.rs`, `external_db_servers.rs`, `system.rs` | `database.rs`, `external_db.rs`, `service_installer.rs` | `Databases.tsx`, `ExternalDbServers.tsx`, `Settings.tsx` | `databases`, `external_db_servers` |
 | **Backups** | Scheduled backups, S3/SFTP/B2/GCS remote storage, one-click restore | `routes/backups.rs`, `backup_schedules.rs`, `backup_destinations.rs` | `backups.rs`, `remote_backup.rs` | `Backups.tsx` | `backups`, `backup_schedules`, `backup_destinations` |
 | **Backup Orchestrator** | DB/volume/site backups, AES-256 encryption, restore verification, policies, health dashboard, auto-verifier, **fleet-wide unified view across all servers with server+kind filters**, **end-to-end restore drills (site/db/volume), Restore Confidence SLA card, chain-of-trust JSON+PDF report across site/db/volume backups with per-arch sha256-pinned typst (v2.8.2)** | `routes/backup_orchestrator.rs` | `database_backup.rs`, `volume_backup.rs`, `encryption.rs`, `backup_verify.rs`, `backup_drills.rs`, `chain_report.rs` | `BackupOrchestrator.tsx` | `backup_policies`, `database_backups`, `volume_backups`, `backup_verifications`, `backup_drills` |
@@ -243,10 +243,10 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 147 | derived | every commit |
-| HTTP routes | 875 (562 backend + 313 agent) | derived | every commit |
+| HTTP routes | 876 (562 backend + 314 agent) | derived | every commit |
 | Regression-pin assertions | 5493 (212 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 152 | derived | every commit |
+| DB migrations | 153 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of
