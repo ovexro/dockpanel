@@ -1002,6 +1002,18 @@ pub async fn install_waf(
     install_service_with_log(&state, agent, claims.sub, &claims.email, "WAF (ModSecurity)", "/services/install/waf", None).await
 }
 
+/// POST /api/services/upgrade/waf-rules — replace the installed OWASP rule set with the
+/// one this release carries (the agent stages it, has nginx parse it and rolls back if
+/// nginx refuses). Explicit on purpose: new rules can start blocking requests a site
+/// in prevention mode let through, so nothing swaps them behind the admin's back.
+pub async fn upgrade_waf_rules(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    ServerScope(_server_id, agent): ServerScope,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    install_service_with_log(&state, agent, claims.sub, &claims.email, "WAF rules (update)", "/services/upgrade/waf-rules", None).await
+}
+
 pub async fn install_cloudflared(
     State(state): State<AppState>,
     AdminUser(claims): AdminUser,

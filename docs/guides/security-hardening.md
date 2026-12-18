@@ -64,6 +64,18 @@ dockpanel security firewall allow 8080/tcp
 dockpanel security firewall deny 3306/tcp from 0.0.0.0/0
 ```
 
+## WAF rules (OWASP Core Rule Set)
+
+Turning the WAF on (Settings → Services → WAF) installs ModSecurity and the OWASP Core Rule Set. The card shows the installed rule version, for example `CRS 4.25.2`.
+
+Each DockPanel release carries one pinned rule version, from one minor line, so a rule update is a patch fix and not a different rule set. When the installed rules are older than that, the card says so and offers **Update rules**:
+
+1. The new rules are downloaded and checked against their SHA-256.
+2. They are swapped in and nginx has to parse and reload them.
+3. If nginx refuses, the old rules and the old site configs are put back and the error is shown.
+
+The update never runs on its own. A new rule set can block requests that a site in prevention mode allowed before, so check the WAF event log after updating. Rules from an older install in `/etc/modsecurity/crs` are not deleted: the site configs are pointed at `/etc/modsecurity/dockpanel-crs`, and the old folder stays as it was.
+
 ## Fail2Ban
 
 Fail2Ban monitors log files for repeated authentication failures and bans offending IPs.

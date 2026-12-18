@@ -1,0 +1,32 @@
+name: OWASP CRS pin
+
+# Nothing in this repository changes when upstream publishes a fix to the OWASP rules
+# the WAF installs, so no push-triggered job would ever notice. This one looks weekly.
+# It fails when a newer patch release of the pinned line exists; GitHub emails the
+# person who last touched the cron when a scheduled run fails.
+
+on:
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/check-crs-pin.sh'
+      - 'panel/agent/src/services/waf_rules.rs'
+      - '.github/workflows/crs-pin.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  crs-pin:
+    name: The pinned OWASP CRS is the newest patch of its line
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compare the pin with upstream
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/check-crs-pin.sh
