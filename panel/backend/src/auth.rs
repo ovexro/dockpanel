@@ -44,6 +44,30 @@ pub struct Claims {
     /// field existed still decode). See `log_activity`/`audit_log` call sites.
     #[serde(default)]
     pub key_id: Option<Uuid>,
+    /// Original administrator's user ID when this session was started via admin impersonation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impersonated_by: Option<Uuid>,
+    /// Original administrator's email for display in the impersonation banner and audit logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impersonator_email: Option<String>,
+}
+
+impl Claims {
+    /// True when this session was minted via admin impersonation.
+    pub fn is_impersonating(&self) -> bool {
+        self.impersonated_by.is_some()
+    }
+
+    /// Refuse credential/security mutations while an admin is impersonating another user.
+    pub fn forbid_while_impersonating(&self, action: &str) -> Result<(), ApiError> {
+        if self.is_impersonating() {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                &format!("Cannot {action} while impersonating another user"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// JWT extractor — reads token from Authorization header or `token` cookie.
@@ -224,6 +248,8 @@ async fn authenticate_api_key(state: &AppState, key: &str) -> Result<Claims, Api
         exp: now + 315_360_000, // ~10 years
         iat: now,
         jti: None,
+        impersonated_by: None,
+        impersonator_email: None,
     })
 }
 

@@ -432,7 +432,8 @@ pub async fn create(
     // Domain uniqueness — sites, git deploys AND Docker apps — was checked by
     // `domain_claim::ensure_claimable` above, before any of this work started.
 
-    // Check reseller quota before creating site
+    // Check per-user / hosting-package quota and reseller quota before creating site
+    crate::routes::users::check_user_quota(&state.db, claims.sub, "sites").await?;
     check_reseller_quota(&state.db, claims.sub, "sites").await?;
 
     // Check reseller server isolation: user under a reseller can only use allocated servers

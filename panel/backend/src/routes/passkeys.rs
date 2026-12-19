@@ -363,6 +363,7 @@ pub async fn register_begin(
     AuthUser(claims): AuthUser,
     body: Option<Json<EnrolmentProof>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("register passkeys")?;
     purge_expired(&state.passkey_challenges);
 
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
@@ -475,6 +476,7 @@ pub async fn register_complete(
     AuthUser(claims): AuthUser,
     Json(body): Json<RegisterCompleteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("register passkeys")?;
     purge_expired(&state.passkey_challenges);
 
     let rp_id = get_rp_id_from_headers(&headers, &state)?;
@@ -980,6 +982,7 @@ pub async fn auth_complete(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    super::auth::record_last_login(&state.db, user.id, &ip).await;
 
     // Audit log
     crate::services::activity::log_activity(
@@ -1040,6 +1043,7 @@ pub async fn delete_passkey(
     AuthUser(claims): AuthUser,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("delete passkeys")?;
     let result = sqlx::query("DELETE FROM passkeys WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(claims.sub)
@@ -1072,6 +1076,7 @@ pub async fn rename_passkey(
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("rename passkeys")?;
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
     if name.is_empty() || name.len() > 255 {
         return Err(err(StatusCode::BAD_REQUEST, "Name must be 1-255 characters"));

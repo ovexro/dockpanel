@@ -32,7 +32,7 @@ use crate::services::{activity, email, notifications, security_hardening};
 use crate::AppState;
 
 /// Generate a secure random token and its SHA-256 hash.
-fn generate_token() -> (String, String) {
+pub fn generate_token() -> (String, String) {
     let token = uuid::Uuid::new_v4().to_string().replace('-', "");
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -176,16 +176,27 @@ pub async fn login(
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Rate limit: max 5 attempts per 15 minutes
+    let email_lower = body.email.trim().to_lowercase();
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    // 1. Per-(account, IP) persistent lockout check (5 failed attempts / 15 min).
+    //    Scoping by (email, IP) prevents one user's bad password behind Cloudflare
+    //    or shared NAT from locking out other users sharing the same egress IP.
+    check_account_lockout(&state.db, &email_lower, &ip).await?;
+
+    // 2. Secondary IP-wide credential-stuffing guard (25 attempts across any accounts / 15 min).
     {
         let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let entry = attempts.entry(ip.clone()).or_default();
         entry.retain(|t| now.duration_since(*t).as_secs() < 900);
-        if entry.len() >= 5 {
+        if entry.len() >= IP_SPRAY_LIMIT {
             return Err(err(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Too many login attempts. Try again in 15 minutes.",
+                "Too many login attempts from this IP. Try again in 15 minutes.",
             ));
         }
     }
@@ -193,8 +204,8 @@ pub async fn login(
     // GAP 68: IP whitelist check — block login from non-whitelisted IPs
     enforce_panel_ip_allowlist(&state.db, &headers).await?;
 
-    let user_opt: Option<User> = sqlx::query_as("SELECT * FROM users WHERE email = $1")
-        .bind(&body.email)
+    let user_opt: Option<User> = sqlx::query_as("SELECT * FROM users WHERE LOWER(email) = $1")
+        .bind(&email_lower)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| internal_error("login", e))?;
@@ -234,6 +245,14 @@ pub async fn login(
 
             if !verified {
                 record_login_attempt(&state.login_attempts, &ip);
+                let just_locked = record_failed_login_attempt(
+                    &state.db,
+                    &email_lower,
+                    &ip,
+                    Some(u.id),
+                    user_agent.as_deref(),
+                )
+                .await;
                 // Log failed login attempt (never log password)
                 activity::log_activity(
                     &state.db, u.id, &u.email, "auth.login_failed",
@@ -243,6 +262,20 @@ pub async fn login(
                     &state.db, "auth.login_failed", Some(&u.email), Some(&ip),
                     None, None, None, None, "warning", None,
                 ).await;
+                if just_locked {
+                    activity::log_activity(
+                        &state.db, u.id, &u.email, "auth.account_locked",
+                        Some("user"), Some(&u.email),
+                        Some(&format!("Locked for 15 minutes after {LOGIN_LOCKOUT_THRESHOLD} failed logins from {ip}")),
+                        Some(&ip), None,
+                    ).await;
+                    crate::services::security_hardening::audit_log(
+                        &state.db, "auth.account_locked", Some(&u.email), Some(&ip),
+                        Some("user"), Some(&u.email),
+                        Some(&format!("Locked for 15 minutes after {LOGIN_LOCKOUT_THRESHOLD} failed logins")),
+                        None, "warning", None,
+                    ).await;
+                }
                 return Err(err(StatusCode::UNAUTHORIZED, "Invalid credentials"));
             }
             u
@@ -252,18 +285,15 @@ pub async fn login(
             let parsed = PasswordHash::new(dummy_hash).unwrap();
             let _ = Argon2::default().verify_password(body.password.as_bytes(), &parsed);
             record_login_attempt(&state.login_attempts, &ip);
+            let _ = record_failed_login_attempt(
+                &state.db,
+                &email_lower,
+                &ip,
+                None,
+                user_agent.as_deref(),
+            )
+            .await;
             // Log failed login with email only (no user ID available).
-            //
-            // This is the branch that matters for detection and it is the one that
-            // was never recorded. It used to pass the nil uuid, which
-            // `fk_activity_logs_user` rejects, so the insert failed and the warning
-            // was swallowed — for every release this endpoint has existed. The
-            // wrong-password-for-a-real-account branch above names a real user and
-            // therefore landed, so the panel recorded the one failure mode that is
-            // NOT enumeration and dropped the one that is: credential stuffing and
-            // username probing are, by definition, attempts against emails that do
-            // not exist. `GET /api/security/login-audit` could not show them
-            // because there was nothing to show.
             activity::log_activity_system(
                 &state.db, &body.email, "auth.login_failed",
                 None, None, Some("unknown_user"), Some(&ip), None,
@@ -276,7 +306,8 @@ pub async fn login(
         }
     };
 
-    // Success — clear rate limit for this IP
+    // Success — clear per-(account, IP) lockout and IP spray counter
+    clear_account_lockout(&state.db, &email_lower, &ip).await;
     {
         let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
         attempts.remove(&ip);
@@ -347,11 +378,7 @@ pub async fn login(
 
     let (_token, cookie, jti) = issue_session(&state, &user, &headers)?;
 
-    // Record session
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    // Record session and last login metadata
     let _ = sqlx::query(
         "INSERT INTO user_sessions (user_id, jti, ip_address, user_agent) VALUES ($1, $2, $3, $4)"
     )
@@ -361,6 +388,7 @@ pub async fn login(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    record_last_login(&state.db, user.id, &ip).await;
 
     // Feature 1: Geo-IP alert on login from new/suspicious IP
     // Feature 7: Write to immutable audit log
@@ -535,6 +563,110 @@ pub async fn enforce_panel_ip_allowlist(
     Ok(())
 }
 
+pub const LOGIN_LOCKOUT_THRESHOLD: i32 = 5;
+const IP_SPRAY_LIMIT: usize = 25;
+
+/// Format remaining lockout seconds into a clear human-readable message.
+pub fn format_lockout_remaining(remaining_secs: i64) -> String {
+    let secs = remaining_secs.max(1);
+    let mins = (secs + 59) / 60;
+    if mins <= 1 {
+        "less than 1 minute".to_string()
+    } else {
+        format!("{mins} minutes")
+    }
+}
+
+async fn check_account_lockout(
+    db: &sqlx::PgPool,
+    email_lower: &str,
+    ip: &str,
+) -> Result<(), ApiError> {
+    let locked_until: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
+        "SELECT locked_until FROM login_lockouts \
+         WHERE LOWER(email) = $1 AND ip_address = $2 AND locked_until > NOW()",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+
+    if let Some((until,)) = locked_until {
+        let remaining = (until - chrono::Utc::now()).num_seconds();
+        let wait = format_lockout_remaining(remaining);
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("Account temporarily locked due to too many failed login attempts. Try again in {wait}."),
+        ));
+    }
+    Ok(())
+}
+
+/// Record a failed login attempt for `(email, ip)`. Returns `true` if this attempt
+/// crossed the lockout threshold and locked the pair.
+async fn record_failed_login_attempt(
+    db: &sqlx::PgPool,
+    email_lower: &str,
+    ip: &str,
+    user_id: Option<uuid::Uuid>,
+    user_agent: Option<&str>,
+) -> bool {
+    let row: Option<(i32, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "INSERT INTO login_lockouts (email, ip_address, user_id, attempt_count, first_attempt_at, last_attempt_at, locked_until, last_user_agent) \
+         VALUES ($1, $2, $3, 1, NOW(), NOW(), NULL, $4) \
+         ON CONFLICT (email, ip_address) DO UPDATE SET \
+           user_id = COALESCE(EXCLUDED.user_id, login_lockouts.user_id), \
+           attempt_count = CASE \
+             WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN 1 \
+             ELSE login_lockouts.attempt_count + 1 \
+           END, \
+           first_attempt_at = CASE \
+             WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN NOW() \
+             ELSE login_lockouts.first_attempt_at \
+           END, \
+           last_attempt_at = NOW(), \
+           locked_until = CASE \
+             WHEN (CASE WHEN login_lockouts.last_attempt_at < NOW() - INTERVAL '15 minutes' THEN 1 ELSE login_lockouts.attempt_count + 1 END) >= $5 \
+               THEN NOW() + INTERVAL '15 minutes' \
+             ELSE NULL \
+           END, \
+           last_user_agent = COALESCE(EXCLUDED.last_user_agent, login_lockouts.last_user_agent) \
+         RETURNING attempt_count, locked_until",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .bind(user_id)
+    .bind(user_agent)
+    .bind(LOGIN_LOCKOUT_THRESHOLD)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+
+    matches!(row, Some((count, Some(_))) if count == LOGIN_LOCKOUT_THRESHOLD)
+}
+
+async fn clear_account_lockout(db: &sqlx::PgPool, email_lower: &str, ip: &str) {
+    let _ = sqlx::query(
+        "DELETE FROM login_lockouts WHERE LOWER(email) = $1 AND ip_address = $2",
+    )
+    .bind(email_lower)
+    .bind(ip)
+    .execute(db)
+    .await;
+}
+
+/// Record the user's latest successful login timestamp and client IP.
+pub async fn record_last_login(db: &sqlx::PgPool, user_id: uuid::Uuid, ip: &str) {
+    let _ = sqlx::query(
+        "UPDATE users SET last_login_at = NOW(), last_login_ip = $1 WHERE id = $2",
+    )
+    .bind(ip)
+    .bind(user_id)
+    .execute(db)
+    .await;
+}
+
 /// Public version for use by passkey auth (same logic).
 pub fn issue_session_pub(
     state: &AppState,
@@ -551,6 +683,8 @@ pub fn issue_session_pub(
         exp: (now + chrono::Duration::hours(2)).timestamp() as usize,
         jti: Some(jti.clone()),
         key_id: None,
+        impersonated_by: None,
+        impersonator_email: None,
     };
 
     let token = encode(
@@ -565,6 +699,43 @@ pub fn issue_session_pub(
         "token={token}; Path=/; HttpOnly{secure_flag}; SameSite=Lax; Max-Age=7200"
     );
     Ok((token, cookie, jti))
+}
+
+/// Issue a time-limited (30 minute) impersonation session JWT + cookie.
+pub fn issue_impersonation_session(
+    state: &AppState,
+    target: &User,
+    admin_id: uuid::Uuid,
+    admin_email: &str,
+    headers: &HeaderMap,
+) -> Result<(String, String, String, chrono::DateTime<chrono::Utc>), ApiError> {
+    let now = chrono::Utc::now();
+    let expires_at = now + chrono::Duration::minutes(30);
+    let jti = uuid::Uuid::new_v4().to_string();
+    let claims = Claims {
+        sub: target.id,
+        email: target.email.clone(),
+        role: target.role.clone(),
+        iat: now.timestamp() as usize,
+        exp: expires_at.timestamp() as usize,
+        jti: Some(jti.clone()),
+        key_id: None,
+        impersonated_by: Some(admin_id),
+        impersonator_email: Some(admin_email.to_string()),
+    };
+
+    let token = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+    )
+    .map_err(|e| internal_error("impersonate", e))?;
+
+    let secure_flag = cookie_secure_flag(headers);
+    let cookie = format!(
+        "token={token}; Path=/; HttpOnly{secure_flag}; SameSite=Lax; Max-Age=1800"
+    );
+    Ok((token, cookie, jti, expires_at))
 }
 
 fn record_login_attempt(
@@ -668,7 +839,143 @@ pub async fn me(AuthUser(claims): AuthUser) -> Json<serde_json::Value> {
         "id": claims.sub,
         "email": claims.email,
         "role": claims.role,
+        "impersonating": claims.is_impersonating(),
+        "impersonated_by": claims.impersonated_by,
+        "impersonator_email": claims.impersonator_email,
     }))
+}
+
+/// POST /api/auth/stop-impersonating — End an active impersonation session and
+/// restore the originating administrator's session.
+pub async fn stop_impersonating(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<serde_json::Value>), ApiError> {
+    let admin_id = claims.impersonated_by.ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "Current session is not impersonating another user")
+    })?;
+    let imp_jti = claims.jti.as_deref().ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "Impersonation session token is missing JTI")
+    })?;
+
+    // Verify server-side impersonation record still exists and has not expired.
+    let rec: Option<(uuid::Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT admin_user_id, admin_jti FROM impersonation_sessions \
+         WHERE jti = $1 AND admin_user_id = $2 AND target_user_id = $3 AND expires_at > NOW()",
+    )
+    .bind(imp_jti)
+    .bind(admin_id)
+    .bind(claims.sub)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("stop impersonating lookup", e))?;
+
+    let (_stored_admin_id, admin_jti) = rec.ok_or_else(|| {
+        err(StatusCode::UNAUTHORIZED, "Impersonation session has expired or was revoked")
+    })?;
+
+    // If the originating admin's session was revoked in the meantime, refuse restoration.
+    if let Some(ref orig_jti) = admin_jti {
+        let blacklisted = state.token_blacklist.read().await.contains(orig_jti);
+        if blacklisted {
+            return Err(err(
+                StatusCode::UNAUTHORIZED,
+                "Original administrator session was revoked. Please sign in again.",
+            ));
+        }
+    }
+
+    // Verify the originating user is still an active administrator.
+    let admin_user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(admin_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("stop impersonating admin", e))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Originating admin account no longer exists"))?;
+
+    if admin_user.role != "admin" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Originating account is no longer an administrator",
+        ));
+    }
+
+    // Blacklist the impersonation JWT and delete its session record.
+    {
+        let mut blacklist = state.token_blacklist.write().await;
+        blacklist.insert(imp_jti.to_string());
+    }
+    let _ = sqlx::query(
+        "INSERT INTO token_blacklist (jti, expires_at) VALUES ($1, NOW() + INTERVAL '1 hour') ON CONFLICT DO NOTHING",
+    )
+    .bind(imp_jti)
+    .execute(&state.db)
+    .await;
+    let _ = sqlx::query("DELETE FROM impersonation_sessions WHERE jti = $1")
+        .bind(imp_jti)
+        .execute(&state.db)
+        .await;
+    let _ = sqlx::query("DELETE FROM user_sessions WHERE jti = $1")
+        .bind(imp_jti)
+        .execute(&state.db)
+        .await;
+
+    // Mint a fresh admin session.
+    let (_token, cookie, jti) = issue_session_pub(&state, &admin_user, &headers)?;
+    let ip = crate::routes::client_ip(&headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let _ = sqlx::query(
+        "INSERT INTO user_sessions (user_id, jti, ip_address, user_agent) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(admin_user.id)
+    .bind(&jti)
+    .bind(&ip)
+    .bind(&ua)
+    .execute(&state.db)
+    .await;
+
+    activity::log_activity(
+        &state.db,
+        admin_user.id,
+        &admin_user.email,
+        "user.impersonate_end",
+        Some("user"),
+        Some(&claims.email),
+        None,
+        ip.as_deref(),
+        None,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db,
+        "user.impersonate_end",
+        Some(&admin_user.email),
+        ip.as_deref(),
+        Some("user"),
+        Some(&claims.email),
+        None,
+        None,
+        "info",
+        None,
+    )
+    .await;
+
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({
+            "user": {
+                "id": admin_user.id,
+                "email": admin_user.email,
+                "role": admin_user.role,
+                "impersonating": false,
+            }
+        })),
+    ))
 }
 
 // ─── SaaS Registration & Password Reset ────────────────────────────────────
@@ -1383,6 +1690,7 @@ pub async fn twofa_setup(
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("configure 2FA")?;
     // Check if already enabled
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
@@ -1449,6 +1757,7 @@ pub async fn twofa_enable(
     headers: HeaderMap,
     Json(body): Json<TwoFaVerifyRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("enable 2FA")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1623,6 +1932,7 @@ pub async fn twofa_verify(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    record_last_login(&state.db, user.id, &ip).await;
 
     Ok((
         StatusCode::OK,
@@ -1736,6 +2046,7 @@ pub async fn twofa_disable(
     headers: HeaderMap,
     Json(body): Json<TwoFaDisableRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("disable 2FA")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1834,6 +2145,7 @@ pub async fn twofa_regenerate_recovery_codes(
     headers: HeaderMap,
     Json(body): Json<TwoFaRegenerateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("regenerate 2FA recovery codes")?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -1963,6 +2275,7 @@ pub async fn change_password(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("change password")?;
     let current = body.get("current_password").and_then(|v| v.as_str())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Current password required"))?;
     let new_pass = body.get("new_password").and_then(|v| v.as_str())
@@ -2131,6 +2444,7 @@ pub async fn revoke_session(
     AuthUser(claims): AuthUser,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    claims.forbid_while_impersonating("revoke user sessions")?;
     // Get the JTI for this session (must belong to the current user)
     let session: Option<(String,)> = sqlx::query_as(
         "SELECT jti FROM user_sessions WHERE id = $1 AND user_id = $2",

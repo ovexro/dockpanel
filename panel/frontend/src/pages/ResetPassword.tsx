@@ -7,6 +7,7 @@ export default function ResetPassword() {
   const { user, loading } = useAuth();
   const [params] = useSearchParams();
   const token = useMemo(() => params.get("token") || "", []);
+  const isInvite = useMemo(() => params.get("invite") === "1", []);
   const [password, setPassword] = useState("");
 
   // Prevent token from leaking via Referer header and clear it from URL
@@ -75,13 +76,15 @@ export default function ResetPassword() {
       <div className="w-full max-w-sm">
         <div className="text-center mb-8">
           <h1 className="text-base font-bold text-rust-500 uppercase font-mono tracking-widest">DockPanel</h1>
-          <p className="text-dark-200 text-sm mt-1">Enter your new password below</p>
+          <p className="text-dark-200 text-sm mt-1">
+            {isInvite ? "Set your password to activate your account" : "Enter your new password below"}
+          </p>
         </div>
 
         {success ? (
           <div className="bg-dark-800 rounded-lg border border-dark-600 p-6 space-y-4">
             <div className="bg-rust-500/10 text-rust-400 text-sm px-4 py-3 rounded-lg border border-rust-500/20">
-              Password reset successfully!
+              {isInvite ? "Password set successfully! You can now sign in." : "Password reset successfully!"}
             </div>
             <Link
               to="/login"
