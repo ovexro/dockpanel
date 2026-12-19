@@ -877,6 +877,267 @@ pub fn valid_panel_ip_entry(entry: &str) -> bool {
     }
 }
 
+/// Official Cloudflare IPv4 proxy ranges (https://www.cloudflare.com/ips-v4).
+pub const CLOUDFLARE_IPV4_CIDRS: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+];
+
+/// Official Cloudflare IPv6 proxy ranges (https://www.cloudflare.com/ips-v6).
+pub const CLOUDFLARE_IPV6_CIDRS: &[&str] = &[
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+/// Allowlisted HTTP headers that nginx `real_ip_header` and the panel's trusted-proxy
+/// middleware may read for the real client IP.
+pub const ALLOWED_REAL_IP_HEADERS: &[&str] = &[
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "X-Forwarded-For",
+    "X-Real-IP",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustedProxyMode {
+    #[default]
+    Off,
+    Cloudflare,
+    CloudflareTunnel,
+    Custom,
+}
+
+impl TrustedProxyMode {
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cloudflare" => Self::Cloudflare,
+            "cloudflare_tunnel" => Self::CloudflareTunnel,
+            "custom" => Self::Custom,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Cloudflare => "cloudflare",
+            Self::CloudflareTunnel => "cloudflare_tunnel",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+pub fn valid_trusted_proxy_mode(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "off" | "cloudflare" | "cloudflare_tunnel" | "custom"
+    )
+}
+
+pub fn normalize_trusted_proxy_header(value: &str) -> Option<&'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Some("X-Forwarded-For");
+    }
+    ALLOWED_REAL_IP_HEADERS
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+}
+
+/// Operator-configured trusted reverse-proxy policy used both by the API's
+/// real-IP middleware and when pushing `/etc/nginx/conf.d/01-dockpanel-realip.conf`
+/// to agents. Defaults to `Off` so direct installs never trust forwarded headers.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxyConfig {
+    pub mode: TrustedProxyMode,
+    pub extra_cidrs: Vec<String>,
+    pub custom_header: String,
+}
+
+impl TrustedProxyConfig {
+    pub fn from_settings_map(map: &std::collections::HashMap<String, String>) -> Self {
+        let mode = map
+            .get("trusted_proxy_mode")
+            .map(|s| TrustedProxyMode::from_setting(s))
+            .unwrap_or(TrustedProxyMode::Off);
+        let extra_cidrs = map
+            .get("trusted_proxy_ips")
+            .map(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty() && valid_panel_ip_entry(e))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let custom_header = map
+            .get("trusted_proxy_header")
+            .and_then(|h| normalize_trusted_proxy_header(h))
+            .unwrap_or("X-Forwarded-For")
+            .to_string();
+        Self {
+            mode,
+            extra_cidrs,
+            custom_header,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.mode != TrustedProxyMode::Off && !self.effective_trusted_cidrs().is_empty()
+    }
+
+    pub fn effective_header(&self) -> &'static str {
+        match self.mode {
+            TrustedProxyMode::Cloudflare | TrustedProxyMode::CloudflareTunnel => "CF-Connecting-IP",
+            TrustedProxyMode::Custom => {
+                normalize_trusted_proxy_header(&self.custom_header).unwrap_or("X-Forwarded-For")
+            }
+            TrustedProxyMode::Off => "X-Real-IP",
+        }
+    }
+
+    pub fn effective_trusted_cidrs(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |cidr: &str| {
+            if !out.iter().any(|existing| existing == cidr) {
+                out.push(cidr.to_string());
+            }
+        };
+        match self.mode {
+            TrustedProxyMode::Off => return out,
+            TrustedProxyMode::Cloudflare => {
+                for c in CLOUDFLARE_IPV4_CIDRS {
+                    push_unique(c);
+                }
+                for c in CLOUDFLARE_IPV6_CIDRS {
+                    push_unique(c);
+                }
+            }
+            TrustedProxyMode::CloudflareTunnel => {
+                for c in CLOUDFLARE_IPV4_CIDRS {
+                    push_unique(c);
+                }
+                for c in CLOUDFLARE_IPV6_CIDRS {
+                    push_unique(c);
+                }
+                push_unique("127.0.0.1");
+                push_unique("::1");
+            }
+            TrustedProxyMode::Custom => {}
+        }
+        for c in &self.extra_cidrs {
+            if valid_panel_ip_entry(c) {
+                push_unique(c.trim());
+            }
+        }
+        out
+    }
+
+    pub fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
+        self.effective_trusted_cidrs()
+            .iter()
+            .any(|cidr| ip_entry_covers(cidr, ip))
+    }
+
+    /// Resolve the real client IP for an incoming request.
+    ///
+    /// Only honours the configured forwarded header when the immediate hop
+    /// (`X-Real-IP` set by nginx, or TCP `peer_ip` if absent) belongs to
+    /// `effective_trusted_cidrs()`. Direct connections from untrusted IPs cannot
+    /// spoof `CF-Connecting-IP` or `X-Forwarded-For`.
+    ///
+    /// For `X-Forwarded-For`, walks right-to-left skipping trusted proxy hops so
+    /// a client-prepended leftmost entry cannot spoof the address.
+    pub fn resolve_client_ip(
+        &self,
+        headers: &axum::http::HeaderMap,
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Option<std::net::IpAddr> {
+        let hop = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+            .or(peer_ip);
+
+        if !self.is_enabled() {
+            return hop;
+        }
+
+        let hop_ip = hop?;
+
+        if !self.is_trusted_proxy(hop_ip) {
+            return Some(hop_ip);
+        }
+
+        let header_name = self.effective_header().to_ascii_lowercase();
+        let Some(raw) = headers.get(header_name.as_str()).and_then(|v| v.to_str().ok()) else {
+            return Some(hop_ip);
+        };
+
+        if header_name == "x-forwarded-for" {
+            let parsed: Vec<std::net::IpAddr> = raw
+                .split(',')
+                .filter_map(|part| part.trim().parse::<std::net::IpAddr>().ok())
+                .collect();
+            if let Some(client) = parsed.iter().rev().copied().find(|ip| !self.is_trusted_proxy(*ip)) {
+                return Some(client);
+            }
+            return parsed.first().copied().or(Some(hop_ip));
+        }
+
+        raw.trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or(Some(hop_ip))
+    }
+}
+
+/// Axum middleware that resolves the real visitor IP from trusted reverse proxies
+/// (e.g. Cloudflare Proxy, `cloudflared` tunnel, or an operator-configured proxy)
+/// and normalizes `X-Real-IP` once per request so every downstream handler
+/// (auth lockouts, IP allowlist, session recording, audit logs) sees the same
+/// verified address. No-op when `trusted_proxy_mode` is `off` or the immediate
+/// hop is not in the trusted proxy list.
+pub async fn apply_trusted_proxy_real_ip(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let cfg = state.trusted_proxy.read().await.clone();
+    if cfg.is_enabled() {
+        let peer_ip = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        if let Some(resolved) = cfg.resolve_client_ip(req.headers(), peer_ip)
+            && let Ok(val) = axum::http::HeaderValue::from_str(&resolved.to_string())
+        {
+            req.headers_mut()
+                .insert(axum::http::HeaderName::from_static("x-real-ip"), val);
+        }
+    }
+    next.run(req).await
+}
+
 /// True if a redirect target `host` is internal: a literal internal IP, `localhost`,
 /// OR a hostname that resolves (blocking) to any internal IP. For use inside a reqwest
 /// redirect-policy closure, which is synchronous and cannot `.await` — so this resolves
@@ -2371,5 +2632,114 @@ mod event_stream_tests {
     #[tokio::test]
     async fn an_ordinary_response_is_left_alone() {
         assert_eq!(header_of("/json").await, None);
+    }
+}
+
+#[cfg(test)]
+mod trusted_proxy_tests {
+    use super::{normalize_trusted_proxy_header, valid_trusted_proxy_mode, TrustedProxyConfig, TrustedProxyMode};
+    use axum::http::HeaderMap;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+
+    fn cfg(mode: &str, ips: &str, header: &str) -> TrustedProxyConfig {
+        let mut m = HashMap::new();
+        m.insert("trusted_proxy_mode".into(), mode.into());
+        m.insert("trusted_proxy_ips".into(), ips.into());
+        m.insert("trusted_proxy_header".into(), header.into());
+        TrustedProxyConfig::from_settings_map(&m)
+    }
+
+    #[test]
+    fn off_mode_never_trusts_forwarded_headers() {
+        let c = cfg("off", "127.0.0.1", "CF-Connecting-IP");
+        assert!(!c.is_enabled());
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+        h.insert("cf-connecting-ip", "198.51.100.42".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("127.0.0.1".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn cloudflare_mode_honours_cf_ip_only_from_cf_edges() {
+        let c = cfg("cloudflare", "", "");
+        assert_eq!(c.mode, TrustedProxyMode::Cloudflare);
+        assert!(c.is_enabled());
+
+        // Legitimate Cloudflare IPv4 edge
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "172.68.215.39".parse().unwrap());
+        h.insert("cf-connecting-ip", "198.51.100.77".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("198.51.100.77".parse::<IpAddr>().unwrap()));
+
+        // Legitimate Cloudflare IPv6 edge
+        let mut h6 = HeaderMap::new();
+        h6.insert("x-real-ip", "2606:4700::1234".parse().unwrap());
+        h6.insert("cf-connecting-ip", "2001:db8::9".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h6, None), Some("2001:db8::9".parse::<IpAddr>().unwrap()));
+
+        // Direct untrusted client attempting to spoof CF-Connecting-IP
+        let mut spoof = HeaderMap::new();
+        spoof.insert("x-real-ip", "203.0.113.99".parse().unwrap());
+        spoof.insert("cf-connecting-ip", "10.0.0.1".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&spoof, None), Some("203.0.113.99".parse::<IpAddr>().unwrap()));
+
+        // Loopback is NOT trusted in plain cloudflare mode unless explicitly added
+        let mut lo = HeaderMap::new();
+        lo.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+        lo.insert("cf-connecting-ip", "198.51.100.77".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&lo, None), Some("127.0.0.1".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn cloudflare_tunnel_mode_trusts_loopback_and_cf_edges() {
+        let c = cfg("cloudflare_tunnel", "", "");
+        assert_eq!(c.mode, TrustedProxyMode::CloudflareTunnel);
+
+        // cloudflared over 127.0.0.1 -> nginx -> API
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+        h.insert("cf-connecting-ip", "85.242.10.20".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("85.242.10.20".parse::<IpAddr>().unwrap()));
+
+        // cloudflared connecting directly to API without nginx (peer_ip fallback)
+        let mut direct = HeaderMap::new();
+        direct.insert("cf-connecting-ip", "85.242.10.20".parse().unwrap());
+        assert_eq!(
+            c.resolve_client_ip(&direct, Some("127.0.0.1".parse().unwrap())),
+            Some("85.242.10.20".parse::<IpAddr>().unwrap())
+        );
+
+        // Local health check without CF-Connecting-IP stays 127.0.0.1
+        let mut health = HeaderMap::new();
+        health.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&health, None), Some("127.0.0.1".parse::<IpAddr>().unwrap()));
+
+        // Idempotency: nginx already rewrote X-Real-IP to real public client IP
+        let mut after_nginx = HeaderMap::new();
+        after_nginx.insert("x-real-ip", "85.242.10.20".parse().unwrap());
+        after_nginx.insert("cf-connecting-ip", "1.2.3.4".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&after_nginx, None), Some("85.242.10.20".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn custom_xff_walks_right_to_left_ignoring_spoofed_leftmost_ip() {
+        let c = cfg("custom", "10.0.0.0/8, 127.0.0.1", "X-Forwarded-For");
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "10.1.2.3".parse().unwrap());
+        // Attacker sent X-Forwarded-For: 9.9.9.9, proxy chain appended real client then inner proxy
+        h.insert("x-forwarded-for", "9.9.9.9, 198.51.100.55, 10.0.0.2".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("198.51.100.55".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn validators_accept_only_known_modes_and_headers() {
+        for ok in ["", "off", "cloudflare", "cloudflare_tunnel", "custom", "CLOUDFLARE"] {
+            assert!(valid_trusted_proxy_mode(ok));
+        }
+        assert!(!valid_trusted_proxy_mode("bogus"));
+        assert_eq!(normalize_trusted_proxy_header(""), Some("X-Forwarded-For"));
+        assert_eq!(normalize_trusted_proxy_header("cf-connecting-ip"), Some("CF-Connecting-IP"));
+        assert_eq!(normalize_trusted_proxy_header("X-Evil-Header"), None);
     }
 }
