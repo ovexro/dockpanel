@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — the installer says why it stopped when GitHub's API quota is spent
+
+- On a server whose IP had used up GitHub's 60 anonymous API requests an hour (a shared or NATed address does this easily), `install.sh` stopped at "Step 9/15: Downloading Pre-built Binaries" with exit code 1 and no message, and the same lookup in `update.sh` ended the same way. The installer and the updater now fall back to the github.com release redirect, which that quota does not count, and when both routes fail they print the "Could not determine latest release" message with a hint to pin a version (`DOCKPANEL_VERSION=vX.Y.Z`). (#232)
+
 ## [2.271.0]
 
 ### Fixed — a service install's log no longer shows up half a minute late

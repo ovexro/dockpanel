@@ -112,6 +112,39 @@ log()    { echo -e "${GREEN}[+]${NC} $1"; }
 warn()   { echo -e "${YELLOW}[!]${NC} $1"; }
 error()  { echo -e "${RED}[x]${NC} $1" >&2; }
 
+# latest_release_tag <owner/repo> — print the newest release tag, or print nothing
+# and return 1. Same shape in setup.sh and update.sh, deliberately (each runs
+# alone, and tests/latest-release-lookup-pin-e2e.sh holds them to one text).
+#
+# The REST API answers 60 requests an hour per unauthenticated IP, and a shared
+# or NATed address spends that quickly. Past it the call is HTTP 403, `curl -f`
+# turns that into an exit status, and under `set -e -o pipefail` a failing
+# pipeline inside `VAR=$(...)` ended the whole script before the "Could not
+# determine latest release" check could run (#232): the operator saw only the
+# step header. So the lookup never aborts the caller, and when the API refuses
+# it asks github.com/<repo>/releases/latest, which redirects to the tag and is
+# not counted against that limit.
+#
+# `|| true`, never `|| tag=""`: `grep -m1` leaves after the first match, curl is
+# then still writing the rest of a ~10 KB body into a closed pipe (exit 23), and
+# pipefail reports that as a failed pipeline even though the tag came out right.
+# A failed lookup is told apart by the empty or malformed tag, not by an exit code.
+latest_release_tag() {
+    local repo="$1" tag="" url=""
+    tag=$(curl --retry 3 --retry-delay 2 -fs "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | grep -m1 '"tag_name"' | cut -d'"' -f4) || true
+    if [[ ! "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]]; then
+        tag=""
+        warn "GitHub API lookup of the latest release failed (rate limit?); asking github.com instead" >&2
+        url=$(curl --retry 3 --retry-delay 2 -fsSL -o /dev/null -w '%{url_effective}' \
+            "https://github.com/${repo}/releases/latest" 2>/dev/null) || url=""
+        tag="${url##*/releases/tag/}"
+        [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+([-+.][A-Za-z0-9.]+)?$ ]] || tag=""
+    fi
+    [ -n "$tag" ] || return 1
+    printf '%s\n' "$tag"
+}
+
 # dp_fetch <url> <out> — download, retrying the failures curl's own --retry does
 # not. Same shape as setup.sh's dp_fetch, deliberately: four programs in this
 # repo perform the identical operation against the identical host, and until
@@ -218,8 +251,7 @@ fi
 # SSH-operator flow keeps self-refresh on by default.
 if [ "${SELF_REFRESHED:-0}" != "1" ] && [ "$INSTALL_FROM_RELEASE" = "1" ] \
    && [ "${DOCKPANEL_NO_SELF_REFRESH:-0}" != "1" ]; then
-    LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null \
-        | grep -m1 '"tag_name"' | cut -d'"' -f4 || true)
+    LATEST_TAG=$(latest_release_tag "$GITHUB_REPO" 2>/dev/null) || LATEST_TAG=""
     if [ -n "$LATEST_TAG" ]; then
         REMOTE_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${LATEST_TAG}/scripts/update.sh"
         TMP=$(mktemp)
@@ -408,9 +440,9 @@ if [ "$INSTALL_FROM_RELEASE" = "1" ]; then
         log "Pinned release: $RELEASE_TAG (DOCKPANEL_VERSION)"
     else
         log "Fetching latest release..."
-        RELEASE_TAG=$(curl -sf "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" | grep '"tag_name"' | head -1 | cut -d'"' -f4)
+        RELEASE_TAG=$(latest_release_tag "$GITHUB_REPO") || RELEASE_TAG=""
         if [ -z "$RELEASE_TAG" ]; then
-            error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases"
+            error "Could not determine latest release. Check https://github.com/${GITHUB_REPO}/releases, or pin one: DOCKPANEL_VERSION=vX.Y.Z"
             exit 1
         fi
         log "Latest release: $RELEASE_TAG"
