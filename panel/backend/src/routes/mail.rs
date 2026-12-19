@@ -727,6 +727,8 @@ pub async fn create_account(
     let (domain, server_id, agent) =
         mail_domain_agent_for_caller(&state, domain_id, &claims).await?;
 
+    crate::routes::users::check_user_quota(&state.db, claims.sub, "mailboxes").await?;
+
     let email = body.email.trim().to_lowercase();
     if !email.ends_with(&format!("@{domain}")) {
         return Err(err(StatusCode::BAD_REQUEST, &format!("Email must end with @{domain}")));

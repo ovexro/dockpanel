@@ -7,6 +7,9 @@ interface User {
   id: string;
   email: string;
   role: string;
+  impersonating?: boolean;
+  impersonated_by?: string | null;
+  impersonator_email?: string | null;
 }
 
 interface TwoFaChallenge {
@@ -17,6 +20,8 @@ interface AuthContextType {
   user: User | null;
   login: (email: string, password: string) => Promise<TwoFaChallenge | null>;
   verify2fa: (tempToken: string, code: string) => Promise<void>;
+  impersonateUser: (userId: string) => Promise<void>;
+  stopImpersonating: () => Promise<void>;
   logout: () => void;
   loading: boolean;
 }
@@ -69,6 +74,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(data.user);
   };
 
+  const impersonateUser = async (userId: string) => {
+    const data = await api.post<{ user: User }>(`/users/${userId}/impersonate`);
+    localStorage.removeItem("dp-active-server");
+    resetMenuDefault();
+    setUser(data.user);
+    window.location.assign("/");
+  };
+
+  const stopImpersonating = async () => {
+    const data = await api.post<{ user: User }>("/auth/stop-impersonating");
+    localStorage.removeItem("dp-active-server");
+    resetMenuDefault();
+    setUser(data.user);
+    window.location.assign("/users");
+  };
+
   const logout = () => {
     api.post("/auth/logout").catch((e) => logger.error("Logout error:", e));
     // The selected server is per-BROWSER, not per-account, and the next account
@@ -82,7 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, login, verify2fa, logout, loading }}>
+    <AuthContext.Provider value={{ user, login, verify2fa, impersonateUser, stopImpersonating, logout, loading }}>
       {children}
     </AuthContext.Provider>
   );

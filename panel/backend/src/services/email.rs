@@ -139,3 +139,29 @@ pub async fn send_reset_email(
 
     send_email(pool, to, "Reset your DockPanel password", &body).await
 }
+
+/// Send one-time account invite / set-password link.
+pub async fn send_invite_email(
+    pool: &PgPool,
+    to: &str,
+    token: &str,
+    base_url: &str,
+) -> Result<(), String> {
+    let link = format!("{base_url}/reset-password?token={token}&invite=1");
+    let safe_link = crate::helpers::html_escape(&link);
+    let body = format!(
+        r#"<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #4f46e5;">You have been invited to DockPanel</h2>
+            <p>An administrator created a DockPanel account for you. Click below to set your password and activate your account:</p>
+            <p style="margin: 24px 0;">
+                <a href="{safe_link}" style="background-color: #4f46e5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: 600;">
+                    Set Your Password
+                </a>
+            </p>
+            <p style="color: #6b7280; font-size: 14px;">Or copy this link: {safe_link}</p>
+            <p style="color: #9ca3af; font-size: 12px;">This link expires in 24 hours. If you did not expect this invitation, you can ignore this email.</p>
+        </div>"#
+    );
+
+    send_email(pool, to, "Set your DockPanel password", &body).await
+}

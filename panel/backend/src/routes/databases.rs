@@ -203,6 +203,9 @@ pub async fn create(
     let agent =
         crate::helpers::agent_for_site_server(&state, owner_server_id, &owner_label).await?;
 
+    // Per-user / hosting-package database quota
+    crate::routes::users::check_user_quota(&state.db, claims.sub, "databases").await?;
+
     // Hard per-account cap on total databases (independent of reseller quota) so a
     // single tenant cannot exhaust the shared, host-wide DB port pool / host RAM.
     // Counts both site-owned and stack-owned rows (COALESCE — chk_databases_owner
