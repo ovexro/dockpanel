@@ -161,16 +161,15 @@ else
   bad "B1 no isAdmin-guarded mount effect — the host-level requests fire for every role"
 fi
 
-# The eight requests that must be INSIDE that guard. Each is AdminUser in the
-# backend (§E proves that rather than trusting this list), so for any other role
-# each is a 403 that its own `.catch` turns into an empty state.
-HOST_GETS='/mail/status|/mail/storage|/mail/backups|/mail/rspamd/status|/mail/webmail/status|/mail/relay/status|/mail/rate-limit/status|/mail/tls/status'
+# The six host-level admin-only requests that must stay INSIDE that guard.
+# Each is AdminUser in the backend (§E proves that rather than trusting this list).
+HOST_GETS='/mail/status|/mail/backups|/mail/rspamd/status|/mail/relay/status|/mail/rate-limit/status|/mail/tls/status'
 MISSING=""
-for e in loadMailStatus loadStorage loadBackups /mail/rspamd/status /mail/webmail/status /mail/relay/status /mail/rate-limit/status /mail/tls/status; do
+for e in loadMailStatus loadBackups /mail/rspamd/status /mail/relay/status /mail/rate-limit/status /mail/tls/status; do
   has "$ADMIN_EFFECT" "$(sed 's/[]\/$*.^[]/\\&/g' <<< "$e")" || MISSING="$MISSING $e"
 done
 if [ -z "$MISSING" ]; then
-  ok "B2 all eight host-level requests sit inside the isAdmin guard"
+  ok "B2 all six host-level requests sit inside the isAdmin guard"
 else
   bad "B2 host-level requests OUTSIDE the isAdmin guard:$MISSING"
 fi
@@ -190,13 +189,11 @@ else
   bad "B4 the unconditional loadDomains mount effect is gone"
 fi
 
-# The two admin-only tabs fetch on tab change, not on mount. They are not offered
-# to anyone else, but a tab strip is a render decision and a render decision must
-# never be the only thing standing between a caller and a request they cannot make.
-if has "$PAGE_C" 'isAdmin && tab === "queue"' && has "$PAGE_C" 'isAdmin && tab === "logs"'; then
-  ok "B5 the queue and logs tab effects carry their own role test"
+# Queue and logs tabs fetch tenant-scoped data on tab change.
+if has "$PAGE_C" 'tab === "queue"' && has "$PAGE_C" 'tab === "logs"'; then
+  ok "B5 the queue and logs tab effects wire up scoped fetches"
 else
-  bad "B5 a tab effect can fire an AdminUser request without a role test"
+  bad "B5 a tab effect is missing its queue or logs fetch"
 fi
 
 # ── §C THE RENDER GATES ────────────────────────────────────────────────────────
@@ -223,14 +220,11 @@ else
   bad "C3 the backups list is gated only by an array that is empty for the wrong reason"
 fi
 
-# The tab strip: five tabs for an administrator, three for a site owner. Written
-# as two literal tuples so the arm can see a widening — adding "queue" to the
-# owner tuple changes the text this greps.
-if has "$PAGE_C" '\["accounts", "aliases", "dns"\] as const' \
-   && has "$PAGE_C" '\["accounts", "aliases", "dns", "queue", "logs"\] as const'; then
-  ok "C4 the tab strip offers three tabs to a site owner and five to an administrator"
+# The tab strip offers accounts, aliases, dns, queue, and logs (queue/logs scoped per tenant).
+if has "$PAGE_C" '\["accounts", "aliases", "dns", "queue", "logs"\] as const'; then
+  ok "C4 the tab strip offers all five domain-scoped tabs"
 else
-  bad "C4 the tab strip no longer distinguishes the two audiences"
+  bad "C4 the tab strip lost one of the expected mail tabs"
 fi
 
 if has "$PAGE_C" 'isAdmin && \('; then
@@ -270,13 +264,11 @@ else
   bad "D2 Mail.tsx no longer derives isAdmin — §B and §C cannot be measuring anything"
 fi
 
-# The empty state a site owner reaches. Sites.tsx states the rule in its own
-# empty state: advice a role cannot act on is a broken promise. "Add a mail
-# domain to get started" is exactly that for someone create_domain refuses.
-if has "$PAGE_C" 'isAdmin \? \(' && has "$PAGE_C" 'Mail follows your sites'; then
+# The empty state a client role reaches (cannot add mail domains).
+if has "$PAGE_C" 'canManageDomains \?' && has "$PAGE_C" 'When your administrator assigns a mail domain'; then
   ok "D3 the empty state says something different to the role that cannot act on it"
 else
-  bad "D3 the empty state tells a site owner to do something the backend will refuse"
+  bad "D3 the empty state tells a client role to do something the backend will refuse"
 fi
 
 # ── §E THE CROSS-TREE ARM ──────────────────────────────────────────────────────
@@ -288,8 +280,8 @@ extractor_of() {
   perl -0777 -ne 'print $1 if /pub async fn '"$1"'\s*\((.*?)\)\s*->/s' <<< "$BACK_C"
 }
 
-HOST_HANDLERS="mail_status mail_storage mailbox_backups rspamd_status webmail_status relay_status rate_limit_status tls_status get_queue mail_logs mailbox_backup blacklist_check dns_check create_domain delete_domain"
-OWNER_HANDLERS="list_domains domain_dns list_accounts create_account update_account delete_account list_aliases create_alias delete_alias"
+HOST_HANDLERS="mail_status mailbox_backups rspamd_status relay_status rate_limit_status tls_status mailbox_backup blacklist_check transfer_domain flush_queue"
+OWNER_HANDLERS="list_domains domain_dns list_accounts create_account update_account delete_account list_aliases create_alias delete_alias create_domain update_domain delete_domain dns_check preflight get_queue mail_logs mail_storage webmail_status account_webmail_sso"
 
 WRONG=""
 for h in $HOST_HANDLERS; do
@@ -297,7 +289,7 @@ for h in $HOST_HANDLERS; do
   has "$sig" 'AdminUser' || WRONG="$WRONG $h"
 done
 if [ -z "$WRONG" ]; then
-  ok "E1 all 15 handlers the frontend gates are AdminUser in the backend"
+  ok "E1 all 10 handlers the frontend gates are AdminUser in the backend"
 else
   bad "E1 the frontend gates handlers that are NOT AdminUser:$WRONG — the gate is wider than the API"
 fi
@@ -308,7 +300,7 @@ for h in $OWNER_HANDLERS; do
   has "$sig" 'AuthUser' || WRONG="$WRONG $h"
 done
 if [ -z "$WRONG" ]; then
-  ok "E2 all 9 handlers the frontend leaves open are AuthUser in the backend"
+  ok "E2 all 19 handlers the frontend leaves open are AuthUser in the backend"
 else
   bad "E2 the frontend leaves open handlers that are NOT AuthUser:$WRONG — the console promises what the API refuses"
 fi
@@ -317,7 +309,7 @@ fi
 # If `extractor_of` returned empty for everything, E1 and E2 would both fail —
 # but a future edit could make it return something harmless for everything, and
 # then both would pass. This is the arm that notices.
-if has "$(extractor_of list_domains)" 'AuthUser' && ! has "$(extractor_of create_domain)" 'AuthUser'; then
+if has "$(extractor_of list_domains)" 'AuthUser' && ! has "$(extractor_of mail_status)" 'AuthUser'; then
   ok "E3 the extractor reader distinguishes AuthUser from AdminUser on two known handlers"
 else
   bad "E3 the extractor reader cannot tell the two extractors apart — E1 and E2 prove nothing"

@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -22,6 +22,8 @@ pub struct MailDomain {
     pub dkim_public_key: Option<String>,
     pub catch_all: Option<String>,
     pub enabled: bool,
+    pub user_id: Option<Uuid>,
+    pub owner_email: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -52,6 +54,17 @@ pub struct MailAlias {
 #[derive(serde::Deserialize)]
 pub struct CreateDomainRequest {
     pub domain: String,
+    pub owner_email: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct TransferMailDomainRequest {
+    pub email: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct MailDomainFilterQuery {
+    pub domain: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -322,10 +335,14 @@ pub async fn list_domains(
 ) -> Result<Json<Vec<MailDomain>>, ApiError> {
     let domains: Vec<MailDomain> = sqlx::query_as(
         "SELECT md.id, md.domain, md.dkim_selector, md.dkim_public_key, md.catch_all, \
-         md.enabled, md.created_at FROM mail_domains md WHERE (\
+         md.enabled, md.user_id, owner.email AS owner_email, md.created_at \
+         FROM mail_domains md \
+         LEFT JOIN users owner ON owner.id = md.user_id \
+         WHERE (\
          EXISTS (SELECT 1 FROM users u WHERE u.id = $2 AND u.role = 'admin') \
          AND (md.server_id = $1 OR md.server_id IS NULL)) \
-         OR (EXISTS (\
+         OR md.user_id = $2 \
+         OR (md.user_id IS NULL AND EXISTS (\
          SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
          AND lower(s.domain) = md.domain AND s.user_id = $2) \
          AND NOT EXISTS (\
@@ -345,15 +362,87 @@ pub async fn list_domains(
 /// POST /api/mail/domains
 pub async fn create_domain(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
+    AuthUser(claims): AuthUser,
     ServerScope(server_id, agent): ServerScope,
     headers: axum::http::HeaderMap,
     Json(body): Json<CreateDomainRequest>,
 ) -> Result<(StatusCode, Json<MailDomain>), ApiError> {
-    let domain = body.domain.trim().to_lowercase();
+    if claims.role == "client" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "This account can manage mail domains assigned to it, but cannot add new mail domains. Ask an administrator to create and transfer it.",
+        ));
+    }
+
+    let domain = crate::services::domain_claim::normalise(&body.domain);
     if !crate::routes::is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain name"));
     }
+    if crate::routes::is_reserved_domain_for(&domain, &headers) {
+        return Err(err(StatusCode::FORBIDDEN, "This domain is reserved and cannot be used"));
+    }
+
+    // Prevent non-admins from claiming mail for a domain whose site belongs to another account.
+    if claims.role != "admin" {
+        let foreign_site: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sites WHERE lower(domain) = $1 AND user_id <> $2 LIMIT 1",
+        )
+        .bind(&domain)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("check mail domain collision", e))?;
+        if foreign_site.is_some() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "This domain is already owned by another account",
+            ));
+        }
+    }
+
+    // Determine explicit owner for the new mail domain.
+    let (owner_id, owner_email): (Uuid, String) = if claims.role == "admin" {
+        if let Some(ref target) = body.owner_email {
+            let target_clean = target.trim().to_ascii_lowercase();
+            if target_clean.is_empty() {
+                (claims.sub, claims.email.clone())
+            } else {
+                let recipient: Option<(Uuid, String, String)> = sqlx::query_as(
+                    "SELECT id, email, role FROM users WHERE lower(email) = $1",
+                )
+                .bind(&target_clean)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| internal_error("load mail domain owner", e))?;
+                let (uid, uemail, urole) = recipient
+                    .ok_or_else(|| err(StatusCode::NOT_FOUND, "No account with that email"))?;
+                if urole == "suspended" {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "That account is suspended. Restore it before assigning a mail domain.",
+                    ));
+                }
+                (uid, uemail)
+            }
+        } else {
+            // Preserve the ordinary "site first, mail after" flow: if a single non-admin
+            // owns a matching site on this server, make them the explicit owner.
+            let site_owner: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT u.id, u.email FROM sites s JOIN users u ON u.id = s.user_id \
+                 WHERE s.server_id = $1 AND lower(s.domain) = $2 AND u.role <> 'admin' \
+                 AND u.role <> 'suspended' LIMIT 1",
+            )
+            .bind(server_id)
+            .bind(&domain)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+            site_owner.unwrap_or_else(|| (claims.sub, claims.email.clone()))
+        }
+    } else {
+        (claims.sub, claims.email.clone())
+    };
 
     // Generate DKIM keys via agent
     let dkim_result = agent
@@ -379,26 +468,16 @@ pub async fn create_domain(
         None
     };
 
-    // ⚠ `server_id` is written HERE and nowhere else, and this is the only handler
-    // in the module where the caller's selection is the right authority: creation
-    // is the moment the operator CHOOSES a host, and until this row exists there is
-    // no row to derive one from. Every sibling handler derives it from the row.
-    //
-    // The column was never bound before. `mail_domains.server_id` has no DEFAULT
-    // and is nullable, so every mail domain created through the panel since the
-    // multi-server migration was stored naming no server at all — which left the
-    // server switcher as the only thing deciding where a domain's mailboxes went,
-    // and left `idx_mail_domains_domain_server` unable to reject a duplicate
-    // (Postgres treats NULLs as distinct, and the old global UNIQUE on `domain` was
-    // dropped by that same migration, so the CONFLICT arm below could not fire).
-    let mail_domain: MailDomain = sqlx::query_as(
-        "INSERT INTO mail_domains (domain, dkim_private_key, dkim_public_key, server_id) \
-         VALUES ($1, $2, $3, $4) RETURNING id, domain, dkim_selector, dkim_public_key, catch_all, enabled, created_at",
+    let inserted: (Uuid, String, String, Option<String>, Option<String>, bool, Option<Uuid>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "INSERT INTO mail_domains (domain, dkim_private_key, dkim_public_key, server_id, user_id) \
+         VALUES ($1, $2, $3, $4, $5) \
+         RETURNING id, domain, dkim_selector, dkim_public_key, catch_all, enabled, user_id, created_at",
     )
     .bind(&domain)
     .bind(&encrypted_private_key)
     .bind(&public_key)
     .bind(server_id)
+    .bind(owner_id)
     .fetch_one(&state.db)
     .await
     .map_err(|e| {
@@ -409,24 +488,30 @@ pub async fn create_domain(
         }
     })?;
 
+    let mail_domain = MailDomain {
+        id: inserted.0,
+        domain: inserted.1,
+        dkim_selector: inserted.2,
+        dkim_public_key: inserted.3,
+        catch_all: inserted.4,
+        enabled: inserted.5,
+        user_id: inserted.6,
+        owner_email: Some(owner_email.clone()),
+        created_at: inserted.7,
+    };
+
     // Configure Postfix/Dovecot via agent
     let _ = agent
         .post("/mail/domains/configure", Some(serde_json::json!({ "domain": domain })))
         .await;
 
     // ── Auto-DNS: create MX, A, SPF, DMARC, DKIM records ─────────────────
-    //
-    // `server_id` travels with the domain into the background task. It is the
-    // value that was just written onto the row above, so the records describe the
-    // machine the mailboxes were actually created on — not whichever box this
-    // process happens to run on, which is what `detect_public_ip` answered and
-    // what published a member's A record pointing at the panel.
     let dns_domain = domain.clone();
     let dns_dkim_pub = public_key.clone();
     let dns_db = state.db.clone();
     let dns_agent = agent.clone();
-    let dns_user = claims.sub;
-    let dns_email = claims.email.clone();
+    let dns_user = owner_id;
+    let dns_email = owner_email.clone();
     let dns_server = server_id;
     tokio::spawn(async move {
         if let Err(e) = auto_create_mail_dns(
@@ -437,38 +522,13 @@ pub async fn create_domain(
         }
     });
 
-    // ── Say who this just handed the mailboxes to ────────────────────────
-    //
-    // The claim system is DIRECTIONAL and only one direction was guarded.
-    // `may_claim_mail_held` stops a site being pointed at a name whose mail
-    // already exists; nothing stops mail being created over a name a site
-    // already holds — `ensure_claimable` is not called from this module at all.
-    // Since #106 derives mailbox control from site ownership, this INSERT is now
-    // an entitlement-granting write: the moment the row lands, whoever owns the
-    // same-named site on this server holds every mailbox and every password hash
-    // on it.
-    //
-    // That is the intended flow — it is how an operator gives a customer their
-    // mail — so this must NOT refuse. `ensure_claimable` verbatim would 409 the
-    // ordinary "site first, mail after" pairing that the entitlement is built
-    // around. What was missing is that the grant was SILENT. It is now named in
-    // the activity record the operator can actually read, and in the log.
-    let grantee: Option<(String,)> = sqlx::query_as(
-        "SELECT u.email FROM sites s JOIN users u ON u.id = s.user_id \
-         WHERE s.server_id = $1 AND lower(s.domain) = $2 AND u.role <> 'admin' LIMIT 1",
-    )
-    .bind(server_id)
-    .bind(&domain)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((ref who,)) = grantee {
-        tracing::info!(
-            "Mail domain {domain} created over a site owned by {who} — that account now \
-             manages its mailboxes (GitHub #106)"
-        );
+    let grantee_label = if owner_id != claims.sub {
+        Some(owner_email.as_str())
+    } else {
+        None
+    };
+    if let Some(who) = grantee_label {
+        tracing::info!("Mail domain {domain} created with explicit owner {who}");
     }
 
     let ip = crate::routes::client_ip(&headers);
@@ -476,7 +536,7 @@ pub async fn create_domain(
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "mail.domain.create",
         Some("mail"), Some(&domain),
-        grantee.as_ref().map(|(w,)| w.as_str()), ip.as_deref(), claims.key_id,
+        grantee_label, ip.as_deref(), claims.key_id,
     ).await;
 
     crate::services::security_hardening::audit_log(
@@ -486,7 +546,7 @@ pub async fn create_domain(
         ip.as_deref(),
         Some("mail"),
         Some(&domain),
-        grantee.as_ref().map(|(w,)| w.as_str()),
+        grantee_label,
         None,
         "warning",
         claims.key_id,
@@ -495,10 +555,99 @@ pub async fn create_domain(
     Ok((StatusCode::CREATED, Json(mail_domain)))
 }
 
+/// POST /api/mail/domains/{id}/transfer — Admin transfers ownership of a mail domain to another account.
+pub async fn transfer_domain(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<TransferMailDomainRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (domain, _selector, _dkim_pub, _server_id) =
+        mail_domain_identity(&state.db, id, &claims).await?;
+
+    let current_owner: Option<(Option<Uuid>,)> =
+        sqlx::query_as("SELECT user_id FROM mail_domains WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("load mail domain owner", e))?;
+    let previous_owner = current_owner.and_then(|(u,)| u);
+
+    let target_email = body.email.trim().to_ascii_lowercase();
+    if target_email.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Target account email is required"));
+    }
+    let recipient: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, email, role FROM users WHERE lower(email) = $1",
+    )
+    .bind(&target_email)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("load transfer recipient", e))?;
+    let (new_owner, new_owner_email, new_owner_role) =
+        recipient.ok_or_else(|| err(StatusCode::NOT_FOUND, "No account with that email"))?;
+
+    if previous_owner == Some(new_owner) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That account already owns this mail domain",
+        ));
+    }
+    if new_owner_role == "suspended" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That account is suspended. Restore it before transferring a mail domain to it.",
+        ));
+    }
+
+    sqlx::query("UPDATE mail_domains SET user_id = $1, updated_at = NOW() WHERE id = $2")
+        .bind(new_owner)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| internal_error("transfer mail domain", e))?;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "mail.domain.transfer",
+        Some("mail"),
+        Some(&domain),
+        Some(&new_owner_email),
+        ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db,
+        "mail.domain.transfer",
+        Some(&claims.email),
+        ip.as_deref(),
+        Some("mail"),
+        Some(&domain),
+        Some(&new_owner_email),
+        None,
+        "warning",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "domain": domain,
+        "user_id": new_owner,
+        "owner_email": new_owner_email,
+    })))
+}
+
 /// PUT /api/mail/domains/{id}
 pub async fn update_domain(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
+    AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateDomainRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -545,10 +694,16 @@ pub async fn update_domain(
 /// DELETE /api/mail/domains/{id}
 pub async fn delete_domain(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
+    AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if claims.role == "client" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Client accounts cannot delete mail domains; ask an administrator to remove it.",
+        ));
+    }
     // Resolved before the row is gone, because the row is the only thing that knows
     // which host to strip the domain from. Sending `/mail/domains/remove` to the
     // switcher's host instead deleted a DKIM key on a machine that never had one and
@@ -954,6 +1109,51 @@ pub async fn delete_account(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+/// POST /api/mail/domains/{domain_id}/accounts/{account_id}/webmail-sso
+/// Issue a short-lived one-time Roundcube SSO login URL for a mailbox.
+pub async fn account_webmail_sso(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path((domain_id, account_id)): Path<(Uuid, Uuid)>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (email, _server_id, agent) =
+        mail_account_agent_for_caller(&state, domain_id, account_id, &claims).await?;
+
+    let enabled: Option<(bool,)> = sqlx::query_as(
+        "SELECT enabled FROM mail_accounts WHERE id = $1 AND domain_id = $2",
+    )
+    .bind(account_id)
+    .bind(domain_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("check mailbox enabled", e))?;
+    if !enabled.map(|(e,)| e).unwrap_or(false) {
+        return Err(err(StatusCode::CONFLICT, "Cannot open Webmail for a disabled mailbox"));
+    }
+
+    let result = agent
+        .post("/mail/webmail/sso", Some(serde_json::json!({ "email": email })))
+        .await
+        .map_err(|e| agent_error("Webmail SSO", e))?;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "mail.webmail.sso",
+        Some("mail"),
+        Some(&email),
+        None,
+        ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(result))
+}
+
 // ── Alias routes ────────────────────────────────────────────────────────
 
 /// GET /api/mail/domains/{id}/aliases
@@ -1086,18 +1286,70 @@ pub async fn delete_alias(
 // ── Mail queue ──────────────────────────────────────────────────────────
 
 /// GET /api/mail/queue
+/// Admins see the host queue (optionally filtered by `?domain=`).
+/// Non-admins see only queued messages whose sender or recipients belong to domains they own.
 pub async fn get_queue(
-    State(_state): State<AppState>,
-    AdminUser(_claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(server_id, agent): ServerScope,
+    Query(query): Query<MailDomainFilterQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Return empty queue if mail server isn't installed (avoids 502 spam on dashboard)
-    let result = match agent.get("/mail/queue").await {
+    let requested_domain = query
+        .domain
+        .as_deref()
+        .map(crate::services::domain_claim::normalise)
+        .filter(|d| !d.is_empty());
+
+    if claims.role == "admin" {
+        let result = match agent.get("/mail/queue").await {
+            Ok(v) => v,
+            Err(_) => serde_json::json!({ "queue": [], "count": 0 }),
+        };
+        if let Some(filter_dom) = requested_domain {
+            let mut set = std::collections::HashSet::new();
+            set.insert(filter_dom);
+            let filtered = filter_queue_json(&result, &set);
+            return Ok(Json(serde_json::json!({
+                "queue": filtered,
+                "count": filtered.len(),
+                "scoped": true,
+            })));
+        }
+        return Ok(Json(result));
+    }
+
+    let owned_all: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
+         md.user_id = $1 \
+         OR (md.user_id IS NULL AND EXISTS (\
+         SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
+         AND lower(s.domain) = md.domain AND s.user_id = $1) \
+         AND NOT EXISTS (\
+         SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
+         ORDER BY md.domain",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list caller mail domains", e))?;
+    let owned = filter_requested_mail_domains(owned_all, requested_domain.as_deref())?;
+    if owned.is_empty() {
+        return Ok(Json(serde_json::json!({ "queue": [], "count": 0, "scoped": true })));
+    }
+    let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
+    let raw = match agent.get("/mail/queue").await {
         Ok(v) => v,
         Err(_) => serde_json::json!({ "queue": [], "count": 0 }),
     };
+    let combined = filter_queue_json(&raw, &owned_set);
 
-    Ok(Json(result))
+    Ok(Json(serde_json::json!({
+        "queue": combined,
+        "count": combined.len(),
+        "scoped": true,
+    })))
 }
 
 /// POST /api/mail/queue/flush
@@ -1120,12 +1372,38 @@ pub async fn flush_queue(
 }
 
 /// DELETE /api/mail/queue/{id}
+/// Admins may remove any queued message; non-admins may remove only queued messages
+/// sent from one of their owned mail domains.
 pub async fn delete_queued(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    AuthUser(claims): AuthUser,
+    ServerScope(server_id, agent): ServerScope,
     Path(queue_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if claims.role != "admin" {
+        let owned = caller_owned_mail_domains(&state.db, &claims, server_id, None).await?;
+        let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
+        let raw = agent
+            .get("/mail/queue")
+            .await
+            .map_err(|e| agent_error("Read mail queue", e))?;
+        let allowed = raw
+            .get("queue")
+            .and_then(|q| q.as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("id").and_then(|v| v.as_str()) == Some(queue_id.as_str())
+                        && item
+                            .get("sender")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| address_matches_domains(s, &owned_set))
+                })
+            });
+        if !allowed {
+            return Err(err(StatusCode::NOT_FOUND, "Queued message not found"));
+        }
+    }
+
     let result = agent
         .post("/mail/queue/delete", Some(serde_json::json!({ "id": queue_id })))
         .await
@@ -1746,14 +2024,27 @@ pub async fn webmail_install(
 }
 
 /// GET /api/mail/webmail/status
+/// Admins receive full status including port and mail_host; non-admins receive
+/// only `{ installed, running, sso_ready }` so they know whether Webmail SSO is available.
 pub async fn webmail_status(
     State(_state): State<AppState>,
-    AdminUser(_claims): AdminUser,
+    AuthUser(claims): AuthUser,
     ServerScope(_server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let result = agent.get("/mail/webmail/status").await
-        .map_err(|e| agent_error("Webmail", e))?;
-    Ok(Json(result))
+    if claims.role == "admin" {
+        let result = agent.get("/mail/webmail/status").await
+            .map_err(|e| agent_error("Webmail", e))?;
+        return Ok(Json(result));
+    }
+    let result = match agent.get("/mail/webmail/status").await {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({ "installed": false, "running": false, "sso_ready": false }),
+    };
+    Ok(Json(serde_json::json!({
+        "installed": result.get("installed").and_then(|v| v.as_bool()).unwrap_or(false),
+        "running": result.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+        "sso_ready": result.get("sso_ready").and_then(|v| v.as_bool()).unwrap_or(false),
+    })))
 }
 
 /// POST /api/mail/webmail/remove
@@ -1880,7 +2171,7 @@ async fn mail_domain_identity(
 /// Mail DNS tab keeps working.
 pub async fn dns_check(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
+    AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (domain, selector, dkim_pub, server_id) =
@@ -1986,7 +2277,7 @@ fn label_for(r: &crate::services::prerequisites::DnsRecordHint) -> &'static str 
 /// about which machine the domain is expected to point at.
 pub async fn preflight(
     State(state): State<AppState>,
-    AdminUser(claims): AdminUser,
+    AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (domain, selector, dkim_pub, server_id) =
@@ -2009,25 +2300,104 @@ pub async fn preflight(
 // ── Mail Logs & Storage (agent proxies) ──────────────────────────────────
 
 /// GET /api/mail/logs — Parse mail.log for recent activity and stats.
+/// Admins see host logs (or filtered by `?domain=`); non-admins see only entries
+/// matching their owned mail domains.
 pub async fn mail_logs(
-    State(_state): State<AppState>,
-    AdminUser(_claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(server_id, agent): ServerScope,
+    Query(query): Query<MailDomainFilterQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let result = agent.get("/mail/logs").await
-        .map_err(|e| agent_error("Mail logs", e))?;
-    Ok(Json(result))
+    let requested_domain = query
+        .domain
+        .as_deref()
+        .map(crate::services::domain_claim::normalise)
+        .filter(|d| !d.is_empty());
+
+    if claims.role == "admin" {
+        let path = match requested_domain {
+            Some(ref d) if crate::routes::is_valid_domain(d) => format!("/mail/logs?domains={d}"),
+            _ => "/mail/logs".to_string(),
+        };
+        let result = agent.get(&path).await
+            .map_err(|e| agent_error("Mail logs", e))?;
+        return Ok(Json(result));
+    }
+
+    let owned_all: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
+         md.user_id = $1 \
+         OR (md.user_id IS NULL AND EXISTS (\
+         SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
+         AND lower(s.domain) = md.domain AND s.user_id = $1) \
+         AND NOT EXISTS (\
+         SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
+         ORDER BY md.domain",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list caller mail domains", e))?;
+    let owned = filter_requested_mail_domains(owned_all, requested_domain.as_deref())?;
+    if owned.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "stats": { "sent": 0, "received": 0, "bounced": 0, "rejected": 0 },
+            "recent": [],
+            "scoped": true,
+        })));
+    }
+
+    let csv = owned.join(",");
+    let mut v = match agent.get(&format!("/mail/logs?domains={csv}")).await {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({
+            "stats": { "sent": 0, "received": 0, "bounced": 0, "rejected": 0 },
+            "recent": [],
+        }),
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("scoped".to_string(), serde_json::json!(true));
+    }
+    Ok(Json(v))
 }
 
-/// GET /api/mail/storage — Get storage usage for all mailboxes.
+/// GET /api/mail/storage — Get storage usage for mailboxes.
+/// Admins see all mailboxes on the selected server; non-admins see only mailboxes
+/// under mail domains they own on the selected server.
 pub async fn mail_storage(
-    State(_state): State<AppState>,
-    AdminUser(_claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let result = agent.get("/mail/storage").await
-        .map_err(|e| agent_error("Mail storage", e))?;
-    Ok(Json(result))
+    if claims.role == "admin" {
+        let result = agent.get("/mail/storage").await
+            .map_err(|e| agent_error("Mail storage", e))?;
+        return Ok(Json(result));
+    }
+
+    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, None).await?;
+    if owned.is_empty() {
+        return Ok(Json(serde_json::json!({ "accounts": [] })));
+    }
+    let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
+    let mut accounts: Vec<serde_json::Value> = Vec::new();
+    if let Ok(v) = agent.get("/mail/storage").await {
+        if let Some(arr) = v.get("accounts").and_then(|a| a.as_array()) {
+            for item in arr {
+                if item
+                    .get("email")
+                    .and_then(|e| e.as_str())
+                    .is_some_and(|e| address_matches_domains(e, &owned_set))
+                {
+                    accounts.push(item.clone());
+                }
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "accounts": accounts })))
 }
 
 // ── Blacklist / Reputation Check ────────────────────────────────────────
@@ -2423,12 +2793,100 @@ const MAIL_DOMAIN_CALLER_PREDICATE: &str = "md.id = $1 AND (EXISTS (\
     md.server_id IS NULL OR EXISTS (\
     SELECT 1 FROM servers sv WHERE sv.id = md.server_id \
     AND (sv.is_local OR sv.user_id = u.id)))) \
-    OR (EXISTS (\
+    OR md.user_id = $2 \
+    OR (md.user_id IS NULL AND EXISTS (\
     SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
     AND lower(s.domain) = md.domain AND s.user_id = $2) \
     AND NOT EXISTS (\
     SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
     AND lower(s2.domain) = md.domain AND s2.user_id <> $2)))";
+
+/// Filter a caller's owned mail domains by an optional requested domain (404 if not owned).
+fn filter_requested_mail_domains(
+    rows: Vec<String>,
+    requested_domain: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    if let Some(target) = requested_domain {
+        let filtered: Vec<String> = rows
+            .into_iter()
+            .filter(|d| d.eq_ignore_ascii_case(target))
+            .collect();
+        if filtered.is_empty() {
+            return Err(err(StatusCode::NOT_FOUND, "Domain not found"));
+        }
+        return Ok(filtered);
+    }
+    Ok(rows)
+}
+
+/// List domain names for all mail domains owned by a non-admin caller on `server_id`.
+/// If `requested_domain` is Some, verifies ownership of that specific domain (404 otherwise).
+async fn caller_owned_mail_domains(
+    db: &sqlx::PgPool,
+    claims: &Claims,
+    server_id: Uuid,
+    requested_domain: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
+         md.user_id = $1 \
+         OR (md.user_id IS NULL AND EXISTS (\
+         SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
+         AND lower(s.domain) = md.domain AND s.user_id = $1) \
+         AND NOT EXISTS (\
+         SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
+         ORDER BY md.domain",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| internal_error("list caller mail domains", e))?;
+
+    filter_requested_mail_domains(rows, requested_domain)
+}
+
+/// Whether an email address belongs to one of the exact lowercase domains in `domains`.
+fn address_matches_domains(address: &str, domains: &std::collections::HashSet<String>) -> bool {
+    let cleaned = address.trim().trim_matches(|c| c == '<' || c == '>');
+    let Some((_, dom)) = cleaned.rsplit_once('@') else {
+        return false;
+    };
+    domains.contains(&dom.trim().trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Filter an agent `/mail/queue` JSON payload to items whose sender or any recipient
+/// belongs to one of `domains`.
+fn filter_queue_json(
+    raw: &serde_json::Value,
+    domains: &std::collections::HashSet<String>,
+) -> Vec<serde_json::Value> {
+    let Some(items) = raw.get("queue").and_then(|q| q.as_array()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| {
+            let sender_match = item
+                .get("sender")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| address_matches_domains(s, domains));
+            if sender_match {
+                return true;
+            }
+            item.get("recipients")
+                .and_then(|v| v.as_str())
+                .is_some_and(|rcpts| {
+                    rcpts
+                        .split([',', ' ', ';'])
+                        .filter(|s| !s.is_empty())
+                        .any(|r| address_matches_domains(r, domains))
+                })
+        })
+        .cloned()
+        .collect()
+}
 
 /// Resolve a mail domain the caller may act on, AND the agent for the host it is
 /// actually configured on.
@@ -3096,5 +3554,40 @@ mod dnsbl_tests {
             evaluate_dnsbl_pair(DnsblOutcome::Unreachable, DnsblOutcome::Unreachable),
             (false, None, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod mail_scope_tests {
+    use super::{address_matches_domains, filter_queue_json};
+    use std::collections::HashSet;
+
+    #[test]
+    fn address_matches_domains_checks_exact_domain_case_insensitively() {
+        let domains: HashSet<String> = ["example.com".to_string(), "sub.duplanet.pt".to_string()]
+            .into_iter()
+            .collect();
+        assert!(address_matches_domains("alice@example.com", &domains));
+        assert!(address_matches_domains("<BOB@EXAMPLE.COM>", &domains));
+        assert!(address_matches_domains("ops@sub.duplanet.pt.", &domains));
+        assert!(!address_matches_domains("alice@evil-example.com", &domains));
+        assert!(!address_matches_domains("alice@example.com.attacker.net", &domains));
+        assert!(!address_matches_domains("not-an-email", &domains));
+    }
+
+    #[test]
+    fn filter_queue_json_keeps_only_owned_sender_or_recipient_items() {
+        let domains: HashSet<String> = ["tenant.pt".to_string()].into_iter().collect();
+        let payload = serde_json::json!({
+            "queue": [
+                { "id": "AAA", "sender": "info@tenant.pt", "recipients": "user@gmail.com" },
+                { "id": "BBB", "sender": "ext@other.org", "recipients": "sales@tenant.pt, other@x.io" },
+                { "id": "CCC", "sender": "a@other-tenant.pt", "recipients": "b@gmail.com" },
+                { "id": "DDD", "sender": "a@other.org", "recipients": "b@other.com" }
+            ]
+        });
+        let kept = filter_queue_json(&payload, &domains);
+        let ids: Vec<&str> = kept.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["AAA", "BBB"]);
     }
 }
