@@ -219,18 +219,22 @@ fn strip_dot(name: &str) -> String {
 /// Resolve a user-supplied record name (`@`, relative label, or FQDN with/without
 /// trailing dot) into a PowerDNS FQDN inside `domain` with a proper dot boundary.
 fn pdns_record_fqdn(name: &str, domain: &str) -> String {
-    let d = domain.trim().trim_end_matches('.');
-    let n = name.trim().trim_end_matches('.');
+    let d = domain.trim().trim_matches('.');
+    let n = name.trim().trim_matches('.');
     if n.is_empty() || n == "@" || n.eq_ignore_ascii_case(d) {
-        fqdn(d)
-    } else if n.len() > d.len()
-        && n[..n.len() - d.len()].ends_with('.')
-        && n[n.len() - d.len()..].eq_ignore_ascii_case(d)
-    {
-        fqdn(n)
-    } else {
-        fqdn(&format!("{n}.{d}"))
+        return fqdn(d);
     }
+    if !d.is_empty() {
+        if let Some(prefix_len) = n.len().checked_sub(d.len()) {
+            if prefix_len > 1
+                && n.as_bytes()[prefix_len - 1] == b'.'
+                && n.as_bytes()[prefix_len..].eq_ignore_ascii_case(d.as_bytes())
+            {
+                return fqdn(n);
+            }
+        }
+    }
+    fqdn(&format!("{n}.{d}"))
 }
 
 /// A DNS name/domain is safe to pass as a POSITIONAL `dig` argument only if dig cannot
@@ -3100,5 +3104,11 @@ mod tests {
         assert_eq!(super::pdns_record_fqdn("www.example.com", "example.com"), "www.example.com.");
         assert_eq!(super::pdns_record_fqdn("www.example.com.", "example.com"), "www.example.com.");
         assert_eq!(super::pdns_record_fqdn("myexample.com", "example.com"), "myexample.com.example.com.");
+        // Leading dots and multibyte UTF-8 must never panic or emit leading dots.
+        assert_eq!(super::pdns_record_fqdn(".example.com", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn(".", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("éééééé", "example.com"), "éééééé.example.com.");
+        assert_eq!(super::pdns_record_fqdn("ééééééé", "example.com"), "ééééééé.example.com.");
+        assert_eq!(super::pdns_record_fqdn("é.example.com", "example.com"), "é.example.com.");
     }
 }

@@ -312,7 +312,7 @@ pub async fn create(
          LEFT JOIN docker_stacks st ON d.stack_id = st.id \
          WHERE COALESCE(s.user_id, st.user_id) = $1",
     )
-    .bind(claims.sub)
+    .bind(owner_user_id)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create databases", e))?;

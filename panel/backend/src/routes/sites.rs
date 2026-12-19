@@ -2592,6 +2592,11 @@ pub async fn remove(
         .begin()
         .await
         .map_err(|e| internal_error("remove sites begin tx", e))?;
+    let _ = sqlx::query("SELECT 1 FROM sites WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| internal_error("remove sites lock", e))?;
     let deleted_dbs = sqlx::query("DELETE FROM databases WHERE site_id = $1")
         .bind(id)
         .execute(&mut *tx)
