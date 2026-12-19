@@ -1191,11 +1191,11 @@ export default function SiteDetail() {
                           disabled={dns01Loading || provisioning}
                           className="px-3 py-1 bg-accent-500/20 text-accent-400 rounded-md text-xs font-medium hover:bg-accent-500/30 disabled:opacity-50 transition-colors"
                         >
-                          {dns01Loading ? "Provisioning..." : "Verify via Cloudflare DNS"}
+                          {dns01Loading ? "Provisioning..." : "Verify via DNS-01"}
                         </button>
                         <p className="mt-1 text-xs text-dark-400">
-                          For when port 80 cannot be reached from the internet. Needs a Cloudflare
-                          API token (DNS-01 challenge).
+                          For when port 80 cannot be reached from the internet. Works with any
+                          Cloudflare or PowerDNS zone configured in DNS management.
                         </p>
                       </div>
                       <div>
@@ -1207,8 +1207,8 @@ export default function SiteDetail() {
                           {dns01Loading ? "..." : "Wildcard certificate"}
                         </button>
                         <p className="mt-1 text-xs text-dark-400">
-                          Covers every subdomain (<span className="font-mono">*.{site.domain}</span>).
-                          Also via Cloudflare DNS.
+                          Covers every subdomain (<span className="font-mono">*.{site.domain}</span>)
+                          via Cloudflare or PowerDNS DNS-01.
                         </p>
                       </div>
                       <div>
