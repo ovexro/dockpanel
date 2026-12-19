@@ -877,7 +877,42 @@ pub fn valid_panel_ip_entry(entry: &str) -> bool {
     }
 }
 
+/// True if `entry` is acceptable as a TRUSTED PROXY: a valid IP or CIDR whose prefix is
+/// not `/0`. A `0.0.0.0/0` or `::/0` here would make every direct client a trusted proxy
+/// and let it choose its own address through a forwarded header, so it is refused even
+/// though `valid_panel_ip_entry` accepts it for the login allowlist.
+pub fn valid_trusted_proxy_entry(entry: &str) -> bool {
+    if !valid_panel_ip_entry(entry) {
+        return false;
+    }
+    match entry.trim().split_once('/') {
+        Some((_, bits)) => bits.trim().parse::<u32>().map(|b| b > 0).unwrap_or(false),
+        None => true,
+    }
+}
+
+/// Parse one address out of a forwarded-header value. Accepts a bare IPv4/IPv6 address,
+/// `ip:port`, `[v6]` and `[v6]:port`, and folds IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to
+/// plain IPv4 so it matches the same trusted-proxy entry. Anything else (`unknown`,
+/// an obfuscated token, garbage) is `None`.
+pub fn parse_forwarded_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let raw = raw.trim();
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_canonical());
+    }
+    raw.strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .and_then(|r| r.parse::<std::net::Ipv6Addr>().ok())
+        .map(|ip| std::net::IpAddr::V6(ip).to_canonical())
+}
+
 /// Official Cloudflare IPv4 proxy ranges (https://www.cloudflare.com/ips-v4).
+/// A snapshot: Cloudflare publishes changes at the URL above, and an out-of-date list
+/// only means a new edge range is not trusted (fails closed). Add new ranges through
+/// `trusted_proxy_ips`.
 pub const CLOUDFLARE_IPV4_CIDRS: &[&str] = &[
     "173.245.48.0/20",
     "103.21.244.0/22",
@@ -984,7 +1019,7 @@ impl TrustedProxyConfig {
             .map(|list| {
                 list.split(',')
                     .map(str::trim)
-                    .filter(|e| !e.is_empty() && valid_panel_ip_entry(e))
+                    .filter(|e| !e.is_empty() && valid_trusted_proxy_entry(e))
                     .map(str::to_string)
                     .collect()
             })
@@ -1045,7 +1080,7 @@ impl TrustedProxyConfig {
             TrustedProxyMode::Custom => {}
         }
         for c in &self.extra_cidrs {
-            if valid_panel_ip_entry(c) {
+            if valid_trusted_proxy_entry(c) {
                 push_unique(c.trim());
             }
         }
@@ -1053,6 +1088,7 @@ impl TrustedProxyConfig {
     }
 
     pub fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
         self.effective_trusted_cidrs()
             .iter()
             .any(|cidr| ip_entry_covers(cidr, ip))
@@ -1065,8 +1101,9 @@ impl TrustedProxyConfig {
     /// `effective_trusted_cidrs()`. Direct connections from untrusted IPs cannot
     /// spoof `CF-Connecting-IP` or `X-Forwarded-For`.
     ///
-    /// For `X-Forwarded-For`, walks right-to-left skipping trusted proxy hops so
-    /// a client-prepended leftmost entry cannot spoof the address.
+    /// For `X-Forwarded-For`, walks right-to-left skipping trusted proxy hops. A hop that
+    /// cannot be parsed ends the walk at the last hop already parsed: it is never skipped,
+    /// so an entry the client prepended to the left of it cannot be picked.
     pub fn resolve_client_ip(
         &self,
         headers: &axum::http::HeaderMap,
@@ -1075,8 +1112,8 @@ impl TrustedProxyConfig {
         let hop = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-            .or(peer_ip);
+            .and_then(parse_forwarded_ip)
+            .or(peer_ip.map(|ip| ip.to_canonical()));
 
         if !self.is_enabled() {
             return hop;
@@ -1094,20 +1131,20 @@ impl TrustedProxyConfig {
         };
 
         if header_name == "x-forwarded-for" {
-            let parsed: Vec<std::net::IpAddr> = raw
-                .split(',')
-                .filter_map(|part| part.trim().parse::<std::net::IpAddr>().ok())
-                .collect();
-            if let Some(client) = parsed.iter().rev().copied().find(|ip| !self.is_trusted_proxy(*ip)) {
-                return Some(client);
+            let mut last_seen = hop_ip;
+            for part in raw.rsplit(',') {
+                let Some(ip) = parse_forwarded_ip(part) else {
+                    return Some(last_seen);
+                };
+                if !self.is_trusted_proxy(ip) {
+                    return Some(ip);
+                }
+                last_seen = ip;
             }
-            return parsed.first().copied().or(Some(hop_ip));
+            return Some(last_seen);
         }
 
-        raw.trim()
-            .parse::<std::net::IpAddr>()
-            .ok()
-            .or(Some(hop_ip))
+        Some(parse_forwarded_ip(raw).unwrap_or(hop_ip))
     }
 }
 
@@ -2730,6 +2767,77 @@ mod trusted_proxy_tests {
         // Attacker sent X-Forwarded-For: 9.9.9.9, proxy chain appended real client then inner proxy
         h.insert("x-forwarded-for", "9.9.9.9, 198.51.100.55, 10.0.0.2".parse().unwrap());
         assert_eq!(c.resolve_client_ip(&h, None), Some("198.51.100.55".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn xff_hop_with_a_port_is_parsed_not_skipped() {
+        let c = cfg("custom", "10.0.0.0/8, 127.0.0.1", "X-Forwarded-For");
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "10.1.2.3".parse().unwrap());
+        // A proxy that appends ip:port must not let the client-prepended 9.9.9.9 win.
+        h.insert("x-forwarded-for", "9.9.9.9, 198.51.100.55:4433".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("198.51.100.55".parse::<IpAddr>().unwrap()));
+        let mut v6 = HeaderMap::new();
+        v6.insert("x-real-ip", "10.1.2.3".parse().unwrap());
+        v6.insert("x-forwarded-for", "9.9.9.9, [2001:db8::7]:443".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&v6, None), Some("2001:db8::7".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn xff_unparsable_hop_stops_the_walk_instead_of_being_skipped() {
+        let c = cfg("custom", "10.0.0.0/8, 127.0.0.1", "X-Forwarded-For");
+        for junk in ["unknown", "_hidden", "198.51.100.55:notaport", ""] {
+            let mut h = HeaderMap::new();
+            h.insert("x-real-ip", "10.1.2.3".parse().unwrap());
+            h.insert(
+                "x-forwarded-for",
+                format!("9.9.9.9, {junk}, 10.0.0.2").parse().unwrap(),
+            );
+            // The last parsed hop is the trusted 10.0.0.2; the client's 9.9.9.9 is never reached.
+            assert_eq!(
+                c.resolve_client_ip(&h, None),
+                Some("10.0.0.2".parse::<IpAddr>().unwrap()),
+                "junk hop {junk:?}"
+            );
+        }
+        // Unparsable hop directly next to the trusted peer: fall back to that peer.
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "10.1.2.3".parse().unwrap());
+        h.insert("x-forwarded-for", "9.9.9.9, unknown".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("10.1.2.3".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn match_all_ranges_are_never_trusted_proxies() {
+        use super::valid_trusted_proxy_entry;
+        assert!(!valid_trusted_proxy_entry("0.0.0.0/0"));
+        assert!(!valid_trusted_proxy_entry("::/0"));
+        assert!(valid_trusted_proxy_entry("10.0.0.0/8"));
+        assert!(valid_trusted_proxy_entry("127.0.0.1"));
+        // Even if one is stored, it is dropped and the mode stays disabled.
+        let c = cfg("custom", "0.0.0.0/0, ::/0", "X-Forwarded-For");
+        assert!(c.effective_trusted_cidrs().is_empty());
+        assert!(!c.is_enabled());
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "203.0.113.9".parse().unwrap());
+        h.insert("x-forwarded-for", "10.9.9.9".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("203.0.113.9".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_match_their_ipv4_entry() {
+        let c = cfg("cloudflare_tunnel", "", "");
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "::ffff:127.0.0.1".parse().unwrap());
+        h.insert("cf-connecting-ip", "85.242.10.20".parse().unwrap());
+        assert_eq!(c.resolve_client_ip(&h, None), Some("85.242.10.20".parse::<IpAddr>().unwrap()));
+        // And via the TCP peer when nginx is not in front.
+        let mut direct = HeaderMap::new();
+        direct.insert("cf-connecting-ip", "85.242.10.20".parse().unwrap());
+        assert_eq!(
+            c.resolve_client_ip(&direct, Some("::ffff:127.0.0.1".parse().unwrap())),
+            Some("85.242.10.20".parse::<IpAddr>().unwrap())
+        );
     }
 
     #[test]

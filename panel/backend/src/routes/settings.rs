@@ -548,9 +548,11 @@ fn validate_trusted_proxy_updates(body: &HashMap<String, String>) -> Result<(), 
             .split(',')
             .map(str::trim)
             .filter(|e| !e.is_empty())
-            .find(|e| !crate::helpers::valid_panel_ip_entry(e))
+            .find(|e| !crate::helpers::valid_trusted_proxy_entry(e))
     {
-        return Err(format!("Invalid IP or CIDR in trusted_proxy_ips: {bad}"));
+        return Err(format!(
+            "Invalid IP or CIDR in trusted_proxy_ips: {bad} (a /0 range would trust every client)"
+        ));
     }
     if let Some(header) = body.get("trusted_proxy_header")
         && crate::helpers::normalize_trusted_proxy_header(header).is_none()

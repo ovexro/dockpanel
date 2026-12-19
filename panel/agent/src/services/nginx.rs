@@ -559,11 +559,13 @@ fn is_valid_ip_or_cidr(entry: &str) -> bool {
     if entry.is_empty() || entry.chars().any(|c| c.is_whitespace() || c == ';' || c == '{' || c == '}') {
         return false;
     }
+    // A /0 range would make every client a trusted proxy for the whole host, so it is
+    // refused for both families.
     match entry.split_once('/') {
         None => entry.parse::<std::net::IpAddr>().is_ok(),
         Some((net, bits)) => match (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) {
-            (Ok(std::net::IpAddr::V4(_)), Ok(b)) => b <= 32,
-            (Ok(std::net::IpAddr::V6(_)), Ok(b)) => b <= 128,
+            (Ok(std::net::IpAddr::V4(_)), Ok(b)) => (1..=32).contains(&b),
+            (Ok(std::net::IpAddr::V6(_)), Ok(b)) => (1..=128).contains(&b),
             _ => false,
         },
     }
@@ -2494,5 +2496,9 @@ mod tests {
         assert!(render_real_ip_conf(&cidrs, "X-Custom; return 200", true).is_err());
         assert!(render_real_ip_conf(&["127.0.0.1; return 200".into()], "CF-Connecting-IP", true).is_err());
         assert!(render_real_ip_conf(&["10.0.0.1/33".into()], "CF-Connecting-IP", true).is_err());
+        // A /0 range trusts every client on the host, for both families.
+        assert!(render_real_ip_conf(&["0.0.0.0/0".into()], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&["::/0".into()], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&["10.0.0.0/8".into()], "CF-Connecting-IP", true).is_ok());
     }
 }
