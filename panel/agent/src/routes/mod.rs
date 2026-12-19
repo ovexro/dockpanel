@@ -35,6 +35,7 @@ pub mod ssl_registry;
 pub mod system;
 pub mod terminal;
 pub mod updates;
+pub mod usage;
 pub mod volume_backup;
 pub mod wordpress;
 

@@ -4260,6 +4260,9 @@ pub async fn enable_sftp(
         return Err(agent_error("SFTP nginx/pool rebuild", e));
     }
     resync_site_crons(&state.db, &agent, id, &site.domain).await;
+    if let Err(e) = crate::routes::account_ssh_keys::sync_keys_for_site(&state, site.user_id, &site.domain, uid, &agent).await {
+        tracing::warn!("Could not sync account SSH keys for {}: {e}", site.domain);
+    }
 
     let ip = crate::routes::client_ip(&headers);
     tracing::info!("SFTP enabled for {} (uid={uid})", site.domain);

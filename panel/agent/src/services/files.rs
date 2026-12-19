@@ -16,6 +16,7 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: String,
+    pub mode: String,
 }
 
 #[derive(serde::Serialize)]
@@ -333,6 +334,12 @@ pub async fn list_directory(target: &SitePath, site_root: Option<&Path>) -> Resu
         let meta = entry.metadata().await.ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.as_ref()
+                .map(|m| format!("{:04o}", m.permissions().mode() & 0o7777))
+                .unwrap_or_else(|| "0000".to_string())
+        };
         let modified = meta
             .as_ref()
             .and_then(|m| m.modified().ok())
@@ -365,6 +372,7 @@ pub async fn list_directory(target: &SitePath, site_root: Option<&Path>) -> Resu
             is_dir,
             size,
             modified,
+            mode,
         });
     }
 
@@ -698,6 +706,441 @@ pub async fn delete_entry(target: &SitePath) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a 3- or 4-digit octal permission string (`644`, `0755`, etc.) capped at `0o777`.
+/// Refuses setuid/setgid/sticky bits so tenants can never grant privilege elevation.
+pub fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4 || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err("Mode must be a 3- or 4-digit octal number (e.g. 0644, 0755)".into());
+    }
+    let val = u32::from_str_radix(trimmed, 8)
+        .map_err(|_| "Invalid octal mode".to_string())?;
+    if val > 0o777 {
+        return Err("Special permission bits (setuid/setgid/sticky) are not allowed (max 0777)".into());
+    }
+    Ok(val)
+}
+
+/// Change permissions on a file or directory (optionally recursive) through the
+/// symlink-refusing `O_NOFOLLOW` + `fchmod` path.
+pub async fn chmod_entry(target: &SitePath, mode: u32, recursive: bool) -> Result<usize, String> {
+    if mode > 0o777 {
+        return Err("Special permission bits are not allowed (max 0777)".into());
+    }
+    if !target.path().exists() {
+        return Err("Path does not exist".into());
+    }
+    let root = target.root.clone();
+    let path = target.path.clone();
+    tokio::task::spawn_blocking(move || {
+        let sp = SitePath { root: root.clone(), path: path.clone() };
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("Cannot stat: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("Cannot chmod a symlink".into());
+        }
+        if meta.is_file() {
+            let file = sp.open_file().map_err(|e| format!("Cannot open file: {e}"))?;
+            if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                return Err(format!("chmod failed: {}", io::Error::last_os_error()));
+            }
+            return Ok(1usize);
+        }
+        if !meta.is_dir() {
+            return Err("Unsupported file type".into());
+        }
+        let dir = sp.open_dir().map_err(|e| format!("Cannot open directory: {e}"))?;
+        if unsafe { libc::fchmod(dir.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(format!("chmod failed: {}", io::Error::last_os_error()));
+        }
+        if !recursive {
+            return Ok(1usize);
+        }
+        const MAX_ITEMS: usize = 50_000;
+        let mut count = 1usize;
+        let mut stack: Vec<(File, usize)> = vec![(dir, 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth >= 64 || count >= MAX_ITEMS {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(at(&cur, ".")) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if count >= MAX_ITEMS {
+                    break;
+                }
+                let child = at(&cur, entry.file_name());
+                let Ok(cmeta) = std::fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if cmeta.file_type().is_symlink() {
+                    continue;
+                }
+                if cmeta.is_dir() {
+                    if let Ok(sub) = open_dir_nofollow(&child) {
+                        if unsafe { libc::fchmod(sub.as_raw_fd(), mode as libc::mode_t) } == 0 {
+                            count += 1;
+                        }
+                        stack.push((sub, depth + 1));
+                    }
+                } else if cmeta.is_file() {
+                    if let Ok(f) = open_regular(OpenOptions::new().read(true), &child) {
+                        if unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) } == 0 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("chmod task failed: {e}"))?
+}
+
+/// Copy a file or directory recursively within the same site root, refusing symlinks
+/// and preventing self-nesting.
+pub async fn copy_entry(from: &SitePath, to: &SitePath) -> Result<(), String> {
+    if !from.path().exists() {
+        return Err("Source does not exist".into());
+    }
+    if to.path().exists() {
+        return Err("Destination already exists".into());
+    }
+    if to.path().starts_with(from.path()) {
+        return Err("Cannot copy a directory into itself".into());
+    }
+    let src_root = from.root.clone();
+    let src_path = from.path.clone();
+    let dst_root = to.root.clone();
+    let dst_path = to.path.clone();
+    tokio::task::spawn_blocking(move || {
+        let owner = crate::services::site_user::of_path(&dst_root).map(|u| u.ids());
+        copy_recursive(&src_root, &src_path, &dst_root, &dst_path, owner, 0)
+    })
+    .await
+    .map_err(|e| format!("Copy task failed: {e}"))?
+}
+
+fn copy_recursive(
+    src_root: &Path,
+    src: &Path,
+    dst_root: &Path,
+    dst: &Path,
+    owner: Option<(u32, u32)>,
+    depth: usize,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if depth > 64 {
+        return Err("Directory nesting too deep".into());
+    }
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("Copy failed: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Copying symlinks is not supported".into());
+    }
+    if meta.is_file() {
+        let sp_src = SitePath { root: src_root.to_path_buf(), path: src.to_path_buf() };
+        let sp_dst = SitePath { root: dst_root.to_path_buf(), path: dst.to_path_buf() };
+        let mut reader = sp_src.open_file().map_err(|e| format!("Copy read failed: {e}"))?;
+        let (dir, leaf) = sp_dst.open_parent(true).map_err(|e| format!("Copy dest failed: {e}"))?;
+        let mode = meta.permissions().mode() & 0o777;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(at(&dir, leaf))
+            .map_err(|e| format!("Copy write failed: {e}"))?;
+        std::io::copy(&mut reader, &mut writer).map_err(|e| format!("Copy write failed: {e}"))?;
+        if let Some((uid, gid)) = owner {
+            let _ = unsafe { libc::fchown(writer.as_raw_fd(), uid, gid) };
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let sp_dst = SitePath { root: dst_root.to_path_buf(), path: dst.to_path_buf() };
+        let (parent, leaf) = sp_dst.open_parent(true).map_err(|e| format!("Copy mkdir failed: {e}"))?;
+        let target_dir = at(&parent, &leaf);
+        std::fs::create_dir(&target_dir).map_err(|e| format!("Copy mkdir failed: {e}"))?;
+        if let Ok(d) = open_dir_nofollow(&target_dir) {
+            let mode = meta.permissions().mode() & 0o777;
+            let _ = unsafe { libc::fchmod(d.as_raw_fd(), mode as libc::mode_t) };
+            if let Some((uid, gid)) = owner {
+                let _ = unsafe { libc::fchown(d.as_raw_fd(), uid, gid) };
+            }
+        }
+        let sp_src = SitePath { root: src_root.to_path_buf(), path: src.to_path_buf() };
+        let dir = sp_src.open_dir().map_err(|e| format!("Copy readdir failed: {e}"))?;
+        let rd = std::fs::read_dir(at(&dir, ".")).map_err(|e| format!("Copy readdir failed: {e}"))?;
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let child_src = src.join(&name);
+            if std::fs::symlink_metadata(&child_src)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            copy_recursive(src_root, &child_src, dst_root, &dst.join(&name), owner, depth + 1)?;
+        }
+        return Ok(());
+    }
+    Err("Unsupported file type".into())
+}
+
+/// Validate a single archive member path against zip-slip / tar-slip.
+pub fn validate_archive_entry_path(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("Archive contains unsafe path: {raw}"));
+    }
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return Err(format!("Archive contains path traversal: {raw}")),
+        }
+    }
+    Ok(())
+}
+
+/// Compress one or more site-relative paths into a `.tar.gz` or `.zip` archive inside the site root.
+pub async fn compress_entries(
+    domain: &str,
+    rel_paths: &[String],
+    dest_rel: &str,
+    format: &str,
+) -> Result<serde_json::Value, String> {
+    if rel_paths.is_empty() {
+        return Err("At least one file or directory must be selected".into());
+    }
+    if rel_paths.len() > 200 {
+        return Err("Maximum 200 items per archive operation".into());
+    }
+    let dest = resolve_safe_path(domain, dest_rel)?;
+    if dest.path().exists() {
+        return Err("Destination already exists".into());
+    }
+    let site_root = PathBuf::from(format!("{WEBROOT}/{domain}"))
+        .canonicalize()
+        .map_err(|_| format!("Site root does not exist: {WEBROOT}/{domain}"))?;
+
+    let mut checked_rel: Vec<String> = Vec::with_capacity(rel_paths.len());
+    for p in rel_paths {
+        let sp = resolve_safe_child(domain, p)?;
+        if !sp.path().exists() {
+            return Err(format!("Source does not exist: {p}"));
+        }
+        let rel = sp
+            .path()
+            .strip_prefix(&site_root)
+            .map_err(|_| "Path outside site root".to_string())?
+            .to_string_lossy()
+            .to_string();
+        if rel.is_empty() || rel.starts_with('-') {
+            return Err(format!("Invalid archive member name: {p}"));
+        }
+        checked_rel.push(rel);
+    }
+
+    let dest_str = dest.path().to_string_lossy().to_string();
+    let root_str = site_root.to_string_lossy().to_string();
+
+    let output = match format {
+        "tar.gz" | "tgz" => {
+            let mut cmd = crate::safe_cmd::safe_command("tar");
+            cmd.arg("-czf")
+                .arg(&dest_str)
+                .arg("-C")
+                .arg(&root_str)
+                .arg("--");
+            for r in &checked_rel {
+                cmd.arg(r);
+            }
+            cmd.output()
+                .await
+                .map_err(|e| format!("Failed to run tar: {e}"))?
+        }
+        "zip" => {
+            let mut cmd = crate::safe_cmd::safe_command("zip");
+            cmd.current_dir(&site_root)
+                .arg("-ry")
+                .arg("-q")
+                .arg(&dest_str)
+                .arg("--");
+            for r in &checked_rel {
+                cmd.arg(r);
+            }
+            cmd.output()
+                .await
+                .map_err(|e| format!("Failed to run zip (is the zip package installed?): {e}"))?
+        }
+        _ => return Err("Unsupported archive format (use 'zip' or 'tar.gz')".into()),
+    };
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(dest.path());
+        return Err(format!(
+            "Archive creation failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    if let Some(user) = crate::services::site_user::of_path(&site_root) {
+        let (uid, gid) = user.ids();
+        if let Ok(f) = dest.open_file() {
+            let _ = unsafe { libc::fchown(f.as_raw_fd(), uid, gid) };
+        }
+    }
+    let size = std::fs::symlink_metadata(dest.path()).map(|m| m.len()).unwrap_or(0);
+    Ok(serde_json::json!({
+        "success": true,
+        "destination": dest_rel,
+        "size": size,
+        "count": checked_rel.len(),
+    }))
+}
+
+/// Extract a `.zip`, `.tar.gz`, `.tgz`, or `.tar` archive into `dest_dir` inside the site root.
+/// Refuses any archive containing path traversal, absolute paths, symlinks, hardlinks, or >10,000 entries.
+pub async fn extract_archive(
+    domain: &str,
+    archive: &SitePath,
+    dest_dir: &SitePath,
+) -> Result<serde_json::Value, String> {
+    const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+    if !archive.path().exists() || !archive.path().is_file() {
+        return Err("File not found".into());
+    }
+    if !dest_dir.path().exists() {
+        std::fs::create_dir_all(dest_dir.path())
+            .map_err(|e| format!("Failed to create extraction directory: {e}"))?;
+    }
+    if !dest_dir.path().is_dir() {
+        return Err("Extraction target is not a directory".into());
+    }
+
+    let archive_str = archive.path().to_string_lossy().to_string();
+    let dest_str = dest_dir.path().to_string_lossy().to_string();
+    let lower = archive_str.to_lowercase();
+    let is_zip = lower.ends_with(".zip");
+    let is_tar = lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar");
+    if !is_zip && !is_tar {
+        return Err("Unsupported archive format (supported: .zip, .tar.gz, .tgz, .tar)".into());
+    }
+
+    // Pre-scan archive entries before extracting anything.
+    let entry_count = if is_zip {
+        let list = crate::safe_cmd::safe_command("unzip")
+            .args(["-Z", "-1", &archive_str])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to inspect zip (is unzip installed?): {e}"))?;
+        if !list.status.success() {
+            return Err(format!(
+                "Invalid zip archive: {}",
+                String::from_utf8_lossy(&list.stderr).trim()
+            ));
+        }
+        // Also check permissions/types via `unzip -Z` to reject symlinks ('l').
+        let modes = crate::safe_cmd::safe_command("unzip")
+            .args(["-Z", &archive_str])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to inspect zip metadata: {e}"))?;
+        for line in String::from_utf8_lossy(&modes.stdout).lines() {
+            if line.starts_with('l') {
+                return Err("Archive contains symlinks, which are refused for security".into());
+            }
+        }
+        let mut count = 0usize;
+        for line in String::from_utf8_lossy(&list.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(format!("Archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"));
+            }
+            validate_archive_entry_path(trimmed)?;
+        }
+        count
+    } else {
+        let list = crate::safe_cmd::safe_command("tar")
+            .args(["-tvf", &archive_str])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to inspect tar archive: {e}"))?;
+        if !list.status.success() {
+            return Err(format!(
+                "Invalid tar archive: {}",
+                String::from_utf8_lossy(&list.stderr).trim()
+            ));
+        }
+        let mut count = 0usize;
+        for line in String::from_utf8_lossy(&list.stdout).lines() {
+            if line.is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(format!("Archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"));
+            }
+            let first = line.chars().next().unwrap_or('?');
+            if matches!(first, 'l' | 'h' | 'c' | 'b' | 'p') {
+                return Err("Archive contains links or special files, which are refused for security".into());
+            }
+            // Standard `tar -tvf` has 5 whitespace columns before the member path.
+            let member = line.split_whitespace().nth(5).unwrap_or("");
+            validate_archive_entry_path(member)?;
+        }
+        count
+    };
+
+    // Perform extraction
+    let out = if is_zip {
+        crate::safe_cmd::safe_command("unzip")
+            .args(["-o", "-q", &archive_str, "-d", &dest_str])
+            .output()
+            .await
+            .map_err(|e| format!("Extraction failed: {e}"))?
+    } else {
+        crate::safe_cmd::safe_command("tar")
+            .args([
+                "--no-same-owner",
+                "--no-same-permissions",
+                "-xf",
+                &archive_str,
+                "-C",
+                &dest_str,
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Extraction failed: {e}"))?
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "Archive extraction failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    // Strip any SUID/SGID bits and hand extracted files to the site owner.
+    let _ = crate::safe_cmd::safe_command("chmod")
+        .args(["-R", "u-s,g-s", &dest_str])
+        .output()
+        .await;
+    if let Some(user) = crate::services::site_user::of(domain) {
+        let _ = crate::safe_cmd::safe_command("chown")
+            .args(["-R", &user.owner(), &dest_str])
+            .output()
+            .await;
+    }
+
+    Ok(serde_json::json!({
+        "success": true,
+        "extracted": entry_count,
+    }))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -746,6 +1189,18 @@ mod tests {
         assert!(resolve_within(&base, "../../etc/passwd").is_err());
         assert!(resolve_within(&base, "a/../../../etc/passwd").is_err());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn octal_mode_and_archive_entry_guards_reject_unsafe_inputs() {
+        assert_eq!(parse_octal_mode("0644").unwrap(), 0o644);
+        assert_eq!(parse_octal_mode("755").unwrap(), 0o755);
+        assert!(parse_octal_mode("4755").is_err());
+        assert!(parse_octal_mode("0899").is_err());
+        assert!(validate_archive_entry_path("public/index.html").is_ok());
+        assert!(validate_archive_entry_path("../etc/passwd").is_err());
+        assert!(validate_archive_entry_path("/etc/passwd").is_err());
+        assert!(validate_archive_entry_path("a/../../b").is_err());
     }
 
     // Normal creates must still work.

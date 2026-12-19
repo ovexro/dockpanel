@@ -242,6 +242,7 @@ async fn main() {
         .merge(routes::services::router())
         .merge(routes::iac::router())
         .merge(routes::updates::router())
+        .merge(routes::usage::router())
         .merge(routes::panel_update::router())
         .merge(routes::diagnostics::router())
         .merge(routes::mail::router())

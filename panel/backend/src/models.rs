@@ -149,6 +149,7 @@ pub struct Site {
     pub sftp_enabled: bool,
     pub sftp_uid: Option<i32>,
     pub sftp_gid: Option<i32>,
+    pub ssh_shell_enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -117,6 +117,7 @@ const Users = lazyRetry(() => import("./pages/Users"));
 const ContainerPolicies = lazyRetry(() => import("./pages/ContainerPolicies"));
 const System = lazyRetry(() => import("./pages/System"));
 const Telemetry = lazyRetry(() => import("./pages/Telemetry"));
+const Usage = lazyRetry(() => import("./pages/Usage"));
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
@@ -142,6 +143,7 @@ createRoot(document.getElementById("root")!).render(
               <Route path="/sites/:id/crons" element={<Crons />} />
               <Route path="/sites/:id/deploy" element={<Deploy />} />
               <Route path="/sites/:id/wordpress" element={<WordPress />} />
+              <Route path="/usage" element={<Usage />} />
               <Route path="/wordpress-toolkit" element={<WordPressToolkit />} />
               <Route path="/cdn" element={<Cdn />} />
               <Route path="/dns" element={<Dns />} />
