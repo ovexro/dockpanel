@@ -607,6 +607,7 @@ pub async fn callback(
     .bind(&ua)
     .execute(&state.db)
     .await;
+    super::auth::record_last_login(&state.db, user.id, ip.as_deref().unwrap_or("unknown")).await;
 
     crate::services::activity::log_activity(
         &state.db, user.id, &user.email, "auth.oauth_login",
