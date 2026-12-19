@@ -59,6 +59,7 @@ pub struct ExternalDbServer {
     pub last_check_ok: Option<bool>,
     pub last_check_message: Option<String>,
     pub database_count: i64,
+    pub is_local_mysql: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -69,6 +70,7 @@ const SELECT_SERVER: &str = "SELECT eds.id, eds.server_id, s.name AS server_name
      eds.maintenance_db, eds.user_host, eds.server_version, eds.can_provision, \
      eds.last_checked_at, eds.last_check_ok, eds.last_check_message, \
      (SELECT COUNT(*) FROM databases d WHERE d.external_server_id = eds.id) AS database_count, \
+     EXISTS(SELECT 1 FROM servers ls WHERE ls.local_mysql_server_id = eds.id) AS is_local_mysql, \
      eds.created_at, eds.updated_at \
      FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id";
 
@@ -405,6 +407,19 @@ pub async fn update(
         .unwrap_or(&current.user_host)
         .to_string();
     validate_common(&host, port, &tls_mode, &maintenance_db, &user_host)?;
+
+    // A tracked Local MySQL registration backs self-service native MySQL for
+    // every site owner on that host, so its address/port/login host cannot be
+    // repointed to another machine even while database_count == 0.
+    if current.is_local_mysql
+        && (host != current.host || port != current.port || user_host != current.user_host)
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This server is managed as Local MySQL, so its host, port and login host cannot change. \
+             Reconnect Local MySQL if the host port changed, or register a separate external server.",
+        ));
+    }
 
     // Repointing a server that live apps use would move them to a different
     // machine without a word. The login host part is locked too: provisioned
@@ -816,6 +831,261 @@ fn describe(e: &crate::services::agent::AgentError) -> String {
     }
 }
 
+/// Default display name for a host's auto-registered native MySQL server.
+fn local_mysql_display_name(server_name: Option<&str>, is_local: bool) -> String {
+    let base = if is_local {
+        "Local MySQL".to_string()
+    } else if let Some(name) = server_name.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("Local MySQL ({name})")
+    } else {
+        "Local MySQL".to_string()
+    };
+    if base.len() <= 100 {
+        base
+    } else {
+        base.chars().take(100).collect()
+    }
+}
+
+/// Enforce the same immutability safeguard as `update` when reconnecting the
+/// tracked native local MySQL server while managed databases still reference it.
+fn validate_local_mysql_reconnect_target(
+    existing_host: &str,
+    existing_port: i32,
+    existing_user_host: &str,
+    new_port: i32,
+    database_count: i64,
+) -> Result<(), ApiError> {
+    if database_count > 0
+        && (existing_host != "127.0.0.1"
+            || existing_port != new_port
+            || existing_user_host != "127.0.0.1")
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!(
+                "{database_count} database(s) use this Local MySQL registration, so its host, port and login host \
+                 cannot change on reconnect. Update or register the new target as a separate server instead."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Look up the DockPanel-tracked native local MySQL registration for `server_id`.
+/// Never matches arbitrary manually registered loopback MySQL rows.
+pub(crate) async fn find_local_mysql_server(
+    db: &sqlx::PgPool,
+    server_id: Uuid,
+) -> Result<Option<(Uuid, String, Option<bool>)>, ApiError> {
+    sqlx::query_as(
+        "SELECT eds.id, eds.name, eds.can_provision FROM servers s \
+         JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+         WHERE s.id = $1 AND eds.engine = 'mysql'",
+    )
+    .bind(server_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("find local mysql server", e))
+}
+
+/// Refuse uninstalling native MySQL while any managed database row still
+/// references this host's tracked native MySQL server.
+pub(crate) async fn ensure_local_mysql_unused(
+    db: &sqlx::PgPool,
+    server_id: Uuid,
+) -> Result<(), ApiError> {
+    let names: Vec<(String,)> = sqlx::query_as(
+        "SELECT d.name FROM databases d \
+         JOIN servers s ON d.external_server_id = s.local_mysql_server_id \
+         WHERE s.id = $1 \
+         ORDER BY d.name LIMIT 20",
+    )
+    .bind(server_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| internal_error("check local mysql databases", e))?;
+    if !names.is_empty() {
+        let list = names
+            .into_iter()
+            .map(|(n,)| n)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!(
+                "These databases still use Local MySQL: {list}. Delete or unlink them first."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove this server's tracked native local MySQL row if no remaining databases
+/// reference it (called after native MySQL uninstall). Leaves manual loopback
+/// registrations untouched. `ON DELETE SET NULL` clears `servers.local_mysql_server_id`.
+pub(crate) async fn delete_unused_local_mysql_servers(db: &sqlx::PgPool, server_id: Uuid) {
+    let _ = sqlx::query(
+        "DELETE FROM external_db_servers eds \
+         WHERE eds.id = (SELECT local_mysql_server_id FROM servers WHERE id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.external_server_id = eds.id)",
+    )
+    .bind(server_id)
+    .execute(db)
+    .await;
+}
+
+/// Register or update this server's tracked native loopback MySQL entry in
+/// `external_db_servers` after the agent bootstraps and verifies the
+/// loopback-only management login. Never overwrites a manually registered entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upsert_local_mysql_server(
+    db: &sqlx::PgPool,
+    jwt_secret: &str,
+    user_id: Uuid,
+    server_id: Uuid,
+    port: i32,
+    admin_user: &str,
+    admin_password: &str,
+    server_version: Option<&str>,
+    check_message: &str,
+) -> Result<ExternalDbServer, ApiError> {
+    if !is_valid_identifier(admin_user, 128) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid admin user name"));
+    }
+    if !is_valid_password(admin_password) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid admin password"));
+    }
+    if !(1..=65535).contains(&port) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid MySQL port"));
+    }
+    let admin_password_enc = crate::services::secrets_crypto::encrypt_credential(
+        admin_password,
+        jwt_secret,
+    )
+    .map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Encryption failed: {e}"),
+        )
+    })?;
+
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| internal_error("begin local mysql upsert tx", e))?;
+
+    let existing: Option<(Uuid, String, i32, String, i64)> = sqlx::query_as(
+        "SELECT eds.id, eds.host, eds.port, eds.user_host, \
+                (SELECT COUNT(*)::bigint FROM databases d WHERE d.external_server_id = eds.id) \
+         FROM servers s \
+         JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+         WHERE s.id = $1 FOR UPDATE OF s, eds",
+    )
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| internal_error("lookup tracked local mysql server", e))?;
+
+    let id = if let Some((existing_id, existing_host, existing_port, existing_user_host, db_count)) = existing {
+        validate_local_mysql_reconnect_target(
+            &existing_host,
+            existing_port,
+            &existing_user_host,
+            port,
+            db_count,
+        )?;
+        sqlx::query(
+            "UPDATE external_db_servers \
+             SET host = '127.0.0.1', port = $1, admin_user = $2, admin_password_enc = $3, \
+                 maintenance_db = 'mysql', user_host = '127.0.0.1', \
+                 server_version = COALESCE($4, server_version), \
+                 can_provision = true, last_checked_at = NOW(), \
+                 last_check_ok = true, last_check_message = $5, updated_at = NOW() \
+             WHERE id = $6",
+        )
+        .bind(port)
+        .bind(admin_user)
+        .bind(&admin_password_enc)
+        .bind(server_version)
+        .bind(check_message)
+        .bind(existing_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal_error("update local mysql server", e))?;
+        existing_id
+    } else {
+        let srv: Option<(String, bool)> =
+            sqlx::query_as("SELECT name, is_local FROM servers WHERE id = $1 FOR UPDATE")
+                .bind(server_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| internal_error("lookup server name", e))?;
+        let base_name = match srv {
+            Some((n, is_local)) => local_mysql_display_name(Some(&n), is_local),
+            None => local_mysql_display_name(None, true),
+        };
+        let short = &server_id.simple().to_string()[..8];
+        let fallback_name = format!("Local MySQL ({short})");
+        let port_name = format!("Local MySQL ({short}-{port})");
+
+        let mut inserted: Option<Uuid> = None;
+        for candidate in [&base_name, &fallback_name, &port_name] {
+            match sqlx::query_as::<_, (Uuid,)>(
+                "INSERT INTO external_db_servers \
+                 (user_id, server_id, name, engine, host, port, tls_mode, \
+                  admin_user, admin_password_enc, maintenance_db, user_host, \
+                  server_version, can_provision, last_checked_at, last_check_ok, last_check_message) \
+                 VALUES ($1, $2, $3, 'mysql', '127.0.0.1', $4, 'prefer', \
+                         $5, $6, 'mysql', '127.0.0.1', $7, true, NOW(), true, $8) \
+                 ON CONFLICT (name) DO NOTHING \
+                 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(server_id)
+            .bind(candidate)
+            .bind(port)
+            .bind(admin_user)
+            .bind(&admin_password_enc)
+            .bind(server_version)
+            .bind(check_message)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| internal_error("insert local mysql server", e))?
+            {
+                Some((new_id,)) => {
+                    inserted = Some(new_id);
+                    break;
+                }
+                None => continue,
+            }
+        }
+        let new_id = inserted.ok_or_else(|| {
+            err(
+                StatusCode::CONFLICT,
+                "A Local MySQL server entry with that name already exists",
+            )
+        })?;
+        sqlx::query("UPDATE servers SET local_mysql_server_id = $1 WHERE id = $2")
+            .bind(new_id)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal_error("link tracked local mysql server", e))?;
+        new_id
+    };
+
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("commit local mysql upsert tx", e))?;
+
+    sqlx::query_as::<_, ExternalDbServer>(&format!("{SELECT_SERVER} WHERE eds.id = $1"))
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| internal_error("fetch local mysql server", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,5 +1129,23 @@ mod tests {
         assert!(is_valid_user_host("10.0.%"));
         assert!(!is_valid_user_host("a'b"));
         assert!(!is_valid_user_host(""));
+    }
+
+    #[test]
+    fn local_mysql_display_names_are_clean_and_bounded() {
+        assert_eq!(local_mysql_display_name(Some("Local Server"), true), "Local MySQL");
+        assert_eq!(local_mysql_display_name(Some("app-01"), false), "Local MySQL (app-01)");
+        assert_eq!(local_mysql_display_name(Some("  "), false), "Local MySQL");
+        let huge = "x".repeat(200);
+        assert!(local_mysql_display_name(Some(&huge), false).len() <= 100);
+    }
+
+    #[test]
+    fn reconnect_target_guard_locks_host_port_and_user_host_when_in_use() {
+        assert!(validate_local_mysql_reconnect_target("127.0.0.1", 3306, "127.0.0.1", 3306, 3).is_ok());
+        assert!(validate_local_mysql_reconnect_target("127.0.0.1", 3306, "%", 3307, 0).is_ok());
+        assert!(validate_local_mysql_reconnect_target("127.0.0.1", 3306, "127.0.0.1", 3307, 1).is_err());
+        assert!(validate_local_mysql_reconnect_target("127.0.0.1", 3306, "%", 3306, 2).is_err());
+        assert!(validate_local_mysql_reconnect_target("10.0.0.5", 3306, "127.0.0.1", 3306, 1).is_err());
     }
 }

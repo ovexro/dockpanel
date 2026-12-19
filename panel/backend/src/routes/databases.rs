@@ -103,6 +103,100 @@ pub struct Database {
     pub external_host: Option<String>,
 }
 
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct LocalDbServer {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub name: String,
+    pub engine: String,
+    pub server_version: Option<String>,
+}
+
+/// Whether a non-admin site owner may provision a database on an external server.
+///
+/// Non-admins can only provision new databases (`provisioned`) on the host's
+/// tracked native Local MySQL server (`servers.local_mysql_server_id`), never
+/// link existing databases or touch manually registered external DB servers.
+fn can_non_admin_use_external_server(
+    is_tracked_local_mysql: bool,
+    mode: &str,
+    requested_engine: Option<&str>,
+) -> bool {
+    is_tracked_local_mysql
+        && mode == "provisioned"
+        && requested_engine.map_or(true, |e| e == "mysql")
+}
+
+/// Shared predicate defining a valid, provisionable native host Local MySQL
+/// registration. Requires `servers s` and `external_db_servers eds` in scope:
+/// tracked by `s.local_mysql_server_id`, pinned to the same host, MySQL engine,
+/// loopback address only, admin credentials stored, and not marked non-provisionable.
+const TRACKED_LOCAL_MYSQL_PREDICATE: &str = "eds.id = s.local_mysql_server_id \
+    AND eds.server_id = s.id \
+    AND eds.engine = 'mysql' \
+    AND lower(eds.host) IN ('127.0.0.1', 'localhost', '::1') \
+    AND eds.admin_password_enc IS NOT NULL \
+    AND COALESCE(eds.can_provision, true)";
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct DatabaseSiteOption {
+    pub id: Uuid,
+    pub domain: String,
+    pub server_id: Option<Uuid>,
+}
+
+/// GET /api/databases/local-servers — List native host MySQL servers available
+/// for self-service database provisioning on servers where the caller owns a site
+/// (or servers managed by an admin). Returns minimal non-sensitive metadata only.
+pub async fn list_local_servers(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> Result<Json<Vec<LocalDbServer>>, ApiError> {
+    let rows: Vec<LocalDbServer> = sqlx::query_as(&format!(
+        "SELECT eds.id, s.id AS server_id, eds.name, eds.engine, eds.server_version \
+         FROM servers s \
+         JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+         WHERE {TRACKED_LOCAL_MYSQL_PREDICATE} \
+           AND ( \
+             EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.role = 'admin' AND (s.is_local OR s.user_id = u.id)) \
+             OR EXISTS (SELECT 1 FROM sites st WHERE st.server_id = s.id AND st.user_id = $1) \
+           ) \
+         ORDER BY eds.name",
+    ))
+    .bind(claims.sub)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list local db servers", e))?;
+
+    Ok(Json(rows))
+}
+
+/// GET /api/databases/sites — Sites the caller may target on the Databases page.
+///
+/// Admins follow the active server selector (`ServerScope`), matching `/api/sites`.
+/// Non-admins have no server switcher and cannot set `X-Server-Id` for remote
+/// servers they do not own, so they receive all sites they own across hosts.
+pub async fn list_sites(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    ServerScope(server_id, _agent): ServerScope,
+) -> Result<Json<Vec<DatabaseSiteOption>>, ApiError> {
+    let all_owned_hosts = claims.role != "admin";
+    let rows: Vec<DatabaseSiteOption> = sqlx::query_as(
+        "SELECT id, domain, server_id FROM sites \
+         WHERE user_id = $1 AND ($3 OR server_id = $2) \
+         ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .bind(all_owned_hosts)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list database sites", e))?;
+
+    Ok(Json(rows))
+}
+
 /// GET /api/databases — List all databases for the current user.
 pub async fn list(
     State(state): State<AppState>,
@@ -111,15 +205,15 @@ pub async fn list(
     Query(params): Query<ListQuery>,
 ) -> Result<Json<Vec<Database>>, ApiError> {
     let (limit, offset) = paginate(params.limit, params.offset);
+    let all_owned_hosts = claims.role != "admin";
 
     // Same admin-widening create() already grants (helpers::SITE_CALLER_PREDICATE) —
     // without it, a database an admin creates on a tenant's site via the local-box
     // arm becomes invisible to its own creator (v2.216.0 audit finding).
     //
-    // LEFT JOIN both possible owner tables and COALESCE: a row has exactly one
-    // non-null owner FK (chk_databases_owner), so each row matches at most one
-    // owner across the two joins and COALESCE picks whichever is present — one
-    // query covers site-owned and stack-owned databases without a UNION.
+    // Non-admins have no server switcher (ServerContext defaults to local and
+    // ServerScope rejects foreign remote headers), so their own rows are returned
+    // across all hosts where they own a site.
     let dbs: Vec<Database> = sqlx::query_as(
         "SELECT d.id, d.site_id, d.stack_id, d.name, d.engine, d.db_user, d.container_id, d.port, d.created_at, \
          d.external_server_id, d.external_mode, eds.name AS external_server_name, eds.host AS external_host \
@@ -127,15 +221,20 @@ pub async fn list(
          LEFT JOIN sites s ON d.site_id = s.id \
          LEFT JOIN docker_stacks st ON d.stack_id = st.id \
          LEFT JOIN external_db_servers eds ON d.external_server_id = eds.id \
-         WHERE (COALESCE(s.user_id, st.user_id) = $1 OR EXISTS (SELECT 1 FROM users u, servers sv \
-         WHERE u.id = $1 AND u.role = 'admin' AND sv.id = COALESCE(s.server_id, st.server_id) \
-         AND (sv.is_local OR sv.user_id = u.id))) \
-         AND COALESCE(s.server_id, st.server_id) = $2 ORDER BY d.created_at DESC LIMIT $3 OFFSET $4",
+         WHERE ( \
+           (COALESCE(s.user_id, st.user_id) = $1 AND ($5 OR COALESCE(s.server_id, st.server_id) = $2)) \
+           OR (EXISTS (SELECT 1 FROM users u, servers sv \
+               WHERE u.id = $1 AND u.role = 'admin' AND sv.id = COALESCE(s.server_id, st.server_id) \
+               AND (sv.is_local OR sv.user_id = u.id)) \
+               AND COALESCE(s.server_id, st.server_id) = $2) \
+         ) \
+         ORDER BY d.created_at DESC LIMIT $3 OFFSET $4",
     )
     .bind(claims.sub)
     .bind(server_id)
     .bind(limit)
     .bind(offset)
+    .bind(all_owned_hosts)
     .fetch_all(&state.db)
     .await
     .map_err(|e| internal_error("list databases", e))?;
@@ -152,11 +251,11 @@ async fn resolve_owner(
     site_id: Option<Uuid>,
     stack_id: Option<Uuid>,
     user_id: Uuid,
-) -> Result<(Option<Uuid>, String), ApiError> {
+) -> Result<(Option<Uuid>, String, Uuid), ApiError> {
     match (site_id, stack_id) {
         (Some(sid), None) => {
-            let row: Option<(Option<Uuid>, String)> = sqlx::query_as(&format!(
-                "SELECT s.server_id, s.domain FROM sites s WHERE {}",
+            let row: Option<(Option<Uuid>, String, Uuid)> = sqlx::query_as(&format!(
+                "SELECT s.server_id, s.domain, s.user_id FROM sites s WHERE {}",
                 crate::helpers::SITE_CALLER_PREDICATE
             ))
             .bind(sid)
@@ -167,8 +266,8 @@ async fn resolve_owner(
             row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))
         }
         (None, Some(kid)) => {
-            let row: Option<(Option<Uuid>, String)> = sqlx::query_as(&format!(
-                "SELECT st.server_id, st.name FROM docker_stacks st WHERE {}",
+            let row: Option<(Option<Uuid>, String, Uuid)> = sqlx::query_as(&format!(
+                "SELECT st.server_id, st.name, st.user_id FROM docker_stacks st WHERE {}",
                 crate::helpers::STACK_CALLER_PREDICATE
             ))
             .bind(kid)
@@ -197,7 +296,7 @@ pub async fn create(
     // container that does not exist on the owner's own machine, while the wrong
     // machine keeps the container and the port. The row that decides WHICH OWNER has
     // to decide WHICH HOST too.
-    let (owner_server_id, owner_label) =
+    let (owner_server_id, owner_label, owner_user_id) =
         resolve_owner(&state, body.site_id, body.stack_id, claims.sub).await?;
 
     let agent =
@@ -213,7 +312,7 @@ pub async fn create(
          LEFT JOIN docker_stacks st ON d.stack_id = st.id \
          WHERE COALESCE(s.user_id, st.user_id) = $1",
     )
-    .bind(claims.sub)
+    .bind(owner_user_id)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("create databases", e))?;
@@ -330,7 +429,7 @@ pub async fn create(
     }
 
     if body.external_server_id.is_some() {
-        return create_external(&state, &claims, &body, owner_server_id, &agent).await;
+        return create_external(&state, &claims, &body, owner_server_id, owner_user_id, &agent).await;
     }
 
     let engine = body.engine.as_deref().unwrap_or("postgres");
@@ -349,11 +448,10 @@ pub async fn create(
     let encrypted_password = crate::services::secrets_crypto::encrypt_credential(&password, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
-    // Atomically reserve one slot against the caller's reseller quota (if any). The old
-    // check-then-increment was TOCTOU-racy — concurrent creates all read the same stale
-    // `used_databases` and each incremented past `max`. A conditional UPDATE ... RETURNING
-    // makes the check and the increment one statement. Released on any failure below.
-    let reserved_quota = reserve_reseller_db_slot(&state, claims.sub).await?;
+    // Atomically reserve one slot against the site/stack owner's reseller quota (if any).
+    // Symmetric with remove() and sites::remove() so admin-assisted provisioning and
+    // deletion always charge and release the same reseller profile.
+    let reserved_quota = reserve_reseller_db_slot(&state, owner_user_id).await?;
 
     // Insert DB record first to atomically claim the port (unique index prevents races).
     // container_id is empty until the agent creates it.
@@ -375,7 +473,7 @@ pub async fn create(
     {
         Ok(r) => r,
         Err(e) => {
-            if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
             if e.to_string().contains("unique") || e.to_string().contains("duplicate") {
                 return Err(err(StatusCode::CONFLICT, "Port or database name conflict, please retry"));
             }
@@ -407,7 +505,7 @@ pub async fn create(
                 .bind(db_record.id)
                 .execute(&state.db)
                 .await;
-            if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
             return Err(agent_error("Database creation", e));
         }
     };
@@ -450,26 +548,62 @@ async fn create_external(
     claims: &crate::auth::Claims,
     body: &CreateDbRequest,
     owner_server_id: Option<Uuid>,
+    owner_user_id: Uuid,
     agent: &crate::services::agent::AgentHandle,
 ) -> Result<(StatusCode, Json<Database>), ApiError> {
     use crate::routes::external_db_servers::{admin_payload, agent_target, EXTERNAL_SERVER_CALLER_PREDICATE};
 
-    require_admin(&claims.role)?;
     let eds_id = body.external_server_id.ok_or_else(|| err(StatusCode::BAD_REQUEST, "external_server_id is required"))?;
+    let mode = body.external_mode.as_deref().unwrap_or("provisioned");
+    let is_admin = claims.role == "admin";
 
-    let eds: Option<(Option<Uuid>, Option<String>, String, String, String, i32, String, bool, Option<String>)> =
-        sqlx::query_as(&format!(
-            "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
-             (eds.admin_password_enc IS NOT NULL), eds.server_version \
-             FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id \
-             WHERE eds.id = $2 AND {EXTERNAL_SERVER_CALLER_PREDICATE}"
+    let is_tracked_local_mysql = if let Some(sid) = owner_server_id {
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM servers s \
+             JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+             WHERE s.id = $1 AND eds.id = $2 AND {TRACKED_LOCAL_MYSQL_PREDICATE})",
         ))
-        .bind(claims.sub)
+        .bind(sid)
         .bind(eds_id)
-        .fetch_optional(&state.db)
+        .fetch_one(&state.db)
         .await
-        .map_err(|e| internal_error("resolve external server", e))?;
-    let (pinned_to, pinned_name, server_name, engine, host, port, tls_mode, has_admin, version) =
+        .map_err(|e| internal_error("check local mysql server", e))?
+    } else {
+        false
+    };
+
+    if !is_admin && !can_non_admin_use_external_server(is_tracked_local_mysql, mode, body.engine.as_deref()) {
+        require_admin(&claims.role)?;
+    }
+
+    let eds: Option<(Option<Uuid>, Option<String>, String, String, String, i32, String, bool, Option<bool>, Option<String>)> =
+        if is_admin {
+            sqlx::query_as(&format!(
+                "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
+                 (eds.admin_password_enc IS NOT NULL), eds.can_provision, eds.server_version \
+                 FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id \
+                 WHERE eds.id = $2 AND {EXTERNAL_SERVER_CALLER_PREDICATE}"
+            ))
+            .bind(claims.sub)
+            .bind(eds_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("resolve external server", e))?
+        } else {
+            sqlx::query_as(&format!(
+                "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
+                 (eds.admin_password_enc IS NOT NULL), eds.can_provision, eds.server_version \
+                 FROM servers s \
+                 JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+                 WHERE s.id = $1 AND eds.id = $2 AND {TRACKED_LOCAL_MYSQL_PREDICATE}",
+            ))
+            .bind(owner_server_id)
+            .bind(eds_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("resolve local mysql server", e))?
+        };
+    let (pinned_to, pinned_name, server_name, engine, host, port, tls_mode, has_admin, can_provision, version) =
         eds.ok_or_else(|| err(StatusCode::NOT_FOUND, "External database server not found"))?;
 
     // A server pinned to one host is reachable (and was verified) from that host
@@ -497,7 +631,6 @@ async fn create_external(
         }
     }
 
-    let mode = body.external_mode.as_deref().unwrap_or("provisioned");
     let target = agent_target(&engine, &host, port, &tls_mode, version.as_deref());
 
     let (db_user, password, agent_path, agent_body) = match mode {
@@ -506,6 +639,12 @@ async fn create_external(
                 return Err(err(
                     StatusCode::BAD_REQUEST,
                     &format!("\"{server_name}\" has no admin login, so DockPanel cannot create databases on it. Link an existing database instead."),
+                ));
+            }
+            if can_provision == Some(false) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("\"{server_name}\" does not have permission to create databases. Update its admin privileges and test the connection again."),
                 ));
             }
             // MySQL caps a user name at 32 characters, and the login is named
@@ -549,7 +688,7 @@ async fn create_external(
     let encrypted_password = crate::services::secrets_crypto::encrypt_credential(&password, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
-    let reserved_quota = reserve_reseller_db_slot(state, claims.sub).await?;
+    let reserved_quota = reserve_reseller_db_slot(state, owner_user_id).await?;
 
     // Row first, like the container path: the partial unique index claims the
     // name on this server before anything is created remotely.
@@ -571,7 +710,7 @@ async fn create_external(
     {
         Ok(r) => r,
         Err(e) => {
-            if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(state, owner_user_id).await; }
             if e.to_string().contains("idx_databases_external_provisioned_name") {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -597,7 +736,7 @@ async fn create_external(
                 .await
             {
                 let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row_id).execute(&state.db).await;
-                if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+                if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
                 let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
                 return Err(sql_or_agent_error(what, e));
             }
@@ -820,9 +959,9 @@ pub async fn remove(
     // container is orphaned on its own host with its row already gone.
     // Admin-widened to match create()/list() — see the v2.216.0 audit note on list().
     // LEFT JOIN both owner tables + COALESCE, same pattern as list() — see its comment.
-    let db: Option<(Uuid, String, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+    let db: Option<(Uuid, String, Option<String>, Option<Uuid>, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT d.id, d.name, d.container_id, COALESCE(s.server_id, st.server_id), \
-         COALESCE(s.domain, st.name) FROM databases d \
+         COALESCE(s.domain, st.name), COALESCE(s.user_id, st.user_id) FROM databases d \
          LEFT JOIN sites s ON d.site_id = s.id \
          LEFT JOIN docker_stacks st ON d.stack_id = st.id \
          WHERE d.id = $1 AND (COALESCE(s.user_id, st.user_id) = $2 OR EXISTS (SELECT 1 FROM users u, servers sv \
@@ -835,7 +974,7 @@ pub async fn remove(
     .await
     .map_err(|e| internal_error("remove databases", e))?;
 
-    let (_, name, container_id, owner_server_id, owner_label) =
+    let (_, name, container_id, owner_server_id, owner_label, owner_user_id) =
         db.ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
 
     let agent =
@@ -849,6 +988,7 @@ pub async fn remove(
         .map_err(|e| internal_error("remove databases", e))?
         .filter(|i| i.is_external());
     let mut remote_dropped = false;
+    let mut deleted_row = false;
     if let Some(info) = &external {
         let DbTarget::External { server_id, server_name, mode, remote, .. } = &info.target else {
             unreachable!("filtered to external above");
@@ -901,19 +1041,19 @@ pub async fn remove(
             // router cut after the drop cannot leave a row for a gone database.
             {
                 let (state, agent, remote, name) = (state.clone(), agent.clone(), remote.clone(), name.clone());
-                run_to_completion(async move {
+                deleted_row = run_to_completion(async move {
                     agent
                         .post_long("/external-db/drop", Some(serde_json::json!({
                             "target": remote, "admin": admin, "name": name,
                         })), crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS)
                         .await
                         .map_err(|e| sql_or_agent_error("Dropping the database on its server", e))?;
-                    sqlx::query("DELETE FROM databases WHERE id = $1")
+                    let res = sqlx::query("DELETE FROM databases WHERE id = $1")
                         .bind(id)
                         .execute(&state.db)
                         .await
                         .map_err(|e| internal_error("remove databases", e))?;
-                    Ok(())
+                    Ok(res.rows_affected() > 0)
                 })
                 .await?;
             }
@@ -934,18 +1074,25 @@ pub async fn remove(
             .map_err(|e| agent_error("Database removal", e))?;
     }
 
-    // Delete from DB
-    sqlx::query("DELETE FROM databases WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| internal_error("remove databases", e))?;
+    // Delete from DB (skipped when drop_remote already deleted the row inside run_to_completion)
+    if !remote_dropped {
+        let res = sqlx::query("DELETE FROM databases WHERE id = $1")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| internal_error("remove databases", e))?;
+        deleted_row = res.rows_affected() > 0;
+    }
 
-    // Decrement reseller database counter
-    let _ = sqlx::query(
-        "UPDATE reseller_profiles SET used_databases = GREATEST(used_databases - 1, 0), updated_at = NOW() \
-         WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
-    ).bind(claims.sub).execute(&state.db).await;
+    // Decrement reseller database counter exactly once against the charged owner
+    // (not `claims.sub`, which may be an admin dropping a reseller client's DB).
+    if deleted_row {
+        let quota_user_id = owner_user_id.unwrap_or(claims.sub);
+        let _ = sqlx::query(
+            "UPDATE reseller_profiles SET used_databases = GREATEST(used_databases - 1, 0), updated_at = NOW() \
+             WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
+        ).bind(quota_user_id).execute(&state.db).await;
+    }
 
     purge_dumps_if_unclaimed(&state, &agent, &name, owner_server_id).await;
 
@@ -2013,5 +2160,14 @@ mod tests {
         for n in ["blog", "app_db", "wordpress", "shop", "my_data"] {
             assert!(!is_reserved_db_name(n), "{n} should be allowed");
         }
+    }
+
+    #[test]
+    fn non_admin_external_db_is_restricted_to_tracked_local_mysql_provisioned() {
+        assert!(super::can_non_admin_use_external_server(true, "provisioned", Some("mysql")));
+        assert!(super::can_non_admin_use_external_server(true, "provisioned", None));
+        assert!(!super::can_non_admin_use_external_server(true, "linked", Some("mysql")));
+        assert!(!super::can_non_admin_use_external_server(true, "provisioned", Some("postgres")));
+        assert!(!super::can_non_admin_use_external_server(false, "provisioned", Some("mysql")));
     }
 }

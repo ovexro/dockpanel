@@ -105,14 +105,15 @@ if bodyhasre "$PKG" "^async fn which" 'kill_on_drop\(true\)'; then
 else
   bad "which() is missing kill_on_drop(true)"
 fi
-# Whole-file count control: exactly 3 kill_on_drop(true) sites in pkg.rs —
-# a regression that ADDS one without pairing it correctly, or that silently
-# drops one, both change this count.
+# Whole-file count control: exactly 4 kill_on_drop(true) sites in pkg.rs
+# (installed_php_version, run_ok, which, detect_mysqld_version) — a regression
+# that ADDS one without pairing it correctly, or that silently drops one, both
+# change this count.
 KOD_COUNT=$(code "$PKG" | grep -Fc 'kill_on_drop(true)')
-if [ "$KOD_COUNT" -eq 3 ]; then
-  ok "pkg.rs has exactly 3 kill_on_drop(true) sites total"
+if [ "$KOD_COUNT" -eq 4 ]; then
+  ok "pkg.rs has exactly 4 kill_on_drop(true) sites total"
 else
-  bad "pkg.rs has $KOD_COUNT kill_on_drop(true) sites, expected 3 — a site was added or removed"
+  bad "pkg.rs has $KOD_COUNT kill_on_drop(true) sites, expected 4 — a site was added or removed"
 fi
 
 echo

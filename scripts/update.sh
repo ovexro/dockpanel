@@ -1021,6 +1021,33 @@ for conf in /etc/nginx/sites-enabled/dockpanel-panel.conf /etc/nginx/conf.d/dock
     fi
 done
 
+# Ensure existing panel vhosts allow streaming 256 MiB release archive uploads
+# (fresh installs via setup.sh write this location block directly).
+PANEL_HAS_DEPLOY_UPLOAD=0
+for conf in /etc/nginx/sites-enabled/dockpanel-panel.conf /etc/nginx/conf.d/dockpanel-panel.conf; do
+    [ -f "$conf" ] && grep -q "deploy/upload" "$conf" && PANEL_HAS_DEPLOY_UPLOAD=1
+done
+UPLOAD_DROPIN="/etc/nginx/conf.d/dockpanel-panel.locations/deploy-upload.conf"
+if [ "$PANEL_HAS_DEPLOY_UPLOAD" = "0" ] && [ ! -f "$UPLOAD_DROPIN" ]; then
+    cat > "$UPLOAD_DROPIN" << 'UPLOADEOF'
+# Streaming release archive uploads (prebuilt Rust / app bundles, up to 256 MiB)
+location ~ ^/api/sites/[^/]+/deploy/upload$ {
+    proxy_pass http://127.0.0.1:3080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 256M;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+}
+UPLOADEOF
+    log "Added streaming release-upload nginx drop-in ($UPLOAD_DROPIN)"
+    NGINX_NEEDS_RELOAD=1
+fi
+
 # ── v2.47.1: give index.html a cache directive on EXISTING panel vhosts ───
 # setup.sh started writing `location = /index.html { Cache-Control: no-cache }`
 # in v2.47.1, but setup.sh only ever runs at INSTALL time and this script never

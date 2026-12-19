@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod agent_unit;
 pub mod site_user;
+pub mod site_workers;
 pub mod app_process;
 pub mod app_sidecar;
 pub mod command_filter;
@@ -34,6 +35,7 @@ pub mod ownership;
 pub mod phone_home;
 pub mod pkg;
 pub mod remote_backup;
+pub mod rust_build;
 pub mod security;
 pub mod security_scanner;
 pub mod sftp_accounts;

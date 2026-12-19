@@ -104,7 +104,7 @@ export default function Sites() {
       const effectivePreset = cms || phpPreset;
       const body: Record<string, unknown> = { domain, runtime: effectiveRuntime };
       if (effectiveRuntime === "proxy") body.proxy_port = parseInt(proxyPort);
-      if (effectiveRuntime === "node" || effectiveRuntime === "python") {
+      if (effectiveRuntime === "node" || effectiveRuntime === "python" || effectiveRuntime === "rust") {
         body.app_command = appCommand;
       }
       if (effectiveRuntime === "php") {
@@ -272,11 +272,13 @@ export default function Sites() {
                   <option value="php">PHP</option>
                   <option value="node">Node.js</option>
                   <option value="python">Python</option>
+                  <option value="rust">Rust</option>
                   <option value="proxy">Reverse Proxy</option>
                 </select>
                 <p className="text-xs text-dark-400 mt-1.5">
                   {runtime === "node" ? "Node.js app with managed process (systemd + nginx reverse proxy)" :
                    runtime === "python" ? "Python app with managed process (systemd + nginx reverse proxy)" :
+                   runtime === "rust" ? "Native Rust binary with managed systemd process + nginx reverse proxy (no Docker)" :
                    runtime === "proxy" ? "Reverse proxy to a port (Docker container or external service)" :
                    runtime === "php" ? "PHP with PHP-FPM — WordPress, Laravel, Drupal, etc." :
                    "Static HTML/CSS/JS files served by nginx"}
@@ -334,7 +336,7 @@ export default function Sites() {
             </div>
           )}
 
-          {(runtime === "node" || runtime === "python") && (
+          {(runtime === "node" || runtime === "python" || runtime === "rust") && (
             <div>
               <label htmlFor="site-app-command" className="block text-sm font-medium text-dark-100 mb-1">Start Command</label>
               <input
@@ -343,14 +345,15 @@ export default function Sites() {
                 value={appCommand}
                 onChange={(e) => setAppCommand(e.target.value)}
                 required
-                placeholder={runtime === "node" ? "npm start" : "gunicorn app:app"}
+                placeholder={runtime === "rust" ? "./app serve" : runtime === "node" ? "npm start" : "gunicorn app:app"}
                 className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm font-mono"
               />
               <p className="text-xs text-dark-400 mt-1.5">
-                {runtime === "node"
-                  ? "e.g., npm start, node server.js, npx next start"
-                  : "e.g., gunicorn app:app, uvicorn main:app, flask run"}
-                {" "}— port auto-allocated via $PORT env var
+                {runtime === "rust"
+                  ? "e.g., ./app serve, ./my-app serve — port auto-allocated via PORT and SERVER_PORT on 127.0.0.1"
+                  : runtime === "node"
+                  ? "e.g., npm start, node server.js, npx next start — port auto-allocated via $PORT env var"
+                  : "e.g., gunicorn app:app, uvicorn main:app, flask run — port auto-allocated via $PORT env var"}
               </p>
             </div>
           )}

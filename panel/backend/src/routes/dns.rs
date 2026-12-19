@@ -59,11 +59,72 @@ pub struct UpdateRecordRequest {
     pub priority: Option<u16>,
 }
 
-/// Helper: load a zone by id, only if `owner_id` owns it. Every handler is
-/// admin-gated AND owner-scoped: a zone carries its owner's stored Cloudflare
-/// credential, so one admin must not be able to read, change or delete another
-/// admin's zone (and act through that admin's token). A zone that is not yours
-/// answers 404, the same as one that does not exist.
+/// Hard per-account cap on DNS zones for non-admin accounts (across all providers).
+const MAX_ZONES_PER_USER: i64 = 100;
+
+#[derive(serde::Deserialize)]
+pub struct UpdateZoneCredentialsRequest {
+    pub cf_api_token: String,
+    pub cf_api_email: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct TransferZoneRequest {
+    pub email: String,
+    pub cf_api_token: Option<String>,
+    pub cf_api_email: Option<String>,
+}
+
+/// Whether `role` may create a new DNS zone for `provider`.
+///
+/// Every zone is strictly owner-scoped (`dns_zones.user_id`), so `user` and
+/// `reseller` accounts may add both Cloudflare and PowerDNS zones (like cPanel).
+/// `client` accounts manage transferred zones only and cannot introduce new
+/// domains.
+fn can_create_zone(role: &str, provider: &str) -> Result<(), (StatusCode, &'static str)> {
+    if role == "client" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "This account can manage the domains it holds but cannot bring a new one into service. Ask an administrator to create it and transfer it to you.",
+        ));
+    }
+    if !matches!(provider, "cloudflare" | "powerdns") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported provider. Use 'cloudflare' or 'powerdns'.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an administrator (`caller_id`) may transfer a zone owned by
+/// `(owner_id, owner_role)`.
+///
+/// Keeps cross-admin isolation intact: an administrator cannot transfer another
+/// administrator's zone (or act on its stored Cloudflare token).
+fn can_admin_transfer_zone(
+    caller_id: Uuid,
+    owner_id: Uuid,
+    owner_role: &str,
+) -> Result<(), (StatusCode, &'static str)> {
+    if owner_id != caller_id && owner_role == "admin" {
+        return Err((StatusCode::NOT_FOUND, "DNS zone not found"));
+    }
+    Ok(())
+}
+
+/// Verify a PowerDNS record FQDN stays within `zone_fqdn`.
+fn is_record_in_zone(rec_fqdn: &str, zone_fqdn: &str) -> bool {
+    let r = rec_fqdn.to_ascii_lowercase();
+    let z = zone_fqdn.to_ascii_lowercase();
+    r == z || r.ends_with(&format!(".{z}"))
+}
+
+/// Helper: load a zone by id, only if `owner_id` owns it. Every zone handler is
+/// strictly owner-scoped: a zone carries its owner's stored Cloudflare
+/// credential, so no account — including another administrator — can read,
+/// change or delete another account's zone (or act through its token). A zone
+/// that is not yours answers 404, the same as one that does not exist.
 async fn get_zone(state: &AppState, zone_id: Uuid, owner_id: Uuid) -> Result<DnsZone, ApiError> {
     sqlx::query_as::<_, DnsZone>(
         "SELECT * FROM dns_zones WHERE id = $1 AND user_id = $2",
@@ -155,6 +216,27 @@ fn strip_dot(name: &str) -> String {
     name.trim_end_matches('.').to_string()
 }
 
+/// Resolve a user-supplied record name (`@`, relative label, or FQDN with/without
+/// trailing dot) into a PowerDNS FQDN inside `domain` with a proper dot boundary.
+fn pdns_record_fqdn(name: &str, domain: &str) -> String {
+    let d = domain.trim().trim_matches('.');
+    let n = name.trim().trim_matches('.');
+    if n.is_empty() || n == "@" || n.eq_ignore_ascii_case(d) {
+        return fqdn(d);
+    }
+    if !d.is_empty() {
+        if let Some(prefix_len) = n.len().checked_sub(d.len()) {
+            if prefix_len > 1
+                && n.as_bytes()[prefix_len - 1] == b'.'
+                && n.as_bytes()[prefix_len..].eq_ignore_ascii_case(d.as_bytes())
+            {
+                return fqdn(n);
+            }
+        }
+    }
+    fqdn(&format!("{n}.{d}"))
+}
+
 /// A DNS name/domain is safe to pass as a POSITIONAL `dig` argument only if dig cannot
 /// parse it as an option: non-empty, no leading '-'/'+', and a conservative charset.
 /// `allow_underscore` covers query names like `_dmarc` / `_acme-challenge`.
@@ -182,6 +264,52 @@ fn pdns_parse_record_id(id: &str) -> Result<(String, String, String), ApiError> 
         return Err(err(StatusCode::BAD_REQUEST, "Invalid record ID"));
     }
     Ok((parts[0].to_string(), parts[1].to_string(), parts[2].to_string()))
+}
+
+/// Parse the `rrsets` array from a PowerDNS zone response. Fails closed if
+/// the payload does not contain an explicit `rrsets` array so a malformed or
+/// error response can never be mistaken for an empty zone before a PATCH.
+fn parse_pdns_zone_rrsets(zone_data: &serde_json::Value) -> Result<Vec<serde_json::Value>, ApiError> {
+    zone_data
+        .get("rrsets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                "Invalid PowerDNS zone response; no changes were made",
+            )
+        })
+}
+
+/// Read a PowerDNS zone's current rrsets before mutating it. Always checks HTTP
+/// status and JSON shape so a transient failure never causes a REPLACE/DELETE
+/// patch to wipe existing sibling records.
+async fn pdns_fetch_zone_rrsets(
+    client: &reqwest::Client,
+    pdns_url: &str,
+    headers: &reqwest::header::HeaderMap,
+    zone_fqdn: &str,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let resp = client
+        .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !resp.status().is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (read zone {zone_fqdn}): {body_text}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            "Failed to read current PowerDNS zone records; no changes were made",
+        ));
+    }
+    let zone_data: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+    parse_pdns_zone_rrsets(&zone_data)
 }
 
 /// Flatten PowerDNS rrsets into individual records matching the Cloudflare format.
@@ -234,12 +362,37 @@ fn pdns_flatten_records(rrsets: &[serde_json::Value]) -> Vec<serde_json::Value> 
 
 // ── Route handlers ──────────────────────────────────────────────────────
 
-/// GET /api/dns/zones — List DNS zones.
+/// GET /api/dns/providers — Report which DNS providers are available to the caller.
+pub async fn list_providers(
+    State(state): State<AppState>,
+    AuthUser(_claims): AuthUser,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN ('pdns_api_url', 'pdns_api_key')",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list dns providers", e))?;
+    let mut has_url = false;
+    let mut has_key = false;
+    for (k, v) in rows {
+        if k == "pdns_api_url" && !v.trim().is_empty() {
+            has_url = true;
+        } else if k == "pdns_api_key" && !v.trim().is_empty() {
+            has_key = true;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "cloudflare": true,
+        "powerdns": has_url && has_key,
+    })))
+}
+
+/// GET /api/dns/zones — List DNS zones owned by the caller.
 pub async fn list_zones(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    require_admin(&claims.role)?;
     let zones: Vec<DnsZone> = sqlx::query_as(
         "SELECT * FROM dns_zones WHERE user_id = $1 ORDER BY domain LIMIT 500",
     )
@@ -253,10 +406,50 @@ pub async fn list_zones(
         .map(|z| {
             serde_json::json!({
                 "id": z.id,
+                "user_id": z.user_id,
                 "domain": z.domain,
                 "provider": z.provider,
                 "cf_zone_id": z.cf_zone_id,
                 "created_at": z.created_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(result))
+}
+
+/// GET /api/admin/dns/zones — Admin-only listing of the caller's own zones plus
+/// non-admin users' zones (never another administrator's zones or tokens), so
+/// an admin can inspect ownership and transfer zones.
+pub async fn list_zones_for_admin(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    require_admin(&claims.role)?;
+    let rows: Vec<(Uuid, Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>, String, String)> = sqlx::query_as(
+        "SELECT z.id, z.user_id, z.domain, z.provider, z.cf_zone_id, z.created_at, u.email, u.role \
+         FROM dns_zones z \
+         JOIN users u ON u.id = z.user_id \
+         WHERE z.user_id = $1 OR u.role <> 'admin' \
+         ORDER BY z.domain LIMIT 500",
+    )
+    .bind(claims.sub)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list admin zones", e))?;
+
+    let result: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(id, user_id, domain, provider, cf_zone_id, created_at, owner_email, owner_role)| {
+            serde_json::json!({
+                "id": id,
+                "user_id": user_id,
+                "domain": domain,
+                "provider": provider,
+                "cf_zone_id": cf_zone_id,
+                "created_at": created_at,
+                "owner_email": owner_email,
+                "owner_role": owner_role,
             })
         })
         .collect();
@@ -270,15 +463,47 @@ pub async fn create_zone(
     AuthUser(claims): AuthUser,
     Json(body): Json<CreateZoneRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    require_admin(&claims.role)?;
     let provider = body.provider.as_deref().unwrap_or("cloudflare");
+    if let Err((status, msg)) = can_create_zone(&claims.role, provider) {
+        return Err(err(status, msg));
+    }
+    if claims.role != "admin" {
+        let (zone_count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM dns_zones WHERE user_id = $1",
+        )
+        .bind(claims.sub)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| internal_error("count zones", e))?;
+        if zone_count >= MAX_ZONES_PER_USER {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                &format!("DNS zone limit reached ({MAX_ZONES_PER_USER} per account)"),
+            ));
+        }
+    }
 
-    let domain = body.domain.trim();
+    let domain = body.domain.trim().to_ascii_lowercase();
     if domain.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Domain is required"));
     }
-    if !crate::routes::is_valid_domain(domain) {
+    if !crate::routes::is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain name"));
+    }
+    let domain = domain.as_str();
+    let local_server_id = state.agents.local_server_id().await;
+
+    // Reject duplicates up front (including legacy rows where server_id is NULL,
+    // which PostgreSQL's unique index on (domain, server_id) treats as distinct).
+    let existing_zone: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM dns_zones WHERE lower(domain) = lower($1) LIMIT 1",
+    )
+    .bind(domain)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("check existing dns zone", e))?;
+    if existing_zone.is_some() {
+        return Err(err(StatusCode::CONFLICT, "Zone already exists"));
     }
 
     match provider {
@@ -322,10 +547,11 @@ pub async fn create_zone(
                 cf_api_token, &state.config.jwt_secret,
             ).map_err(|e| internal_error("encrypt cf token", e))?;
             let zone: DnsZone = sqlx::query_as(
-                "INSERT INTO dns_zones (user_id, domain, provider, cf_zone_id, cf_api_token, cf_api_email) \
-                 VALUES ($1, $2, 'cloudflare', $3, $4, $5) RETURNING *",
+                "INSERT INTO dns_zones (user_id, server_id, domain, provider, cf_zone_id, cf_api_token, cf_api_email) \
+                 VALUES ($1, $2, $3, 'cloudflare', $4, $5, $6) RETURNING *",
             )
             .bind(claims.sub)
+            .bind(local_server_id)
             .bind(domain)
             .bind(cf_zone_id)
             .bind(&cf_token_enc)
@@ -348,6 +574,7 @@ pub async fn create_zone(
 
             Ok((StatusCode::CREATED, Json(serde_json::json!({
                 "id": zone.id,
+                "user_id": zone.user_id,
                 "domain": zone.domain,
                 "provider": zone.provider,
                 "cf_zone_id": zone.cf_zone_id,
@@ -355,6 +582,54 @@ pub async fn create_zone(
             }))))
         }
         "powerdns" => {
+            // Reject if any account already owns a PowerDNS zone for this domain
+            // (PowerDNS shares a single authoritative namespace on the server).
+            let existing_pdns: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM dns_zones WHERE lower(domain) = lower($1) AND provider = 'powerdns' LIMIT 1",
+            )
+            .bind(domain)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("check existing powerdns zone", e))?;
+            if existing_pdns.is_some() {
+                return Err(err(StatusCode::CONFLICT, "Zone already exists"));
+            }
+
+            // Non-admins cannot claim a PowerDNS zone for a domain already held by
+            // another account's site or mail domain.
+            if claims.role != "admin" {
+                let foreign_site: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM sites WHERE lower(domain) = lower($1) AND user_id <> $2 LIMIT 1",
+                )
+                .bind(domain)
+                .bind(claims.sub)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| internal_error("check site owner for powerdns", e))?;
+                if foreign_site.is_some() {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "Domain is already managed by another account",
+                    ));
+                }
+                let foreign_mail: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM mail_domains md WHERE lower(md.domain) = lower($1) \
+                     AND NOT EXISTS (SELECT 1 FROM sites s WHERE lower(s.domain) = lower(md.domain) AND s.user_id = $2) \
+                     LIMIT 1",
+                )
+                .bind(domain)
+                .bind(claims.sub)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| internal_error("check mail owner for powerdns", e))?;
+                if foreign_mail.is_some() {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "Domain is already managed by another account",
+                    ));
+                }
+            }
+
             let (pdns_url, pdns_key) = pdns_settings(&state).await?;
             let (client, headers) = pdns_client(&pdns_key)?;
             let zone_fqdn = fqdn(domain);
@@ -378,7 +653,14 @@ pub async fn create_zone(
             let status = resp.status();
             if !status.is_success() {
                 let body_text = resp.text().await.unwrap_or_default();
-                // 409 = zone already exists in PowerDNS, we can still track it
+                // Admins may adopt a pre-existing PowerDNS zone (409); non-admins
+                // cannot adopt untracked zones already present on the nameserver.
+                if status.as_u16() == 409 && claims.role != "admin" {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "PowerDNS zone already exists on the nameserver",
+                    ));
+                }
                 if status.as_u16() != 409 {
                     tracing::warn!("PowerDNS error (create zone): {body_text}");
                     return Err(err(StatusCode::BAD_GATEWAY, "PowerDNS request failed"));
@@ -386,10 +668,11 @@ pub async fn create_zone(
             }
 
             let zone: DnsZone = sqlx::query_as(
-                "INSERT INTO dns_zones (user_id, domain, provider) \
-                 VALUES ($1, $2, 'powerdns') RETURNING *",
+                "INSERT INTO dns_zones (user_id, server_id, domain, provider) \
+                 VALUES ($1, $2, $3, 'powerdns') RETURNING *",
             )
             .bind(claims.sub)
+            .bind(local_server_id)
             .bind(domain)
             .fetch_one(&state.db)
             .await
@@ -409,6 +692,7 @@ pub async fn create_zone(
 
             Ok((StatusCode::CREATED, Json(serde_json::json!({
                 "id": zone.id,
+                "user_id": zone.user_id,
                 "domain": zone.domain,
                 "provider": "powerdns",
                 "created_at": zone.created_at,
@@ -424,7 +708,6 @@ pub async fn delete_zone(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     // If PowerDNS, delete the zone from the authoritative server FIRST and fail closed:
@@ -455,9 +738,240 @@ pub async fn delete_zone(
         .await
         .map_err(|e| internal_error("delete zone", e))?;
 
-    tracing::info!("DNS zone removed: {}", zone.domain);
+    tracing::info!("DNS zone removed: {} by {}", zone.domain, claims.email);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "dns.zone.delete",
+        Some("dns"), Some(&zone.domain), Some(&zone.provider), None, claims.key_id,
+    ).await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// PUT /api/dns/zones/{id}/credentials — Rotate the Cloudflare API token or key
+/// stored on a zone owned by the caller.
+pub async fn update_zone_credentials(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    req_headers: axum::http::HeaderMap,
+    Json(body): Json<UpdateZoneCredentialsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let zone = get_zone(&state, id, claims.sub).await?;
+    if zone.provider != "cloudflare" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Credentials can only be updated on Cloudflare zones",
+        ));
+    }
+    let cf_zone_id = zone.cf_zone_id.as_deref().unwrap_or("").trim();
+    let cf_api_token = body.cf_api_token.trim();
+    let cf_api_email = body.cf_api_email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if cf_zone_id.is_empty() || cf_api_token.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Cloudflare API token is required"));
+    }
+
+    let (client, headers) = cf_client(cf_api_token, cf_api_email)?;
+    let resp = client
+        .get(&format!("{CF_API}/zones/{cf_zone_id}"))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| upstream_error("Cloudflare API", e))?;
+    let cf_resp: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("Cloudflare response", e))?;
+    if !cf_resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let errors = cf_resp.get("errors").cloned().unwrap_or_default();
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("Cloudflare rejected credentials: {errors}"),
+        ));
+    }
+
+    let cf_token_enc = crate::services::secrets_crypto::encrypt_credential(
+        cf_api_token, &state.config.jwt_secret,
+    ).map_err(|e| internal_error("encrypt cf token", e))?;
+
+    let res = sqlx::query(
+        "UPDATE dns_zones SET cf_api_token = $1, cf_api_email = $2, updated_at = NOW() \
+         WHERE id = $3 AND user_id = $4",
+    )
+    .bind(&cf_token_enc)
+    .bind(cf_api_email)
+    .bind(id)
+    .bind(claims.sub)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("update zone credentials", e))?;
+    if res.rows_affected() == 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "DNS zone ownership changed while updating credentials; refresh and try again",
+        ));
+    }
+
+    let ip = crate::routes::client_ip(&req_headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "dns.zone.credentials.update",
+        Some("dns"), Some(&zone.domain), None, ip.as_deref(), claims.key_id,
+    ).await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "dns.zone.credentials.update", Some(&claims.email), ip.as_deref(),
+        Some("dns"), Some(&zone.domain), None, None, "warning", claims.key_id,
+    ).await;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /api/dns/zones/{id}/transfer — Transfer a DNS zone to another account.
+///
+/// Admin-only. Preserves cross-admin isolation (cannot transfer another admin's
+/// zone) across both Cloudflare and PowerDNS zones. Optionally replaces the
+/// stored Cloudflare credentials during the handover.
+pub async fn transfer_zone(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    req_headers: axum::http::HeaderMap,
+    Json(body): Json<TransferZoneRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&claims.role)?;
+
+    let row: Option<(Uuid, Uuid, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT z.id, z.user_id, z.domain, z.provider, z.cf_zone_id, u.role \
+         FROM dns_zones z JOIN users u ON u.id = z.user_id \
+         WHERE z.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("load zone for transfer", e))?;
+    let (zone_id, previous_owner, domain, provider, cf_zone_id, owner_role) =
+        row.ok_or_else(|| err(StatusCode::NOT_FOUND, "DNS zone not found"))?;
+
+    // Check cross-admin ownership BEFORE validating request fields or querying
+    // recipients so foreign-admin zone UUIDs cannot be probed via 400 vs 404.
+    if let Err((status, msg)) =
+        can_admin_transfer_zone(claims.sub, previous_owner, &owner_role)
+    {
+        return Err(err(status, msg));
+    }
+
+    let email = body.email.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Recipient email is required"));
+    }
+    let recipient: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id, role FROM users WHERE lower(email) = $1")
+            .bind(&email)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("load recipient", e))?;
+    let (new_owner, new_owner_role) =
+        recipient.ok_or_else(|| err(StatusCode::NOT_FOUND, "No account with that email"))?;
+
+    if new_owner == previous_owner {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That account already owns this DNS zone",
+        ));
+    }
+    if new_owner_role == "suspended" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That account is suspended. Restore it before transferring a DNS zone to it.",
+        ));
+    }
+
+    let replacement_token = body.cf_api_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(token) = replacement_token {
+        if provider != "cloudflare" {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Cloudflare credentials only apply to Cloudflare zones",
+            ));
+        }
+        let cf_id = cf_zone_id.as_deref().unwrap_or("").trim();
+        let cf_email = body.cf_api_email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (client, headers) = cf_client(token, cf_email)?;
+        let resp = client
+            .get(&format!("{CF_API}/zones/{cf_id}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| upstream_error("Cloudflare API", e))?;
+        let cf_resp: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| upstream_error("Cloudflare response", e))?;
+        if !cf_resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let errors = cf_resp.get("errors").cloned().unwrap_or_default();
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                &format!("Cloudflare rejected credentials: {errors}"),
+            ));
+        }
+        let cf_token_enc = crate::services::secrets_crypto::encrypt_credential(
+            token, &state.config.jwt_secret,
+        ).map_err(|e| internal_error("encrypt cf token", e))?;
+
+        let res = sqlx::query(
+            "UPDATE dns_zones SET user_id = $1, cf_api_token = $2, cf_api_email = $3, updated_at = NOW() \
+             WHERE id = $4 AND user_id = $5",
+        )
+        .bind(new_owner)
+        .bind(&cf_token_enc)
+        .bind(cf_email)
+        .bind(zone_id)
+        .bind(previous_owner)
+        .execute(&state.db)
+        .await
+        .map_err(|e| internal_error("transfer zone", e))?;
+        if res.rows_affected() == 0 {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "DNS zone ownership changed during transfer; refresh and try again",
+            ));
+        }
+    } else {
+        let res = sqlx::query(
+            "UPDATE dns_zones SET user_id = $1, updated_at = NOW() \
+             WHERE id = $2 AND user_id = $3",
+        )
+        .bind(new_owner)
+        .bind(zone_id)
+        .bind(previous_owner)
+        .execute(&state.db)
+        .await
+        .map_err(|e| internal_error("transfer zone", e))?;
+        if res.rows_affected() == 0 {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "DNS zone ownership changed during transfer; refresh and try again",
+            ));
+        }
+    }
+
+    let ip = crate::routes::client_ip(&req_headers);
+    let detail = format!("to={email}");
+    tracing::info!("DNS zone transferred: {domain} -> {email} by {}", claims.email);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "dns.zone.transfer",
+        Some("dns"), Some(&domain), Some(&detail), ip.as_deref(), claims.key_id,
+    ).await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "dns.zone.transfer", Some(&claims.email), ip.as_deref(),
+        Some("dns"), Some(&domain), Some(&detail), None, "warning", claims.key_id,
+    ).await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": zone_id,
+        "domain": domain,
+        "owner_id": new_owner,
+        "owner_email": email,
+    })))
 }
 
 /// GET /api/dns/zones/{id}/records — List DNS records.
@@ -466,7 +980,6 @@ pub async fn list_records(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     match zone.provider.as_str() {
@@ -543,7 +1056,6 @@ pub async fn create_record(
     Path(id): Path<Uuid>,
     Json(body): Json<CreateRecordRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     let allowed_types = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"];
@@ -602,13 +1114,7 @@ pub async fn create_record(
             let ttl = body.ttl.unwrap_or(3600);
 
             // Build the record name as FQDN
-            let rec_name = if body.name == "@" || body.name == zone.domain {
-                zone_fqdn.clone()
-            } else if body.name.ends_with(&zone.domain) {
-                fqdn(&body.name)
-            } else {
-                fqdn(&format!("{}.{}", body.name, zone.domain))
-            };
+            let rec_name = pdns_record_fqdn(&body.name, &zone.domain);
 
             // PowerDNS includes priority in content for MX
             let content = if body.rtype == "MX" {
@@ -619,28 +1125,18 @@ pub async fn create_record(
                 body.content.clone()
             };
 
-            // First, get existing records for this name+type to merge
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
+            // First, get existing records for this name+type to merge — fail closed if
+            // PowerDNS cannot be read so a transient error never wipes sibling records.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
             let mut existing_records: Vec<serde_json::Value> = Vec::new();
-            if get_resp.status().is_success() {
-                let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-                if let Some(rrsets) = zone_data.get("rrsets").and_then(|v| v.as_array()) {
-                    for rrset in rrsets {
-                        let rr_name = rrset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let rr_type = rrset.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if rr_name == rec_name && rr_type == body.rtype {
-                            if let Some(recs) = rrset.get("records").and_then(|v| v.as_array()) {
-                                existing_records = recs.clone();
-                            }
-                            break;
-                        }
+            for rrset in &rrsets {
+                let rr_name = rrset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let rr_type = rrset.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if rr_name == rec_name && rr_type == body.rtype {
+                    if let Some(recs) = rrset.get("records").and_then(|v| v.as_array()) {
+                        existing_records = recs.clone();
                     }
+                    break;
                 }
             }
 
@@ -698,7 +1194,6 @@ pub async fn update_record(
     Path((id, record_id)): Path<(Uuid, String)>,
     Json(body): Json<UpdateRecordRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     if record_id.is_empty() || record_id.len() > 256 {
@@ -767,16 +1262,13 @@ pub async fn update_record(
 
             // Parse the old record from the ID
             let (old_name, old_type, old_content) = pdns_parse_record_id(&record_id)?;
+            if !is_record_in_zone(&old_name, &zone_fqdn) {
+                return Err(err(StatusCode::BAD_REQUEST, "Invalid record ID"));
+            }
             let ttl = body.ttl.unwrap_or(3600);
 
             // Build new record name
-            let new_name = if body.name == "@" || body.name == zone.domain {
-                zone_fqdn.clone()
-            } else if body.name.ends_with(&zone.domain) {
-                fqdn(&body.name)
-            } else {
-                fqdn(&format!("{}.{}", body.name, zone.domain))
-            };
+            let new_name = pdns_record_fqdn(&body.name, &zone.domain);
 
             let new_content = if body.rtype == "MX" {
                 format!("{} {}", body.priority.unwrap_or(10), fqdn(&body.content))
@@ -786,16 +1278,8 @@ pub async fn update_record(
                 body.content.clone()
             };
 
-            // Get current rrsets for the old name+type
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
-            let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-            let rrsets = zone_data.get("rrsets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            // Get current rrsets for the old name+type — fail closed on read error.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
 
             let mut patch_rrsets: Vec<serde_json::Value> = Vec::new();
 
@@ -928,7 +1412,6 @@ pub async fn delete_record(
     Path((id, record_id)): Path<(Uuid, String)>,
     req_headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
     let ip = crate::routes::client_ip(&req_headers);
 
@@ -984,17 +1467,12 @@ pub async fn delete_record(
             let zone_fqdn = fqdn(&zone.domain);
 
             let (rec_name, rec_type, rec_content) = pdns_parse_record_id(&record_id)?;
+            if !is_record_in_zone(&rec_name, &zone_fqdn) {
+                return Err(err(StatusCode::BAD_REQUEST, "Invalid record ID"));
+            }
 
-            // Get current rrset
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
-            let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-            let rrsets = zone_data.get("rrsets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            // Get current rrset — fail closed on read error.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
 
             let mut remaining: Vec<serde_json::Value> = Vec::new();
             for rrset in &rrsets {
@@ -1059,10 +1537,9 @@ pub async fn delete_record(
 /// POST /api/dns/propagation — Check DNS propagation across multiple public resolvers.
 pub async fn check_propagation(
     State(_state): State<AppState>,
-    AuthUser(claims): AuthUser,
+    AuthUser(_claims): AuthUser,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
 
     let name = body
         .get("name")
@@ -1149,10 +1626,9 @@ async fn run_dig(domain: &str, rtype: &str) -> String {
 /// POST /api/dns/health-check — Run DNS health checks on a domain.
 pub async fn dns_health_check(
     State(_state): State<AppState>,
-    AuthUser(claims): AuthUser,
+    AuthUser(_claims): AuthUser,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let domain = body
         .get("domain")
         .and_then(|v| v.as_str())
@@ -1432,7 +1908,6 @@ pub async fn dnssec_status(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     match zone.provider.as_str() {
@@ -1492,7 +1967,6 @@ pub async fn update_dnssec(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateDnssecRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     if zone.provider != "powerdns" {
@@ -1669,7 +2143,6 @@ pub async fn dns_changelog(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     let entries: Vec<(String, String, Option<String>, chrono::DateTime<chrono::Utc>)> =
@@ -1707,7 +2180,6 @@ pub async fn dns_analytics(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     if zone.provider != "cloudflare" {
@@ -1806,7 +2278,6 @@ pub async fn cf_zone_settings(
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     if zone.provider != "cloudflare" {
@@ -1858,7 +2329,6 @@ pub async fn cf_update_setting(
     req_headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
     let ip = crate::routes::client_ip(&req_headers);
 
@@ -1970,7 +2440,6 @@ pub async fn cf_purge_cache(
     Path(id): Path<Uuid>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
     let zone = get_zone(&state, id, claims.sub).await?;
 
     if zone.provider != "cloudflare" {
@@ -2390,10 +2859,13 @@ pub async fn pdns_notify(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PDNS_TRANSFER_ENTRIES, build_pdns_dnssec_response, is_safe_dig_arg,
-        normalize_transfer_list, parse_pdns_cryptokeys, parse_pdns_transfer_metadata,
-        pdns_error_message, validate_axfr_entry, validate_notify_target,
+        MAX_PDNS_TRANSFER_ENTRIES, build_pdns_dnssec_response, can_admin_transfer_zone,
+        can_create_zone, is_record_in_zone, is_safe_dig_arg, normalize_transfer_list,
+        parse_pdns_cryptokeys, parse_pdns_transfer_metadata, pdns_error_message,
+        validate_axfr_entry, validate_notify_target,
     };
+    use axum::http::StatusCode;
+    use uuid::Uuid;
 
     #[test]
     fn dig_arg_rejects_option_injection() {
@@ -2577,5 +3049,66 @@ mod tests {
         let (axfr, notify) = parse_pdns_transfer_metadata(&raw);
         assert_eq!(axfr, vec!["AUTO-NS", "204.42.254.5"]);
         assert_eq!(notify, vec!["204.42.254.5", "[2001:db8::1]:53"]);
+    }
+
+    #[test]
+    fn zone_creation_allows_users_for_all_providers_and_blocks_clients() {
+        assert!(can_create_zone("admin", "cloudflare").is_ok());
+        assert!(can_create_zone("admin", "powerdns").is_ok());
+        assert!(can_create_zone("user", "cloudflare").is_ok());
+        assert!(can_create_zone("user", "powerdns").is_ok());
+        assert!(can_create_zone("reseller", "cloudflare").is_ok());
+        assert!(can_create_zone("reseller", "powerdns").is_ok());
+        assert!(can_create_zone("client", "cloudflare").is_err());
+        assert!(can_create_zone("client", "powerdns").is_err());
+        assert!(can_create_zone("user", "route53").is_err());
+    }
+
+    #[test]
+    fn admin_transfer_enforces_cross_admin_isolation() {
+        let admin_a = Uuid::new_v4();
+        let admin_b = Uuid::new_v4();
+        let user_c = Uuid::new_v4();
+        assert!(can_admin_transfer_zone(admin_a, admin_a, "admin").is_ok());
+        assert!(can_admin_transfer_zone(admin_a, user_c, "user").is_ok());
+        assert!(can_admin_transfer_zone(admin_a, user_c, "client").is_ok());
+        assert_eq!(
+            can_admin_transfer_zone(admin_a, admin_b, "admin").unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn powerdns_record_name_must_stay_within_zone() {
+        assert!(is_record_in_zone("example.com.", "example.com."));
+        assert!(is_record_in_zone("www.example.com.", "example.com."));
+        assert!(is_record_in_zone("a.b.EXAMPLE.COM.", "example.com."));
+        assert!(!is_record_in_zone("evil-example.com.", "example.com."));
+        assert!(!is_record_in_zone("other.net.", "example.com."));
+    }
+
+    #[test]
+    fn parse_pdns_zone_rrsets_fails_closed_when_missing_or_invalid() {
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({})).is_err());
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({"error": "Not Found"})).is_err());
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": null})).is_err());
+        let ok = super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": [{"name": "example.com.", "type": "A"}]})).unwrap();
+        assert_eq!(ok.len(), 1);
+    }
+
+    #[test]
+    fn pdns_record_fqdn_enforces_dot_boundary_and_trailing_dot() {
+        assert_eq!(super::pdns_record_fqdn("@", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("example.com", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("www", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("www.example.com", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("www.example.com.", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("myexample.com", "example.com"), "myexample.com.example.com.");
+        // Leading dots and multibyte UTF-8 must never panic or emit leading dots.
+        assert_eq!(super::pdns_record_fqdn(".example.com", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn(".", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("éééééé", "example.com"), "éééééé.example.com.");
+        assert_eq!(super::pdns_record_fqdn("ééééééé", "example.com"), "ééééééé.example.com.");
+        assert_eq!(super::pdns_record_fqdn("é.example.com", "example.com"), "é.example.com.");
     }
 }

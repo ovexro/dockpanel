@@ -126,18 +126,55 @@ enum SitesCmd {
     Create {
         /// Domain name
         domain: String,
-        /// Runtime type: static, php, or proxy
+        /// Runtime type: static, php, proxy, node, python, or rust
         #[arg(long, default_value = "static")]
         runtime: String,
-        /// Proxy port (required for --runtime proxy)
+        /// Proxy port (required for proxy, node, python, or rust)
         #[arg(long)]
         proxy_port: Option<u16>,
+        /// Start command (required for node, python, or rust — e.g. './app serve')
+        #[arg(long)]
+        app_command: Option<String>,
+        /// App systemd MemoryMax limit in MB (64-16384, default 512)
+        #[arg(long)]
+        memory_mb: Option<u32>,
+        /// App systemd CPUQuota percent (10-800, default 100)
+        #[arg(long)]
+        cpu_quota: Option<u32>,
+        /// X-Frame-Options header: SAMEORIGIN (default), DENY, or off
+        #[arg(long)]
+        x_frame_options: Option<String>,
         /// Enable SSL (auto-provision with Let's Encrypt)
         #[arg(long)]
         ssl: bool,
         /// Email for Let's Encrypt (required with --ssl)
         #[arg(long)]
         ssl_email: Option<String>,
+    },
+    /// Deploy a prebuilt .tar.gz release archive atomically
+    DeployRelease {
+        /// Domain name
+        domain: String,
+        /// Path to the .tar.gz release archive
+        archive: String,
+        /// Runtime type (default: rust)
+        #[arg(long, default_value = "rust")]
+        runtime: String,
+        /// Start command to verify binary in archive (e.g. './my-app serve')
+        #[arg(long)]
+        app_command: Option<String>,
+        /// Optional commit or version label
+        #[arg(long)]
+        commit: Option<String>,
+        /// Comma-separated persistent paths under shared/ (default: storage for rust)
+        #[arg(long)]
+        shared_dirs: Option<String>,
+        /// Run `./<binary> migrate --force` before activating the release
+        #[arg(long)]
+        migrate: bool,
+        /// Number of releases to retain (2-20)
+        #[arg(long, default_value_t = 5)]
+        keep_releases: u32,
     },
     /// Delete a site
     Delete {
@@ -148,6 +185,174 @@ enum SitesCmd {
     Info {
         /// Domain name
         domain: String,
+    },
+    /// Manage per-site background workers
+    Workers {
+        #[command(subcommand)]
+        command: SiteWorkersCmd,
+    },
+    /// Manage structured same-origin sub-path reverse-proxy routes
+    ProxyRoutes {
+        #[command(subcommand)]
+        command: SiteProxyRoutesCmd,
+    },
+    /// Manage HTTP redirects (exact, prefix, or whole-domain)
+    Redirects {
+        #[command(subcommand)]
+        command: SiteRedirectsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteWorkersCmd {
+    /// List background workers for a site
+    List {
+        /// Domain name
+        domain: String,
+    },
+    /// Create or update a background worker systemd service
+    Set {
+        /// Domain name
+        domain: String,
+        /// Worker name / ID (e.g. queue, scheduler, reverb)
+        name: String,
+        /// Command to run (e.g. './my-app queue:work database --queue=default,webpush --sleep=3')
+        #[arg(long)]
+        command: String,
+        /// Worker runtime: rust, node, python, or php
+        #[arg(long, default_value = "rust")]
+        runtime: String,
+        /// Number of worker processes (1-8)
+        #[arg(long, default_value_t = 1)]
+        numprocs: u32,
+        /// Memory limit per process in MB (64-4096)
+        #[arg(long, default_value_t = 512)]
+        memory_mb: u32,
+        /// CPU quota per process in percent (10-400)
+        #[arg(long, default_value_t = 100)]
+        cpu_quota: u32,
+        /// Graceful stop timeout in seconds (5-300)
+        #[arg(long, default_value_t = 30)]
+        stop_grace_secs: u32,
+        /// Skip automatic restart on deploys and rollbacks
+        #[arg(long)]
+        no_restart_on_deploy: bool,
+        /// Create in disabled/stopped state
+        #[arg(long)]
+        disabled: bool,
+        /// Optional site-local Unix socket path relative to site root (e.g. shared/run/peerjs.sock; enforces numprocs=1)
+        #[arg(long)]
+        socket_path: Option<String>,
+    },
+    /// Remove a background worker
+    Remove {
+        /// Domain name
+        domain: String,
+        /// Worker ID / name
+        worker_id: String,
+    },
+    /// Start, stop, or restart a worker (or restart all workers when worker_id is omitted)
+    Action {
+        /// Domain name
+        domain: String,
+        /// Action: start, stop, or restart
+        action: String,
+        /// Worker ID / name (omit with 'restart' to restart all enabled workers)
+        worker_id: Option<String>,
+    },
+    /// Show journal logs for a worker
+    Logs {
+        /// Domain name
+        domain: String,
+        /// Worker ID / name
+        worker_id: String,
+        /// Number of log lines (1-500)
+        #[arg(long, short = 'n', default_value_t = 100)]
+        lines: u32,
+        /// Specific process index (0-based)
+        #[arg(long)]
+        instance: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteProxyRoutesCmd {
+    /// Replace a site's sub-path proxy route file with a single structured route
+    Set {
+        /// Domain name
+        domain: String,
+        /// Path prefix (e.g. /peerjs/)
+        #[arg(long)]
+        prefix: String,
+        /// Site-local Unix socket relative path (e.g. shared/run/peerjs.sock)
+        #[arg(long, conflicts_with = "port")]
+        socket: Option<String>,
+        /// Loopback TCP port (1024-65535)
+        #[arg(long, conflicts_with = "socket")]
+        port: Option<u16>,
+        /// Disable WebSocket upgrade headers
+        #[arg(long)]
+        no_websocket: bool,
+        /// Enable proxy buffering (disabled by default)
+        #[arg(long)]
+        buffering: bool,
+        /// Disable nginx access and error logs for this location
+        #[arg(long)]
+        no_logs: bool,
+        /// Add Cache-Control: no-store always
+        #[arg(long)]
+        no_store: bool,
+        /// Maximum request body size in KB (default 1024)
+        #[arg(long, default_value_t = 1024)]
+        max_body_kb: u32,
+        /// Proxy read/send timeout in seconds (default 75)
+        #[arg(long, default_value_t = 75)]
+        read_timeout: u32,
+    },
+    /// Clear all sub-path proxy routes for a site
+    Clear {
+        /// Domain name
+        domain: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteRedirectsCmd {
+    /// List configured redirects for a site
+    List {
+        /// Domain name
+        domain: String,
+    },
+    /// Add an exact, prefix, or whole-domain redirect
+    Add {
+        /// Domain name
+        domain: String,
+        /// Target URL (e.g. https://example.com) or path
+        #[arg(long)]
+        target: String,
+        /// Source path (e.g. /old-page, /old/; defaults to / for whole-domain)
+        #[arg(long, default_value = "/")]
+        source: String,
+        /// Redirect status: 301 or 302
+        #[arg(long, default_value = "301")]
+        code: String,
+        /// Match mode: exact, prefix, or domain
+        #[arg(long, default_value = "exact")]
+        match_type: String,
+        /// Append $request_uri to the target URL
+        #[arg(long)]
+        preserve_path: bool,
+    },
+    /// Remove a redirect rule
+    Remove {
+        /// Domain name
+        domain: String,
+        /// Source path (use / for whole-domain redirects)
+        #[arg(long, default_value = "/")]
+        source: String,
+        /// Optional match mode filter: exact, prefix, or domain
+        #[arg(long)]
+        match_type: Option<String>,
     },
 }
 
@@ -178,6 +383,31 @@ enum DbCmd {
         /// Container ID
         container_id: String,
     },
+    /// Manage native bare-metal host MySQL (no Docker required)
+    Mysql {
+        #[command(subcommand)]
+        command: MysqlCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MysqlCmd {
+    /// Show native MySQL status on this server
+    Status,
+    /// Install native MySQL bound to 127.0.0.1 and register it in DockPanel
+    Install {
+        /// Read an existing MySQL root password from stdin (one line) if socket auth is disabled
+        #[arg(long)]
+        root_password_stdin: bool,
+    },
+    /// Register an already-installed native MySQL server in DockPanel
+    Connect {
+        /// Read MySQL root password from stdin (one line) if socket auth is disabled
+        #[arg(long)]
+        root_password_stdin: bool,
+    },
+    /// Uninstall native MySQL server packages (preserves /var/lib/mysql)
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -413,11 +643,176 @@ async fn main() {
                 domain,
                 runtime,
                 proxy_port,
+                app_command,
+                memory_mb,
+                cpu_quota,
+                x_frame_options,
                 ssl,
                 ssl_email,
-            }) => commands::sites::cmd_sites_create(&token, &domain, &runtime, proxy_port, ssl, ssl_email.as_deref()).await,
+            }) => commands::sites::cmd_sites_create(
+                &token,
+                &domain,
+                &runtime,
+                proxy_port,
+                app_command.as_deref(),
+                memory_mb,
+                cpu_quota,
+                x_frame_options.as_deref(),
+                ssl,
+                ssl_email.as_deref(),
+            )
+            .await,
+            Some(SitesCmd::DeployRelease {
+                domain,
+                archive,
+                runtime,
+                app_command,
+                commit,
+                shared_dirs,
+                migrate,
+                keep_releases,
+            }) => commands::sites::cmd_sites_deploy_release(
+                &token,
+                &domain,
+                &archive,
+                &runtime,
+                app_command.as_deref(),
+                commit.as_deref(),
+                shared_dirs.as_deref(),
+                migrate,
+                keep_releases,
+            )
+            .await,
             Some(SitesCmd::Delete { domain }) => commands::sites::cmd_sites_delete(&token, &domain).await,
             Some(SitesCmd::Info { domain }) => commands::sites::cmd_sites_info(&token, &domain).await,
+            Some(SitesCmd::Workers { command }) => match command {
+                SiteWorkersCmd::List { domain } => {
+                    commands::sites::cmd_sites_workers_list(&token, &domain, &output).await
+                }
+                SiteWorkersCmd::Set {
+                    domain,
+                    name,
+                    command,
+                    runtime,
+                    numprocs,
+                    memory_mb,
+                    cpu_quota,
+                    stop_grace_secs,
+                    no_restart_on_deploy,
+                    disabled,
+                    socket_path,
+                } => {
+                    commands::sites::cmd_sites_workers_set(
+                        &token,
+                        &domain,
+                        &name,
+                        &command,
+                        &runtime,
+                        numprocs,
+                        memory_mb,
+                        cpu_quota,
+                        stop_grace_secs,
+                        !no_restart_on_deploy,
+                        !disabled,
+                        socket_path.as_deref(),
+                    )
+                    .await
+                }
+                SiteWorkersCmd::Remove { domain, worker_id } => {
+                    commands::sites::cmd_sites_workers_remove(&token, &domain, &worker_id).await
+                }
+                SiteWorkersCmd::Action {
+                    domain,
+                    action,
+                    worker_id,
+                } => {
+                    commands::sites::cmd_sites_workers_action(
+                        &token,
+                        &domain,
+                        &action,
+                        worker_id.as_deref(),
+                    )
+                    .await
+                }
+                SiteWorkersCmd::Logs {
+                    domain,
+                    worker_id,
+                    lines,
+                    instance,
+                } => {
+                    commands::sites::cmd_sites_workers_logs(&token, &domain, &worker_id, lines, instance)
+                        .await
+                }
+            },
+            Some(SitesCmd::ProxyRoutes { command }) => match command {
+                SiteProxyRoutesCmd::Set {
+                    domain,
+                    prefix,
+                    socket,
+                    port,
+                    no_websocket,
+                    buffering,
+                    no_logs,
+                    no_store,
+                    max_body_kb,
+                    read_timeout,
+                } => {
+                    commands::sites::cmd_sites_proxy_routes_set(
+                        &token,
+                        &domain,
+                        &prefix,
+                        socket.as_deref(),
+                        port,
+                        !no_websocket,
+                        buffering,
+                        no_logs,
+                        no_store,
+                        max_body_kb,
+                        read_timeout,
+                    )
+                    .await
+                }
+                SiteProxyRoutesCmd::Clear { domain } => {
+                    commands::sites::cmd_sites_proxy_routes_clear(&token, &domain).await
+                }
+            },
+            Some(SitesCmd::Redirects { command }) => match command {
+                SiteRedirectsCmd::List { domain } => {
+                    commands::sites::cmd_sites_redirects_list(&token, &domain, &output).await
+                }
+                SiteRedirectsCmd::Add {
+                    domain,
+                    target,
+                    source,
+                    code,
+                    match_type,
+                    preserve_path,
+                } => {
+                    commands::sites::cmd_sites_redirects_add(
+                        &token,
+                        &domain,
+                        &source,
+                        &target,
+                        &code,
+                        &match_type,
+                        preserve_path,
+                    )
+                    .await
+                }
+                SiteRedirectsCmd::Remove {
+                    domain,
+                    source,
+                    match_type,
+                } => {
+                    commands::sites::cmd_sites_redirects_remove(
+                        &token,
+                        &domain,
+                        &source,
+                        match_type.as_deref(),
+                    )
+                    .await
+                }
+            },
         },
         Commands::Db { filter, command } => match command {
             None => commands::db::cmd_db_list(&token, &output, filter.as_deref()).await,
@@ -429,6 +824,16 @@ async fn main() {
                 port,
             }) => commands::db::cmd_db_create(&token, &name, &engine, password, password_stdin, port).await,
             Some(DbCmd::Delete { container_id }) => commands::db::cmd_db_delete(&token, &container_id).await,
+            Some(DbCmd::Mysql { command }) => match command {
+                MysqlCmd::Status => commands::db::cmd_db_mysql_status(&token, &output).await,
+                MysqlCmd::Install { root_password_stdin } => {
+                    commands::db::cmd_db_mysql_install(&token, root_password_stdin).await
+                }
+                MysqlCmd::Connect { root_password_stdin } => {
+                    commands::db::cmd_db_mysql_connect(root_password_stdin).await
+                }
+                MysqlCmd::Uninstall => commands::db::cmd_db_mysql_uninstall().await,
+            },
         },
         Commands::Apps { filter, command } => match command {
             None => commands::apps::cmd_apps_list(&token, &output, filter.as_deref()).await,

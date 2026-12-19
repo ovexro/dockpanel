@@ -37,6 +37,8 @@ pub mod settings;
 pub mod stacks;
 pub mod staging;
 pub mod sites;
+pub mod site_proxy_routes;
+pub mod site_workers;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1126,6 +1128,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/php", put(sites::switch_php))
         .route("/api/sites/{id}/runtime", put(sites::switch_runtime))
         .route("/api/sites/{id}/app", get(sites::app_status).put(sites::update_app))
+        .route("/api/sites/{id}/app/restart", post(sites::restart_app))
+        .route("/api/sites/{id}/workers", get(site_workers::list).post(site_workers::create))
+        .route("/api/sites/{id}/workers/restart-all", post(site_workers::restart_all))
+        .route("/api/sites/{id}/workers/{worker_id}", put(site_workers::update).delete(site_workers::remove))
+        .route("/api/sites/{id}/workers/{worker_id}/action", post(site_workers::action))
+        .route("/api/sites/{id}/workers/{worker_id}/logs", get(site_workers::logs))
+        .route("/api/sites/{id}/proxy-routes", get(site_proxy_routes::list).post(site_proxy_routes::create))
+        .route("/api/sites/{id}/proxy-routes/{route_id}", put(site_proxy_routes::update).delete(site_proxy_routes::remove))
         .route("/api/sites/{id}/limits", put(sites::update_limits))
         .route("/api/sites/{id}/bandwidth-usage", get(sites::bandwidth_usage))
         .route("/api/sites/{id}/domain", put(sites::rename_domain))
@@ -1198,6 +1208,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/external-db-servers/{id}/test", post(external_db_servers::test_connection))
         // Databases
         .route("/api/databases", get(databases::list).post(databases::create))
+        .route("/api/databases/local-servers", get(databases::list_local_servers))
+        .route("/api/databases/sites", get(databases::list_sites))
         .route("/api/databases/{id}", delete(databases::remove))
         .route("/api/databases/{id}/credentials", get(databases::credentials))
         .route("/api/databases/{id}/tables", get(databases::tables))
@@ -1396,8 +1408,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/cdn/zones/{id}/test", post(cdn::test_credentials))
         .route("/api/cdn/zones/{id}/pull-zones", get(cdn::list_pull_zones))
         // DNS Management
+        .route("/api/admin/dns/zones", get(dns::list_zones_for_admin))
+        .route("/api/dns/providers", get(dns::list_providers))
         .route("/api/dns/zones", get(dns::list_zones).post(dns::create_zone))
         .route("/api/dns/zones/{id}", delete(dns::delete_zone))
+        .route("/api/dns/zones/{id}/credentials", put(dns::update_zone_credentials))
+        .route("/api/dns/zones/{id}/transfer", post(dns::transfer_zone))
         .route("/api/dns/zones/{id}/records", get(dns::list_records).post(dns::create_record))
         .route("/api/dns/zones/{id}/records/{record_id}", put(dns::update_record).delete(dns::delete_record))
         .route("/api/dns/propagation", post(dns::check_propagation))
@@ -1432,6 +1448,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/deploy/trigger", post(deploy::trigger))
         .route("/api/sites/{id}/deploy/keygen", post(deploy::keygen))
         .route("/api/sites/{id}/deploy/logs", get(deploy::logs))
+        .route(
+            "/api/sites/{id}/deploy/upload",
+            post(deploy::upload_release).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/api/sites/{id}/deploy/releases", get(deploy::list_releases))
         .route("/api/sites/{id}/deploy/rollback/{release_id}", post(deploy::rollback_release))
         // Uptime Monitors
@@ -1674,6 +1694,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/services/install/fail2ban", post(system::install_fail2ban))
         .route("/api/services/install/powerdns", post(system::install_powerdns))
         .route("/api/services/install/redis", post(system::install_redis))
+        .route("/api/services/install/mysql", post(system::install_mysql))
+        .route("/api/services/mysql/connect", post(system::connect_mysql))
         .route("/api/services/install/nodejs", post(system::install_nodejs))
         .route("/api/services/install/composer", post(system::install_composer))
         .route("/api/services/install/sshpass", post(system::install_sshpass))
@@ -1688,6 +1710,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/services/uninstall/fail2ban", post(system::uninstall_fail2ban))
         .route("/api/services/uninstall/powerdns", post(system::uninstall_powerdns))
         .route("/api/services/uninstall/redis", post(system::uninstall_redis))
+        .route("/api/services/uninstall/mysql", post(system::uninstall_mysql))
         .route("/api/services/uninstall/nodejs", post(system::uninstall_nodejs))
         .route("/api/services/uninstall/composer", post(system::uninstall_composer))
         .route("/api/services/uninstall/waf", post(system::uninstall_waf))

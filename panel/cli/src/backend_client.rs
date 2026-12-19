@@ -102,6 +102,14 @@ pub async fn post_empty(path: &str, token: &str) -> Result<serde_json::Value, St
     request(reqwest::Method::POST, path, None, token).await
 }
 
+pub async fn post(
+    path: &str,
+    body: &serde_json::Value,
+    token: &str,
+) -> Result<serde_json::Value, String> {
+    request(reqwest::Method::POST, path, Some(body), token).await
+}
+
 /// Consume the panel's provisioning-log SSE stream (`routes/system.rs::install_log`,
 /// shared by every async panel job — restores included) until it emits a `step
 /// == "complete"` event or the connection ends, printing each step as it

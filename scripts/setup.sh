@@ -1691,6 +1691,20 @@ server {
 ${PANEL_TLS_BLOCK}
     client_max_body_size 100M;
 
+    # Streaming release archive uploads (prebuilt Rust / app bundles, up to 256 MiB)
+    location ~ ^/api/sites/[^/]+/deploy/upload$ {
+        proxy_pass http://127.0.0.1:3080;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 256M;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
     # API
     location /api/ {
         proxy_pass http://127.0.0.1:3080;

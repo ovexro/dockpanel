@@ -68,6 +68,15 @@ pub struct SiteConfig {
     /// Bot protection mode: "off", "rate-limit", "challenge", "block"
     #[serde(default)]
     pub bot_protection: Option<String>,
+    /// X-Frame-Options mode: "SAMEORIGIN" (default), "DENY", or "off" (defer to upstream).
+    #[serde(default)]
+    pub x_frame_options: Option<String>,
+    /// Managed app MemoryMax limit in MB (64..=16384, default 512).
+    #[serde(default)]
+    pub app_memory_mb: Option<u32>,
+    /// Managed app CPUQuota percentage (10..=800, default 100).
+    #[serde(default)]
+    pub app_cpu_quota: Option<u32>,
     /// PHP-FPM pool user (SFTP-enabled sites only — see `services::sftp_accounts`).
     /// `None` keeps the shared `www-data` identity every other site uses.
     #[serde(default)]
@@ -140,11 +149,24 @@ async fn put_site(
         })));
     }
 
-    // Create app service for node/python runtimes
-    if config.runtime == "node" || config.runtime == "python" {
+    let _site_guard = crate::site_lock::try_lock_site(&domain).ok_or_else(|| {
+        (StatusCode::CONFLICT, Json(NginxResponse {
+            success: false, message: "Site is busy; retry after deployment".into(),
+        }))
+    })?;
+
+    // Create app service for node/python/rust runtimes
+    if matches!(config.runtime.as_str(), "node" | "python" | "rust") {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
+            let memory_mb = config.app_memory_mb.unwrap_or(512);
+            let cpu_quota = config.app_cpu_quota.unwrap_or(100);
             if let Err(e) = services::app_process::create_app_service(
-                &domain, cmd, port, &config.runtime,
+                &domain,
+                cmd,
+                port,
+                &config.runtime,
+                memory_mb,
+                cpu_quota,
             ) {
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -368,6 +390,13 @@ async fn put_site(
             }),
         ));
     }
+    let prev_proxy_routes = match services::nginx::refresh_proxy_route_security_headers(&domain, &rendered) {
+        Ok(prev) => prev,
+        Err(e) => {
+            tracing::warn!("Failed to refresh proxy route security headers for {domain}: {e}");
+            None
+        }
+    };
 
     // Create document root with default index.html
     // Nginx templates use: root {{ root }}/{{ domain }}/public (for static/PHP)
@@ -415,6 +444,9 @@ async fn put_site(
         Ok(output) if output.success => {
             // Reload nginx
             if let Err(e) = services::nginx::reload().await {
+                if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                    let _ = restore_or_remove(pr_path, Some(pr_prev));
+                }
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(NginxResponse {
@@ -467,6 +499,9 @@ async fn put_site(
         Ok(output) => {
             // Invalid config — put back exactly what was here before.
             let restored = restore_or_remove(&config_path, previous.as_deref());
+            if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                let _ = restore_or_remove(pr_path, Some(pr_prev));
+            }
             Err((
                 StatusCode::BAD_REQUEST,
                 Json(NginxResponse {
@@ -484,6 +519,9 @@ async fn put_site(
             // config is unproven, so it does not stay — but neither does the
             // previous owner's config get destroyed by our inability to test.
             let restored = restore_or_remove(&config_path, previous.as_deref());
+            if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                let _ = restore_or_remove(pr_path, Some(pr_prev));
+            }
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(NginxResponse {
@@ -503,7 +541,7 @@ struct AppStatusQuery {
     wait: bool,
 }
 
-/// GET /nginx/sites/:domain/app — is a node/python site's app up, and what did it say.
+/// GET /nginx/sites/:domain/app — is a node/python/rust site's app up, and what did it say.
 async fn app_status(
     Path(domain): Path<String>,
     axum::extract::Query(query): axum::extract::Query<AppStatusQuery>,
@@ -512,6 +550,28 @@ async fn app_status(
         return Err((StatusCode::BAD_REQUEST, "Invalid domain".into()));
     }
     Ok(Json(services::app_process::app_status(&domain, query.port, query.wait).await))
+}
+
+/// POST /nginx/sites/:domain/app/restart — restart a managed app service.
+async fn restart_app(
+    Path(domain): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_valid_domain(&domain) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid domain" })),
+        ));
+    }
+    match services::app_process::restart_app_service(&domain) {
+        Ok(restarted) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "restarted": restarted,
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to restart app service: {e}") })),
+        )),
+    }
 }
 
 /// DELETE /nginx/sites/:domain — Remove site and all associated resources.
@@ -527,6 +587,12 @@ async fn delete_site(
             }),
         ));
     }
+
+    let _site_guard = crate::site_lock::try_lock_site(&domain).ok_or_else(|| {
+        (StatusCode::CONFLICT, Json(NginxResponse {
+            success: false, message: "Site is busy; retry after deployment".into(),
+        }))
+    })?;
 
     let config_path = format!("{}/{domain}.conf", services::nginx::sites_dir());
 
@@ -635,9 +701,12 @@ async fn delete_site(
         std::fs::remove_file(&log_path).ok();
     }
 
-    // App process service (Node.js/Python)
+    // App process service (Node.js/Python/Rust) and background workers
     if let Err(e) = services::app_process::remove_app_service(&domain) {
         tracing::warn!("Failed to remove app service for {domain}: {e}");
+    }
+    if let Err(e) = services::site_workers::remove_all_workers(&domain) {
+        tracing::warn!("Failed to remove background workers for {domain}: {e}");
     }
 
     // WordPress auto-update cron
@@ -975,6 +1044,7 @@ async fn rename_site(
         })));
     }
 
+    let _guards = crate::site_lock::lock_sites(&old_domain, new_domain).await;
     let old_conf = format!("{}/{old_domain}.conf", services::nginx::sites_dir());
     if !std::path::Path::new(&old_conf).exists() {
         return Err((StatusCode::NOT_FOUND, Json(NginxResponse {
@@ -1213,20 +1283,27 @@ async fn rename_site(
         }
     }
 
-    // 9. Rename redirect/auth/htpasswd configs
-    for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd"] {
+    // 9. Rename redirect/auth/htpasswd/proxy-routes configs
+    for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd", "/etc/nginx/proxy-routes"] {
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
         if std::path::Path::new(&old_file).exists() {
-            // The auth include names the site's htpasswd file by path, and that
-            // file moves below: a plain rename left every password-protected
-            // site pointing at a file that was gone, so nginx could not open it
-            // and the site answered 403 to the right password.
+            // The auth include names the site's htpasswd file by path, and
+            // proxy-routes may reference site-local Unix sockets under
+            // `/var/www/{domain}/`. Rewrite both on rename so nginx keeps
+            // pointing at the renamed site.
             let moved = if *dir == "/etc/nginx/auth" {
                 journal.rename_rewriting(&old_file, &new_file, |body| {
                     body.replace(
                         &format!("/etc/nginx/htpasswd/{old_domain};"),
                         &format!("/etc/nginx/htpasswd/{new_domain};"),
+                    )
+                })
+            } else if *dir == "/etc/nginx/proxy-routes" {
+                journal.rename_rewriting(&old_file, &new_file, |body| {
+                    body.replace(
+                        &format!("http://unix:/var/www/{old_domain}/"),
+                        &format!("http://unix:/var/www/{new_domain}/"),
                     )
                 })
             } else {
@@ -1362,6 +1439,7 @@ async fn rename_site(
             // Read before the account moves: that kills every process of the account,
             // the app included, and a unit that looks stopped would stay stopped.
             let app_was_running = services::app_process::app_service_running(&old_domain);
+            let running_workers = services::site_workers::running_worker_units(&old_domain);
             if let Some(uid) = sftp_uid {
                 if let Err(e) = services::sftp_accounts::move_account(&old_domain, new_domain, uid).await {
                     tracing::error!("SFTP did not follow {old_domain} to {new_domain}: {e}");
@@ -1376,6 +1454,12 @@ async fn rename_site(
                 tracing::error!("App service did not follow {old_domain} to {new_domain}: {e}");
                 warnings.push(format!(
                     "The app process did not follow the new name ({e})."
+                ));
+            }
+            if let Err(e) = services::site_workers::rename_all_workers(&old_domain, new_domain, &running_workers) {
+                tracing::error!("Background workers did not follow {old_domain} to {new_domain}: {e}");
+                warnings.push(format!(
+                    "Background workers did not follow the new name ({e})."
                 ));
             }
             if let Err(e) = services::wordpress::rename_auto_update_line(&old_domain, new_domain).await {
@@ -1427,49 +1511,202 @@ struct RedirectRequest {
     source: String,
     target: String,
     redirect_type: String,
+    /// "exact" (default, `location =`), "prefix" (`location ^~`), or "domain" (whole-site redirect preserving ACME).
+    #[serde(default = "default_redirect_match_type")]
+    match_type: String,
+    /// When true, append `$request_uri` to the target URL (e.g. `https://example.com$request_uri`).
+    #[serde(default)]
+    preserve_path: bool,
+}
+
+fn default_redirect_match_type() -> String {
+    "exact".to_string()
+}
+
+/// Prefix of a whole-domain redirect rule that leaves Let's Encrypt HTTP-01 untouched.
+const DOMAIN_REDIRECT_PREFIX: &str = "if ($uri !~ ^/\\.well-known/acme-challenge/) { return ";
+
+fn normalize_redirect_match_type(raw: &str, source: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "exact" | "" => Ok("exact"),
+        "prefix" => {
+            // A prefix rule on `/` would collide with the vhost's own `location /`.
+            if source == "/" {
+                Ok("domain")
+            } else {
+                Ok("prefix")
+            }
+        }
+        "domain" => Ok("domain"),
+        other => Err(format!(
+            "Invalid match_type '{other}': must be exact, prefix, or domain"
+        )),
+    }
+}
+
+/// Render one redirect line for `/etc/nginx/redirects/{domain}.conf`.
+fn render_redirect_rule(
+    source: &str,
+    target: &str,
+    redirect_type: &str,
+    match_type: &str,
+    preserve_path: bool,
+) -> Result<(String, &'static str, String), String> {
+    if redirect_type != "301" && redirect_type != "302" {
+        return Err("Type must be 301 or 302".into());
+    }
+    let kind = normalize_redirect_match_type(match_type, source)?;
+    let effective_source = if kind == "domain" { "/" } else { source };
+    if !effective_source.starts_with('/') {
+        return Err("Source must start with /".into());
+    }
+    if effective_source
+        .contains(|c: char| c.is_whitespace() || c == ';' || c == '{' || c == '}' || c == '\n' || c == '\r')
+    {
+        return Err("Invalid source path characters".into());
+    }
+    if target.contains(|c: char| c.is_whitespace() || c == '\n' || c == '\r' || c == ';' || c == '{' || c == '}' || c == '$') {
+        return Err("Invalid target URL characters".into());
+    }
+    let effective_target = if preserve_path {
+        let trimmed = target.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("preserve_path requires a full target URL or non-root path prefix".into());
+        }
+        format!("{trimmed}$request_uri")
+    } else {
+        target.to_string()
+    };
+    let line = match kind {
+        "domain" => format!("{DOMAIN_REDIRECT_PREFIX}{redirect_type} {effective_target}; }}\n"),
+        "prefix" => format!("location ^~ {effective_source} {{ return {redirect_type} {effective_target}; }}\n"),
+        _ => format!("location = {effective_source} {{ return {redirect_type} {effective_target}; }}\n"),
+    };
+    Ok((line, kind, effective_source.to_string()))
+}
+
+fn parse_redirect_rules(content: &str) -> Vec<serde_json::Value> {
+    content
+        .lines()
+        .filter(|l| l.contains("return "))
+        .filter_map(|l| {
+            let trimmed = l.trim();
+            let (match_type, source) = if trimmed.starts_with(DOMAIN_REDIRECT_PREFIX) {
+                ("domain", "/")
+            } else if let Some(rest) = trimmed.strip_prefix("location ^~ ") {
+                ("prefix", rest.split(' ').next()?)
+            } else if let Some(rest) = trimmed.strip_prefix("location = ") {
+                ("exact", rest.split(' ').next()?)
+            } else {
+                return None;
+            };
+            let after_return = trimmed.split("return ").nth(1)?;
+            let parts: Vec<&str> = after_return.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let rtype = parts[0];
+                let raw_target = parts[1].trim_end_matches(';');
+                let (target, preserve_path) = match raw_target.strip_suffix("$request_uri") {
+                    Some(base) => (base, true),
+                    None => (raw_target, false),
+                };
+                Some(serde_json::json!({
+                    "source": source,
+                    "target": target,
+                    "type": rtype,
+                    "match_type": match_type,
+                    "preserve_path": preserve_path,
+                }))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn remove_redirect_rule(content: &str, source: &str, match_type: Option<&str>) -> String {
+    content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                return false;
+            }
+            match match_type {
+                Some("domain") => !t.starts_with(DOMAIN_REDIRECT_PREFIX),
+                Some("prefix") => !t.starts_with(&format!("location ^~ {source} ")),
+                Some("exact") => !t.starts_with(&format!("location = {source} ")),
+                _ => {
+                    if source == "/" && t.starts_with(DOMAIN_REDIRECT_PREFIX) {
+                        return false;
+                    }
+                    !t.starts_with(&format!("location = {source} "))
+                        && !t.starts_with(&format!("location ^~ {source} "))
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// POST /nginx/redirects/add — Add a redirect rule.
 async fn add_redirect(
     Json(body): Json<RedirectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    if body.domain.is_empty() || body.source.is_empty() || body.target.is_empty() {
+    if body.domain.is_empty() || body.target.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Missing fields"));
     }
     if !super::is_valid_domain(&body.domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    if body.redirect_type != "301" && body.redirect_type != "302" {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Type must be 301 or 302"));
+    let source_input = if body.source.is_empty() && body.match_type.eq_ignore_ascii_case("domain") {
+        "/"
+    } else {
+        body.source.as_str()
+    };
+    if source_input.is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Missing fields"));
     }
-    if !body.source.starts_with('/') {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "Source must start with /",
-        ));
-    }
-    if body.source.contains(|c: char| c.is_whitespace() || c == ';' || c == '{' || c == '}' || c == '\n' || c == '\r') {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid source path characters"));
-    }
-    if body.target.contains(|c: char| c == '\n' || c == '\r' || c == ';' || c == '{' || c == '}') {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid target URL characters"));
-    }
+    let (rule, kind, effective_source) = render_redirect_rule(
+        source_input,
+        &body.target,
+        &body.redirect_type,
+        &body.match_type,
+        body.preserve_path,
+    )
+    .map_err(|msg| api_err(StatusCode::BAD_REQUEST, &msg))?;
 
+    let _guard = crate::site_lock::lock_site(&body.domain).await;
     let redirects_file = format!("/etc/nginx/redirects/{}.conf", body.domain);
     std::fs::create_dir_all("/etc/nginx/redirects").ok();
 
-    let rule = format!(
-        "location = {} {{ return {} {}; }}\n",
-        body.source, body.redirect_type, body.target
-    );
     let existing = std::fs::read_to_string(&redirects_file).unwrap_or_default();
-    std::fs::write(&redirects_file, format!("{existing}{rule}"))
+    let already_exists = parse_redirect_rules(&existing).iter().any(|r| {
+        r.get("match_type").and_then(|v| v.as_str()) == Some(kind)
+            && r.get("source").and_then(|v| v.as_str()) == Some(effective_source.as_str())
+    });
+    if already_exists {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "A redirect rule for this source and match type already exists",
+        ));
+    }
+
+    let updated_redirects = if existing.is_empty() || existing.ends_with('\n') {
+        format!("{existing}{rule}")
+    } else {
+        format!("{existing}\n{rule}")
+    };
+    std::fs::write(&redirects_file, &updated_redirects)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
 
-    // Include in nginx site config if not already
-    let site_conf = format!("{}/{}.conf", services::nginx::sites_dir(), body.domain);
+    // Include in nginx site config (live or parked) if not already.
+    let target = services::nginx::vhost_target(&body.domain);
+    let site_conf = target.path().to_string();
     let site_content = std::fs::read_to_string(&site_conf).unwrap_or_default();
-    if !site_content.contains(&format!("include /etc/nginx/redirects/{}.conf", body.domain)) {
+    let mut vhost_changed = false;
+    if !site_content.is_empty()
+        && !site_content.contains(&format!("include /etc/nginx/redirects/{}.conf", body.domain))
+    {
         let include_line = format!(
             "    include /etc/nginx/redirects/{}.conf;\n",
             body.domain
@@ -1490,32 +1727,39 @@ async fn add_redirect(
                     &format!("Could not include the redirect in the site config: {e}"),
                 ));
             }
+            vhost_changed = true;
         }
     }
 
-    // Test and reload
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
+    // Test and reload only when the site is live (never revive a parked site).
+    if target.is_live() {
+        match services::nginx::test_config().await {
+            Ok(output) if output.success => {
+                if let Err(e) = services::nginx::reload().await {
+                    return Err(api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Config saved but nginx reload failed: {e}"),
+                    ));
+                }
+            }
+            _ => {
+                // Rollback
+                std::fs::write(&redirects_file, &existing).ok();
+                if vhost_changed {
+                    std::fs::write(&site_conf, &site_content).ok();
+                }
                 return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
+                    StatusCode::BAD_REQUEST,
+                    "Nginx config test failed — redirect reverted",
                 ));
             }
-        }
-        _ => {
-            // Rollback
-            std::fs::write(&redirects_file, &existing).ok();
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "Nginx config test failed — redirect reverted",
-            ));
         }
     }
 
     tracing::info!(
-        "Redirect added: {} → {} ({})",
-        body.source,
+        "Redirect added: [{}] {} → {} ({})",
+        kind,
+        effective_source,
         body.target,
         body.redirect_type
     );
@@ -1529,28 +1773,7 @@ async fn list_redirects(Path(domain): Path<String>) -> Result<Json<serde_json::V
     }
     let redirects_file = format!("/etc/nginx/redirects/{domain}.conf");
     let content = std::fs::read_to_string(&redirects_file).unwrap_or_default();
-
-    let rules: Vec<serde_json::Value> = content
-        .lines()
-        .filter(|l| l.contains("return "))
-        .filter_map(|l| {
-            let source = l.split("location = ").nth(1)?.split(' ').next()?;
-            let after_return = l.split("return ").nth(1)?;
-            let parts: Vec<&str> = after_return.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let rtype = parts[0];
-                let target = parts[1].trim_end_matches(';');
-                Some(serde_json::json!({
-                    "source": source,
-                    "target": target,
-                    "type": rtype
-                }))
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    let rules = parse_redirect_rules(&content);
     Ok(Json(serde_json::json!({ "redirects": rules })))
 }
 
@@ -1566,49 +1789,196 @@ async fn remove_redirect(
         .get("source")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let match_type = body.get("match_type").and_then(|v| v.as_str());
     if source.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Source required"));
     }
 
+    let _guard = crate::site_lock::lock_site(&domain).await;
     let redirects_file = format!("/etc/nginx/redirects/{domain}.conf");
     let content = std::fs::read_to_string(&redirects_file).unwrap_or_default();
-    let cleaned: String = content
-        .lines()
-        .filter(|l| !l.contains(&format!("location = {source} ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&redirects_file, format!("{cleaned}\n")).map_err(|e| {
+    let cleaned = remove_redirect_rule(&content, source, match_type);
+    let written = if cleaned.is_empty() {
+        String::new()
+    } else {
+        format!("{cleaned}\n")
+    };
+    std::fs::write(&redirects_file, written).map_err(|e| {
         api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Could not remove the redirect: {e}"),
         )
     })?;
 
-    match services::nginx::test_config().await {
-        Ok(output) if output.success => {
-            if let Err(e) = services::nginx::reload().await {
+    let target = services::nginx::vhost_target(&domain);
+    if target.is_live() {
+        match services::nginx::test_config().await {
+            Ok(output) if output.success => {
+                if let Err(e) = services::nginx::reload().await {
+                    return Err(api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Config saved but nginx reload failed: {e}"),
+                    ));
+                }
+            }
+            _ => {
+                // Answering ok here would tell the user the redirect is gone while
+                // nginx still serves it (it never reloaded), and the rejected file
+                // would break every later test. Put the rule back.
+                if let Err(e) = std::fs::write(&redirects_file, &content) {
+                    tracing::error!("Could not restore {redirects_file} after a rejected config: {e}");
+                }
                 return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Config saved but nginx reload failed: {e}"),
+                    StatusCode::BAD_REQUEST,
+                    "Nginx config test failed — the redirect was kept",
                 ));
             }
-        }
-        _ => {
-            // Answering ok here would tell the user the redirect is gone while
-            // nginx still serves it (it never reloaded), and the rejected file
-            // would break every later test. Put the rule back.
-            if let Err(e) = std::fs::write(&redirects_file, &content) {
-                tracing::error!("Could not restore {redirects_file} after a rejected config: {e}");
-            }
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "Nginx config test failed — the redirect was kept",
-            ));
         }
     }
 
     tracing::info!("Redirect removed: {source} from {domain}");
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ──────────────────────────────────────────────────────────────
+// Sub-Path Proxy Routes
+// ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PutProxyRoutesRequest {
+    #[serde(default)]
+    routes: Vec<services::nginx::ProxyRouteSpec>,
+}
+
+/// Ensure a rendered vhost includes (when `present == true`) or drops (when
+/// `present == false`) `/etc/nginx/proxy-routes/{domain}.conf`.
+fn patch_vhost_proxy_routes_include(body: &str, domain: &str, present: bool) -> String {
+    let needle = format!("include /etc/nginx/proxy-routes/{domain}.conf;");
+    if !present {
+        let filtered: Vec<&str> = body
+            .lines()
+            .filter(|l| l.trim() != needle)
+            .collect();
+        let mut out = filtered.join("\n");
+        if body.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+    if body.contains(&needle) {
+        return body.to_string();
+    }
+    let include_line = format!("    {needle}\n");
+    // Insert right before the primary `location / {` block when present (in the
+    // HTTPS or HTTP serving server block), otherwise before the closing brace.
+    if let Some(idx) = body.rfind("    location / {") {
+        format!("{}{include_line}{}", &body[..idx], &body[idx..])
+    } else if let Some(pos) = body.rfind('}') {
+        format!("{}{include_line}{}", &body[..pos], &body[pos..])
+    } else {
+        body.to_string()
+    }
+}
+
+/// PUT /nginx/proxy-routes/{domain} — Atomically replace structured sub-path proxy routes.
+async fn put_proxy_routes(
+    Path(domain): Path<String>,
+    Json(body): Json<PutProxyRoutesRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !super::is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let _guard = crate::site_lock::lock_site(&domain).await;
+    let target = services::nginx::vhost_target(&domain);
+    let site_conf = target.path().to_string();
+    let prev_vhost = std::fs::read_to_string(&site_conf).ok();
+    let security_headers = prev_vhost
+        .as_deref()
+        .map(services::nginx::security_headers_in)
+        .unwrap_or_default();
+    let rendered = services::nginx::render_proxy_routes_conf_with_headers(
+        &domain,
+        &body.routes,
+        &security_headers,
+    )
+    .map_err(|msg| api_err(StatusCode::BAD_REQUEST, &msg))?;
+
+    let dir = "/etc/nginx/proxy-routes";
+    let routes_file = format!("{dir}/{domain}.conf");
+    let prev_routes = std::fs::read_to_string(&routes_file).ok();
+
+    let has_routes = !rendered.trim().is_empty();
+    if has_routes {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create {dir}: {e}")))?;
+        let tmp = format!("{routes_file}.tmp");
+        std::fs::write(&tmp, &rendered)
+            .and_then(|_| std::fs::rename(&tmp, &routes_file))
+            .map_err(|e| {
+                std::fs::remove_file(&tmp).ok();
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write proxy routes: {e}"))
+            })?;
+    } else if std::path::Path::new(&routes_file).exists() {
+        std::fs::remove_file(&routes_file)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to remove proxy routes: {e}")))?;
+    }
+
+    let mut vhost_written = false;
+    if let Some(ref existing_vhost) = prev_vhost {
+        let next_vhost = patch_vhost_proxy_routes_include(existing_vhost, &domain, has_routes);
+        if next_vhost != *existing_vhost {
+            let tmp = format!("{site_conf}.tmp");
+            if let Err(e) = std::fs::write(&tmp, &next_vhost).and_then(|_| std::fs::rename(&tmp, &site_conf)) {
+                std::fs::remove_file(&tmp).ok();
+                let _ = restore_or_remove(&routes_file, prev_routes.as_deref());
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not update site config for proxy routes: {e}"),
+                ));
+            }
+            vhost_written = true;
+        }
+    }
+
+    if target.is_live() {
+        match services::nginx::test_config().await {
+            Ok(output) if output.success => {
+                if let Err(e) = services::nginx::reload().await {
+                    let _ = restore_or_remove(&routes_file, prev_routes.as_deref());
+                    if vhost_written {
+                        let _ = restore_or_remove(&site_conf, prev_vhost.as_deref());
+                    }
+                    return Err(api_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Nginx reload failed — proxy routes reverted: {e}"),
+                    ));
+                }
+            }
+            Ok(output) => {
+                let _ = restore_or_remove(&routes_file, prev_routes.as_deref());
+                if vhost_written {
+                    let _ = restore_or_remove(&site_conf, prev_vhost.as_deref());
+                }
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Nginx config test failed — proxy routes reverted: {}", output.stderr.trim()),
+                ));
+            }
+            Err(e) => {
+                let _ = restore_or_remove(&routes_file, prev_routes.as_deref());
+                if vhost_written {
+                    let _ = restore_or_remove(&site_conf, prev_vhost.as_deref());
+                }
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Nginx config test failed — proxy routes reverted: {e}"),
+                ));
+            }
+        }
+    }
+
+    tracing::info!("Synced {} proxy route(s) for {domain}", body.routes.len());
+    Ok(Json(serde_json::json!({ "ok": true, "count": body.routes.len() })))
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -2511,10 +2881,16 @@ async fn set_env(Path(domain): Path<String>, Json(body): Json<serde_json::Value>
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
-    // Restart the app service if it's a Node/Python site — if the unit at that
+    // Restart the app service if it's a Node/Python/Rust site — if the unit at that
     // name is in fact this site's. The name is not injective.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["restart", &svc]).output().await;
+    }
+    let (_, parked) = services::nginx::vhost_paths(&domain);
+    if !std::path::Path::new(&parked).exists() {
+        if let Err(e) = services::site_workers::restart_enabled_workers(&domain) {
+            tracing::warn!("Failed to restart workers for {domain} after .env update: {e}");
+        }
     }
 
     tracing::info!("Environment variables updated for {domain}");
@@ -2565,10 +2941,12 @@ async fn disable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Val
     std::fs::write(&conf_path, &disabled_conf)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Write disabled config: {e}")))?;
 
-    // Stop app process if it exists (node/python) — and is this site's.
+    // Stop and disable app process and background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
         let _ = safe_command("systemctl").args(["stop", &svc]).output().await;
+        let _ = safe_command("systemctl").args(["disable", &svc]).output().await;
     }
+    let _ = services::site_workers::stop_all_workers(&domain);
 
     // Reload nginx
     services::nginx::reload().await
@@ -2608,9 +2986,13 @@ async fn enable_site(Path(domain): Path<String>) -> Result<Json<serde_json::Valu
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Restore config: {e}")))?;
     std::fs::remove_file(&backup_path).ok();
 
-    // Restart app process if it exists (node/python) — and is this site's.
+    // Re-enable and restart app process and enabled background workers if they exist — and are this site's.
     if let Some(svc) = services::app_process::owned_service_name(&domain) {
+        let _ = safe_command("systemctl").args(["enable", &svc]).output().await;
         let _ = safe_command("systemctl").args(["restart", &svc]).output().await;
+    }
+    if let Err(e) = services::site_workers::start_enabled_workers(&domain) {
+        tracing::warn!("Failed to restart workers for {domain} on enable: {e}");
     }
 
     // Reload nginx
@@ -3186,6 +3568,7 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/sites/{domain}/disable", post(disable_site))
         .route("/nginx/sites/{domain}/enable", post(enable_site))
         .route("/nginx/sites/{domain}/app", get(app_status))
+        .route("/nginx/sites/{domain}/app/restart", post(restart_app))
         .route("/nginx/sites/{domain}/cache/purge", post(purge_cache))
         .route("/nginx/sites/{domain}/redis/enable", post(redis_enable))
         .route("/nginx/sites/{domain}/redis/disable", post(redis_disable))
@@ -3202,6 +3585,8 @@ pub fn router() -> Router<AppState> {
             "/nginx/redirects/{domain}/remove",
             post(remove_redirect),
         )
+        // Sub-path proxy routes
+        .route("/nginx/proxy-routes/{domain}", put(put_proxy_routes))
         // Password Protection
         .route("/nginx/password-protect", post(password_protect))
         .route(
@@ -3667,5 +4052,71 @@ mod root_auth_tests {
         assert_eq!(strip_root_auth(&content), loc);
         assert_eq!(strip_root_auth(&root_auth_block("/x")), "");
         assert_eq!(strip_root_auth(loc), loc);
+    }
+}
+
+#[cfg(test)]
+mod redirect_and_proxy_route_tests {
+    use super::{
+        parse_redirect_rules, patch_vhost_proxy_routes_include, remove_redirect_rule,
+        render_redirect_rule,
+    };
+
+    #[test]
+    fn redirect_rules_cover_exact_prefix_and_whole_domain_while_keeping_acme_open() {
+        let (exact_line, exact_kind, exact_src) =
+            render_redirect_rule("/old", "https://example.com/new", "301", "exact", false).unwrap();
+        assert_eq!(exact_kind, "exact");
+        assert_eq!(exact_src, "/old");
+        assert_eq!(exact_line, "location = /old { return 301 https://example.com/new; }\n");
+
+        let (prefix_line, prefix_kind, prefix_src) =
+            render_redirect_rule("/blog/", "https://blog.example.com/", "302", "prefix", true).unwrap();
+        assert_eq!(prefix_kind, "prefix");
+        assert_eq!(prefix_src, "/blog/");
+        assert_eq!(prefix_line, "location ^~ /blog/ { return 302 https://blog.example.com$request_uri; }\n");
+
+        let (domain_line, domain_kind, domain_src) =
+            render_redirect_rule("/", "https://old.example.test/", "301", "domain", true).unwrap();
+        assert_eq!(domain_kind, "domain");
+        assert_eq!(domain_src, "/");
+        assert!(domain_line.contains("^/\\.well-known/acme-challenge/"));
+        assert!(domain_line.contains("return 301 https://old.example.test$request_uri;"));
+        assert!(!domain_line.contains("location"), "whole-domain rule must not collide with location /");
+
+        // Prefix on `/` is normalized to `domain` so nginx never sees duplicate `location /`.
+        let (_, norm_kind, _) =
+            render_redirect_rule("/", "https://old.example.test", "301", "prefix", false).unwrap();
+        assert_eq!(norm_kind, "domain");
+
+        // Dollar signs in user-supplied target are rejected (agent owns `$request_uri`).
+        assert!(render_redirect_rule("/a", "https://evil.test/$host", "301", "exact", false).is_err());
+
+        let combined = format!("{exact_line}{prefix_line}{domain_line}");
+        let parsed = parse_redirect_rules(&combined);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["match_type"], "exact");
+        assert_eq!(parsed[0]["preserve_path"], false);
+        assert_eq!(parsed[1]["match_type"], "prefix");
+        assert_eq!(parsed[1]["preserve_path"], true);
+        assert_eq!(parsed[1]["target"], "https://blog.example.com");
+        assert_eq!(parsed[2]["match_type"], "domain");
+        assert_eq!(parsed[2]["source"], "/");
+        assert_eq!(parsed[2]["preserve_path"], true);
+
+        let without_domain = remove_redirect_rule(&combined, "/", Some("domain"));
+        assert_eq!(parse_redirect_rules(&without_domain).len(), 2);
+        let without_prefix = remove_redirect_rule(&without_domain, "/blog/", Some("prefix"));
+        assert_eq!(parse_redirect_rules(&without_prefix).len(), 1);
+    }
+
+    #[test]
+    fn patch_vhost_proxy_routes_include_inserts_idempotently_and_removes_cleanly() {
+        let vhost = "server {\n    listen 443 ssl;\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n    }\n}\n";
+        let added = patch_vhost_proxy_routes_include(vhost, "otp.pt", true);
+        assert!(added.contains("    include /etc/nginx/proxy-routes/otp.pt.conf;\n    location / {"));
+        assert_eq!(patch_vhost_proxy_routes_include(&added, "otp.pt", true), added);
+        let removed = patch_vhost_proxy_routes_include(&added, "otp.pt", false);
+        assert_eq!(removed, vhost);
     }
 }

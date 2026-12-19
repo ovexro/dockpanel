@@ -10,6 +10,19 @@ Git Deploy lets you push code to a Git repository and have DockPanel automatical
 - **Preview environments** with TTL-based auto-cleanup
 - **Rollback** to any previous deployment
 
+## Native Rust sites
+
+Use **Sites → Deploy** for a Rust site managed by systemd, not the container flow below. Building on the server is optional. You can still upload prebuilt releases.
+
+1. On the site's host, install a system Rust toolchain (`/usr/bin/cargo`, `rustc`), a linker and any native dependencies. The agent requires systemd and the cgroup v2 CPU controller. A private rustup installation under the administrator's home directory won't work.
+2. Commit `Cargo.toml` and `Cargo.lock` at the repository root. Set the site's start command, for example `./bin/server`. Leave that executable path out of Git: DockPanel creates it from the build output.
+3. Set the repository and branch and enable **Build Rust on server**. The target defaults to the executable name (`server` in this example). Specify a different Cargo binary name if necessary. Remove any deploy script and root execution first. Save the settings, then choose **Deploy Now**.
+4. For automatic builds, enable auto-deploy and register the displayed webhook URL with the Git provider for JSON push events. Keep the URL secret. Only a matching branch ref (for example `refs/heads/main`) triggers a build. Tags, deletions and unrelated branches are ignored.
+
+The agent runs `cargo build --locked --release --bin <target>` in a transient, unprivileged service with read-only sources. The build runs in a private network namespace. A per-build proxy permits HTTPS connections only to `index.crates.io` and `static.crates.io` for registry dependencies. Git dependencies and custom registries are not supported. They run before shared storage or environment files are linked. The release is activated only after compilation succeeds. Check the deployment log for the result.
+
+The CPU ceiling is the lower of the site's app CPU quota and the site owner's CPU policy. Without an owner policy, the ceiling is 50% of one core. Only an administrator can raise the site's CPU limit. 100% means one logical CPU, not the whole server. The kernel applies the quota to Cargo and all its children together. If the limit cannot be verified, the build fails. The panel checks the active site, account, lockdown status and saved configuration before compilation and again before switching releases. A change to the effective limit or start command blocks activation; retry with the new settings. A second simultaneous build by the same owner on that host is refused; retry after the first finishes. Build limits are separate from the running app and include 4 GiB of memory and a 30-minute timeout.
+
 ## Create a Git Deployment
 
 ### From the Panel

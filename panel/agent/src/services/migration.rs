@@ -535,8 +535,11 @@ fn find_cpanel_main_domain(root: &Path) -> Option<String> {
     None
 }
 
-/// Detect runtime from file contents (PHP, static, node, python)
+/// Detect runtime from file contents (PHP, static, node, python, rust)
 fn detect_runtime(dir: &Path) -> String {
+    if dir.join("Cargo.toml").exists() {
+        return "rust".to_string();
+    }
     if dir.join("wp-config.php").exists() || dir.join("index.php").exists() || dir.join("artisan").exists() {
         return "php".to_string();
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression pins: PowerDNS DNSSEC management (GET/PUT /api/dns/zones/{id}/dnssec + Dns.tsx UI).
-# Ensures PowerDNS DNSSEC endpoints enforce admin + owner-scoped zone lookup, never serialize
+# Ensures PowerDNS DNSSEC endpoints enforce owner-scoped zone lookup, never serialize
 # privatekey material (allow-listed PublicDnssecKey struct), enable api_rectify + NSEC3 and
 # rectify the zone after state changes, log DNSSEC mutations to activity_logs, and gate
 # disabling DNSSEC in the UI behind ConfirmDialog with a SERVFAIL warning.
@@ -77,10 +77,8 @@ check_dns_handlers() {
   local f_get f_put
   f_get=$(fnbody "$src" 'pub async fn dnssec_status(')
   f_put=$(fnbody "$src" 'pub async fn update_dnssec(')
-  hasF "$f_get" 'require_admin(&claims.role)?' \
-    && hasF "$f_get" 'get_zone(&state, id, claims.sub).await?' \
+  hasF "$f_get" 'get_zone(&state, id, claims.sub).await?' \
     && hasF "$f_get" 'fetch_pdns_dnssec(' \
-    && hasF "$f_put" 'require_admin(&claims.role)?' \
     && hasF "$f_put" 'get_zone(&state, id, claims.sub).await?' \
     && hasF "$f_put" '"api_rectify": true' \
     && hasF "$f_put" '/rectify' \

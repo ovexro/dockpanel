@@ -1184,6 +1184,9 @@ pub(crate) async fn enable_ssl_for_site_locked(
         csp_policy: site_config.csp_policy.clone(),
         permissions_policy: site_config.permissions_policy.clone(),
         bot_protection: site_config.bot_protection.clone(),
+        x_frame_options: site_config.x_frame_options.clone(),
+        app_memory_mb: site_config.app_memory_mb,
+        app_cpu_quota: site_config.app_cpu_quota,
         pool_user: site_config.pool_user.clone(),
         pool_group: site_config.pool_group.clone(),
     };
@@ -1204,6 +1207,13 @@ pub(crate) async fn enable_ssl_for_site_locked(
     tokio::fs::rename(&tmp_path, &config_path)
         .await
         .map_err(|e| format!("Failed to rename nginx config: {e}"))?;
+    let prev_proxy_routes = match nginx::refresh_proxy_route_security_headers(domain, &rendered) {
+        Ok(prev) => prev,
+        Err(e) => {
+            tracing::warn!("Failed to refresh proxy route security headers for {domain}: {e}");
+            None
+        }
+    };
 
     if !target.is_live() {
         tracing::info!(
@@ -1230,6 +1240,9 @@ pub(crate) async fn enable_ssl_for_site_locked(
         let mut msg = format!("SSL nginx config invalid: {}", test_result.stderr);
         match tokio::fs::write(&config_path, &fallback).await {
             Ok(()) => {
+                if let Some((ref pr_path, ref pr_prev)) = prev_proxy_routes {
+                    let _ = nginx::restore_or_remove(pr_path, Some(pr_prev));
+                }
                 if let Err(e) = nginx::reload().await {
                     msg.push_str(&format!("; the non-SSL config was restored but nginx did not reload: {e}"));
                 }

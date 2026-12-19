@@ -253,9 +253,21 @@ pub fn systemd_unit(path: &str, domain: &str) -> Owner {
         &[
             format!("WorkingDirectory=/var/www/{domain}"),
             format!("WorkingDirectory=/var/www/{domain}/public"),
+            format!("WorkingDirectory=/var/www/{domain}/current"),
             format!("Description=DockPanel App: {domain}"),
         ],
     )
+}
+
+/// Does the systemd unit at `path` run a managed background worker for `domain`?
+///
+/// Every unit written by `services::site_workers` carries an exact
+/// `# DockPanel-Domain: {domain}` header line. Whole-line equality makes
+/// ownership strictly injective (no `.`-to-`-` collision and no prefix match
+/// between `a.com` and `a.com.au`), and any foreign unit without the header is
+/// refused as `Owner::Theirs`.
+pub fn worker_unit(path: &str, domain: &str) -> Owner {
+    owner_by_lines(path, &[format!("# DockPanel-Domain: {domain}")])
 }
 
 /// Does the Fail2Ban jail at `path` watch `domain`'s access log?
@@ -759,5 +771,21 @@ mod tests {
         assert!(registry_needle_in_use(&needle, &missing, &parked));
         // A parked tree that has never existed holds nothing parked.
         assert!(!registry_needle_in_use(&needle, &live, &parked.join("nope")));
+    }
+
+    #[test]
+    fn worker_unit_ownership_is_exact_on_domain_header() {
+        let (_t, live, _) = tmptree();
+        let unit = live.join("dockpanel-worker-test-0.service");
+        std::fs::write(
+            &unit,
+            "[Unit]\nDescription=DockPanel Worker: a.com (queue #0)\n# DockPanel-Domain: a.com\n[Service]\nWorkingDirectory=/var/www/a.com\n",
+        )
+        .unwrap();
+        let p = unit.to_str().unwrap();
+        assert_eq!(worker_unit(p, "a.com"), Owner::Ours);
+        assert_eq!(worker_unit(p, "a.com.au"), Owner::Theirs);
+        assert_eq!(worker_unit(p, "a-com"), Owner::Theirs);
+        assert_eq!(worker_unit(live.join("missing.service").to_str().unwrap(), "a.com"), Owner::Unknown);
     }
 }

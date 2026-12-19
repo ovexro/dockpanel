@@ -65,6 +65,11 @@ pub async fn lock_site(key: &str) -> OwnedMutexGuard<()> {
     entry(key).lock_owned().await
 }
 
+/// Long builds and competing configuration writes must not queue stale work.
+pub fn try_lock_site(key: &str) -> Option<OwnedMutexGuard<()>> {
+    entry(key).try_lock_owned().ok()
+}
+
 /// Acquire locks for two sites (e.g. staging clone/sync's source+target) in a
 /// fixed, key-sorted order — never call-argument order — so two concurrent
 /// operations naming the same pair in opposite directions cannot deadlock by

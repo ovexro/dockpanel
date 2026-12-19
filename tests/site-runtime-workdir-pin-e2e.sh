@@ -124,10 +124,11 @@ echo
 echo "§A the process starts where its code is"
 
 CAS=$(fnbody "$AP_S" "create_app_service")
+EWD=$(fnbody "$AP_S" "effective_working_dir")
 if [ -n "$CAS" ]; then
   # A1 — DERIVED, not spelled. The primitive is the single place that knows
-  # which runtimes nest under public/.
-  if has "$CAS" 'document_root_for'; then
+  # which runtimes nest under public/ (via effective_working_dir -> document_root_for).
+  if has "$CAS" 'document_root_for' || { has "$CAS" 'effective_working_dir' && has "$EWD" 'document_root_for'; }; then
     ok "A1 the working directory is derived from document_root_for"
   else
     bad "A1 create_app_service no longer derives its working directory from the runtime"
@@ -150,25 +151,25 @@ else
 fi
 
 # A3 — the primitive this fix leans on must keep saying what it says. If
-# document_root_for ever nests node/python under public/, A1 stays green while
+# document_root_for ever nests node/python/rust under public/, A1 stays green while
 # the defect returns through the primitive.
 DRF=$(flat "$(fnbody "$NGX_S" "document_root_for")")
 if [ -n "$DRF" ]; then
-  if has "$DRF" '"proxy" \| "node" \| "python" => site_dir'; then
-    ok "A3 document_root_for still serves node/python/proxy from the site root"
+  if has "$DRF" '"proxy" \| "node" \| "python" \| "rust" => site_dir'; then
+    ok "A3 document_root_for still serves node/python/rust/proxy from the site root"
   else
-    bad "A3 document_root_for no longer maps node/python/proxy to the site root — A1 now derives the wrong path"
+    bad "A3 document_root_for no longer maps node/python/rust/proxy to the site root — A1 now derives the wrong path"
   fi
 else
   skip "A3 — document_root_for body not extractable"
 fi
 
-# A4 — the blast radius. create_app_service is reached only for node|python, so
+# A4 — the blast radius. create_app_service is reached only for node|python|rust, so
 # deriving from the runtime can never move a static or php site off public/.
 CALLWIN=$(flat "$(grep -B 6 -E 'create_app_service\(' <<< "$ANR_S" || true)")
 if [ -n "$CALLWIN" ]; then
-  if has "$CALLWIN" 'runtime == "node"' && has "$CALLWIN" 'runtime == "python"'; then
-    ok "A4 the managed-process unit is still written only for node and python"
+  if has "$CALLWIN" 'matches!\(config\.runtime\.as_str\(\), "node" \| "python" \| "rust"\)'; then
+    ok "A4 the managed-process unit is still written only for node, python, and rust"
   else
     bad "A4 create_app_service is reached for other runtimes now — the derived path must be re-judged"
   fi

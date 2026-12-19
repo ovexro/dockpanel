@@ -124,3 +124,108 @@ pub async fn cmd_db_delete(token: &str, container_id: &str) -> Result<(), String
 
     Ok(())
 }
+
+pub async fn cmd_db_mysql_status(token: &str, output: &str) -> Result<(), String> {
+    let status = client::agent_get("/services/install-status", token).await?;
+    let mysql = &status["mysql"];
+    if output == "json" {
+        println!("{}", serde_json::to_string_pretty(mysql).unwrap_or_default());
+        return Ok(());
+    }
+    let installed = mysql["installed"].as_bool().unwrap_or(false);
+    let running = mysql["running"].as_bool().unwrap_or(false);
+    let version = mysql["version"].as_str().unwrap_or("-");
+    let listen = match (mysql["bind_address"].as_str(), mysql["port"].as_u64()) {
+        (Some(b), Some(p)) => format!("{b}:{p}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(p)) => format!("unknown:{p}"),
+        (None, None) => "unknown".to_string(),
+    };
+    let native_cli = mysql["client_native"].as_bool().unwrap_or(false);
+    let mariadb_conflict = mysql["mariadb_conflict"].as_bool().unwrap_or(false);
+    let availability = mysql["availability"].as_str().unwrap_or("unknown");
+
+    println!("\x1b[1mNative MySQL\x1b[0m");
+    println!("  Installed:     {}", if installed { "yes" } else { "no" });
+    println!("  Running:       {}", if running { "yes" } else { "no" });
+    println!("  Version:       {version}");
+    println!("  Listen:        {listen}");
+    println!("  Native CLI:    {}", if native_cli { "yes" } else { "no" });
+    println!("  Availability:  {availability}");
+    if mariadb_conflict {
+        println!("  Conflict:      MariaDB server is installed on this host");
+    }
+    if let Some(reason) = mysql["unavailable_reason"].as_str() {
+        println!("  Note:          {reason}");
+    }
+    Ok(())
+}
+
+fn read_optional_stdin_line(enabled: bool) -> Result<Option<String>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("Failed to read password from stdin: {e}"))?;
+    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+    if trimmed.is_empty() {
+        return Err("Password from stdin was empty".to_string());
+    }
+    Ok(Some(trimmed))
+}
+
+pub async fn cmd_db_mysql_install(
+    token: &str,
+    root_password_stdin: bool,
+) -> Result<(), String> {
+    let root_password = read_optional_stdin_line(root_password_stdin)?;
+    if let Ok(backend_token) = crate::backend_client::load_token() {
+        println!("Installing and registering native MySQL via panel...");
+        let body = json!({ "root_password": root_password, "auto_register": true });
+        let started = crate::backend_client::post("/api/services/install/mysql", &body, &backend_token).await?;
+        if let Some(install_id) = started["install_id"].as_str() {
+            crate::backend_client::follow_progress(install_id, &backend_token).await?;
+        }
+        println!("\x1b[32m✓\x1b[0m Native MySQL ready");
+        return Ok(());
+    }
+
+    println!("Installing native MySQL via local agent (run `dockpanel db mysql connect` with backend.token to register in panel)...");
+    let body = json!({ "bootstrap_admin": false, "root_password": root_password });
+    let res = client::agent_post("/services/install/mysql", &body, token).await?;
+    let msg = res["message"].as_str().unwrap_or("Native MySQL installed and started");
+    println!("\x1b[32m✓\x1b[0m {msg}");
+    Ok(())
+}
+
+pub async fn cmd_db_mysql_connect(root_password_stdin: bool) -> Result<(), String> {
+    let backend_token = crate::backend_client::load_token()?;
+    let root_password = read_optional_stdin_line(root_password_stdin)?;
+    println!("Connecting local native MySQL to DockPanel...");
+    let body = json!({ "root_password": root_password });
+    let res = crate::backend_client::post("/api/services/mysql/connect", &body, &backend_token).await?;
+    let msg = res["message"].as_str().unwrap_or("Connected local MySQL");
+    let name = res["server"]["name"].as_str().unwrap_or("Local MySQL");
+    println!("\x1b[32m✓\x1b[0m {msg} (registered as '{name}')");
+    Ok(())
+}
+
+pub async fn cmd_db_mysql_uninstall() -> Result<(), String> {
+    let backend_token = crate::backend_client::load_token().map_err(|e| {
+        format!(
+            "Refusing to uninstall native MySQL without the panel backend token ({e}): \
+             the panel must verify that no managed databases still depend on Local MySQL."
+        )
+    })?;
+    println!("Uninstalling native MySQL via panel (/var/lib/mysql preserved)...");
+    let started = crate::backend_client::post_empty("/api/services/uninstall/mysql", &backend_token).await?;
+    if let Some(install_id) = started["install_id"].as_str() {
+        crate::backend_client::follow_progress(install_id, &backend_token).await?;
+    }
+    println!("\x1b[32m✓\x1b[0m Native MySQL uninstalled (/var/lib/mysql preserved)");
+    Ok(())
+}

@@ -311,11 +311,21 @@ impl ClientContainer {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Placeholder guard for native host client execution (no container to clean up).
+    pub(crate) fn none() -> Self {
+        Self {
+            name: String::new(),
+        }
+    }
 }
 
 impl Drop for ClientContainer {
     fn drop(&mut self) {
         let name = std::mem::take(&mut self.name);
+        if name.is_empty() {
+            return;
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let _ = safe_command("docker")
@@ -398,6 +408,215 @@ pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
         })?
 }
 
+#[derive(Default)]
+struct NativeClientCache {
+    mysql: Option<bool>,
+    mariadb: Option<bool>,
+}
+
+static NATIVE_CLIENT_CACHE: std::sync::OnceLock<tokio::sync::RwLock<NativeClientCache>> =
+    std::sync::OnceLock::new();
+
+fn native_client_cache() -> &'static tokio::sync::RwLock<NativeClientCache> {
+    NATIVE_CLIENT_CACHE.get_or_init(|| tokio::sync::RwLock::new(NativeClientCache::default()))
+}
+
+/// Clear cached native DB client capability checks (called after installing or
+/// removing a native database service so new binaries are picked up at once).
+pub async fn invalidate_native_client_cache() {
+    let mut guard = native_client_cache().write().await;
+    guard.mysql = None;
+    guard.mariadb = None;
+}
+
+/// Host system CA bundle paths used when running a native MySQL client with
+/// `tls_mode = "verify-full"` (mirrors `MYSQL_IMAGE_CA_BUNDLE` in the image).
+const HOST_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
+
+pub(crate) fn host_ca_bundle() -> Option<&'static str> {
+    HOST_CA_BUNDLES
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
+/// Verify that a host `mysql` binary is genuine MySQL 8+/9+ (not a MariaDB
+/// symlink) and supports every hardening switch we pass (`--system-command=OFF`,
+/// `--binary-mode`, `--ssl-mode`).
+pub(crate) fn is_genuine_mysql_client(version_out: &str, help_out: &str) -> bool {
+    if version_out.to_ascii_lowercase().contains("mariadb") {
+        return false;
+    }
+    let is_v8_or_newer = version_out.contains("Ver 8.")
+        || version_out.contains("Ver 9.")
+        || version_out.contains("Distrib 8.")
+        || version_out.contains("Distrib 9.");
+    is_v8_or_newer
+        && help_out.contains("system-command")
+        && help_out.contains("binary-mode")
+        && help_out.contains("ssl-mode")
+}
+
+/// Verify that a host `mariadb` binary is genuine MariaDB and supports
+/// `--sandbox` + `--binary-mode`.
+pub(crate) fn is_genuine_mariadb_client(version_out: &str, help_out: &str) -> bool {
+    version_out.to_ascii_lowercase().contains("mariadb")
+        && help_out.contains("sandbox")
+        && help_out.contains("binary-mode")
+}
+
+async fn probe_bin_stdout(bin: &str, arg: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        safe_command(bin).arg(arg).kill_on_drop(true).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn probe_native_mysql_client() -> bool {
+    let Some(ver) = probe_bin_stdout("mysql", "--version").await else {
+        return false;
+    };
+    let Some(help) = probe_bin_stdout("mysql", "--help").await else {
+        return false;
+    };
+    if !is_genuine_mysql_client(&ver, &help) {
+        return false;
+    }
+    let Some(dump_ver) = probe_bin_stdout("mysqldump", "--version").await else {
+        return false;
+    };
+    if dump_ver.to_ascii_lowercase().contains("mariadb") {
+        return false;
+    }
+    probe_bin_stdout("mysqladmin", "--version")
+        .await
+        .is_some_and(|v| !v.to_ascii_lowercase().contains("mariadb"))
+}
+
+async fn probe_native_mariadb_client() -> bool {
+    let Some(ver) = probe_bin_stdout("mariadb", "--version").await else {
+        return false;
+    };
+    let Some(help) = probe_bin_stdout("mariadb", "--help").await else {
+        return false;
+    };
+    if !is_genuine_mariadb_client(&ver, &help) {
+        return false;
+    }
+    probe_bin_stdout("mariadb-dump", "--version").await.is_some()
+        && probe_bin_stdout("mariadb-admin", "--version")
+            .await
+            .is_some()
+}
+
+/// True when this host has verified native CLI binaries for `t.engine`, so
+/// operations can execute directly without pulling or spawning Docker client
+/// containers. PostgreSQL always uses the pinned `postgres:19-alpine` client
+/// image to avoid host `pg_dump` version-mismatch failures.
+pub async fn has_native_client(t: &RemoteTarget) -> bool {
+    match t.engine.as_str() {
+        "mysql" => {
+            if let Some(cached) = native_client_cache().read().await.mysql {
+                return cached;
+            }
+            let detected = probe_native_mysql_client().await;
+            native_client_cache().write().await.mysql = Some(detected);
+            detected
+        }
+        "mariadb" => {
+            if let Some(cached) = native_client_cache().read().await.mariadb {
+                return cached;
+            }
+            let detected = probe_native_mariadb_client().await;
+            native_client_cache().write().await.mariadb = Some(detected);
+            detected
+        }
+        _ => false,
+    }
+}
+
+/// Connection arguments for running the host's native client binary directly.
+///
+/// Starts with `--no-defaults` (which MySQL/MariaDB require as the very first
+/// flag) so `/etc/my.cnf` or `/root/.my.cnf` on the host can never override
+/// connection flags or inject ambient credentials, and swaps the container
+/// CA bundle path for the host's system CA bundle on `verify-full`.
+pub(crate) fn native_connection_args(
+    t: &RemoteTarget,
+    tool: Tool,
+    host_ca: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut args = vec!["--no-defaults".to_string()];
+    let image_ca_flag = format!("--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}");
+    for a in connection_args(t, tool) {
+        if a == image_ca_flag {
+            let ca = host_ca.ok_or_else(|| {
+                "TLS verify-full requires a system CA certificate bundle on this host \
+                 (checked /etc/ssl/certs/ca-certificates.crt and /etc/pki/tls/certs/ca-bundle.crt)"
+                    .to_string()
+            })?;
+            args.push(format!("--ssl-ca={ca}"));
+        } else {
+            args.push(a);
+        }
+    }
+    Ok(args)
+}
+
+/// Build a native host client command. Credentials travel strictly via the
+/// child process's cleared environment (`MYSQL_PWD`), never on argv.
+pub(crate) fn native_client_command(
+    t: &RemoteTarget,
+    password: Option<&str>,
+    tool: Tool,
+    host_ca: Option<&str>,
+) -> Result<(tokio::process::Command, ClientContainer), String> {
+    let args = native_connection_args(t, tool, host_ca)?;
+    let mut cmd = safe_command(tool_name(t, tool));
+    for (k, v) in env_vars(t, password) {
+        cmd.env(k, v);
+    }
+    cmd.args(args).kill_on_drop(true);
+    Ok((cmd, ClientContainer::none()))
+}
+
+/// Ensure a client (native host binary or Docker client image) is ready.
+async fn ensure_client_ready(t: &RemoteTarget) -> Result<(), String> {
+    if has_native_client(t).await {
+        return Ok(());
+    }
+    ensure_client_image(t).await
+}
+
+/// Build either a verified native host client command or the Docker client
+/// container command. Keeping the returned `Option<DockerEnvFile>` and
+/// `ClientContainer` alive until the child completes cleans up both.
+async fn prepare_client(
+    t: &RemoteTarget,
+    password: Option<&str>,
+    tool: Tool,
+    interactive: bool,
+) -> Result<(tokio::process::Command, ClientContainer, Option<DockerEnvFile>), String> {
+    if has_native_client(t).await {
+        let (cmd, guard) = native_client_command(t, password, tool, host_ca_bundle())?;
+        return Ok((cmd, guard, None));
+    }
+    let env_file = make_env_file(t, password)?;
+    let (cmd, container) = client_command(t, &env_file, tool, interactive);
+    Ok((cmd, container, Some(env_file)))
+}
+
 /// Run SQL as `login` over stdin and return what the client printed.
 async fn run_sql(
     t: &RemoteTarget,
@@ -407,8 +626,7 @@ async fn run_sql(
     sql: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    let env_file = make_env_file(t, Some(password))?;
-    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, true);
+    let (mut cmd, _container, env_file) = prepare_client(t, Some(password), Tool::Shell, true).await?;
     if t.is_pg() {
         cmd.args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", user]);
         cmd.args(["-d", database.unwrap_or("postgres")]);
@@ -480,12 +698,11 @@ pub struct TestReport {
 /// Can this host reach the server, and (with a login) sign in and provision?
 /// Never an error for "unreachable": that is an answer, reported in the body.
 pub async fn test(t: &RemoteTarget, admin: Option<&AdminLogin>) -> Result<TestReport, String> {
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
     let mut report = TestReport::default();
 
     // 1. Reachability without a login.
-    let env_file = make_env_file(t, None)?;
-    let (mut cmd, _container) = client_command(t, &env_file, Tool::Ping, false);
+    let (mut cmd, _container, env_file) = prepare_client(t, None, Tool::Ping, false).await?;
     if t.is_pg() {
         cmd.args(["-t", "10"]);
     } else {
@@ -729,7 +946,7 @@ pub async fn provision(
     name: &str,
     password: &str,
 ) -> Result<(), String> {
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
     let maint = if t.is_pg() {
         Some(admin.maintenance_db.as_str())
     } else {
@@ -839,7 +1056,7 @@ async fn undo(t: &RemoteTarget, admin: &AdminLogin, name: &str, created: &Create
 /// Drop database `name` and its login. Only ever called for a database this
 /// panel provisioned, and only when an admin asked for it.
 pub async fn drop_database(t: &RemoteTarget, admin: &AdminLogin, name: &str) -> Result<(), String> {
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
     let maint = if t.is_pg() {
         Some(admin.maintenance_db.as_str())
     } else {
@@ -879,10 +1096,9 @@ pub async fn query(
             "psql backslash commands are not allowed here; send SQL statements only".to_string(),
         );
     }
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
     let start = std::time::Instant::now();
-    let env_file = make_env_file(t, Some(password))?;
-    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, false);
+    let (mut cmd, _container, env_file) = prepare_client(t, Some(password), Tool::Shell, false).await?;
     if t.is_pg() {
         cmd.args(["-X", "-U", user, "-d", database, "-c", sql, "--csv"]);
     } else {
@@ -903,7 +1119,7 @@ pub async fn reset_password(
     old_password: &str,
     new_password: &str,
 ) -> Result<(), String> {
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
     // Each engine's self-service form, which needs no privilege beyond being the
     // account: MariaDB requires CREATE USER for ALTER USER even on yourself, and
     // MySQL 8 removed the PASSWORD() function SET PASSWORD used to take.
@@ -977,7 +1193,7 @@ pub async fn dump(
         return Err("Invalid username".into());
     }
     check_pg_client_supports(t)?;
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
 
     let dest_dir = dump_dir(db_name);
     create_dump_dir(&dest_dir)?;
@@ -985,8 +1201,7 @@ pub async fn dump(
     let filename = format!("{db_name}-{timestamp}.sql.gz");
     let filepath = dest_dir.join(&filename);
 
-    let env_file = make_env_file(t, Some(password))?;
-    let (mut cmd, _container) = client_command(t, &env_file, Tool::Dump, false);
+    let (mut cmd, _container, env_file) = prepare_client(t, Some(password), Tool::Dump, false).await?;
     if t.is_pg() {
         // Same flags as the container dump, so a restore overwrites, not merges.
         cmd.args([
@@ -1113,7 +1328,7 @@ pub async fn restore(
         return Err("Invalid username".into());
     }
     check_pg_client_supports(t)?;
-    ensure_client_image(t).await?;
+    ensure_client_ready(t).await?;
 
     let mut gunzip = safe_command("gunzip")
         .args(["-c", filepath])
@@ -1126,8 +1341,7 @@ pub async fn restore(
         .take()
         .ok_or("Failed to capture gunzip output")?;
 
-    let env_file = make_env_file(t, Some(password))?;
-    let (mut cmd, _container) = client_command(t, &env_file, Tool::Shell, true);
+    let (mut cmd, _container, env_file) = prepare_client(t, Some(password), Tool::Shell, true).await?;
     if t.is_pg() {
         // No `--single-transaction`: psql would COMMIT at end of input, and a
         // restore cut short (timeout, cancel, a dead `docker` CLI) also ends
@@ -1699,6 +1913,79 @@ mod tests {
         assert!(!is_valid_login("-u"));
         assert!(!is_valid_login("a'b"));
         assert!(!is_valid_login(&"x".repeat(64)));
+    }
+
+    #[test]
+    fn genuine_mysql_client_rejects_mariadb_and_missing_hardening_flags() {
+        let help = "--binary-mode  --system-command=name  --ssl-mode=name";
+        assert!(is_genuine_mysql_client(
+            "mysql  Ver 8.4.8-0ubuntu0.26.04.1 for Linux on x86_64 ((Ubuntu))",
+            help
+        ));
+        assert!(is_genuine_mysql_client(
+            "mysql  Ver 9.1.0 for Linux on x86_64 (MySQL Community Server - GPL)",
+            help
+        ));
+        // MariaDB's mysql compatibility symlink must never pass as MySQL.
+        assert!(!is_genuine_mysql_client(
+            "mysql from 11.4.4-MariaDB, client 15.2 for debian-linux-gnu",
+            help
+        ));
+        // Older MySQL lacking --system-command falls back to Docker client.
+        assert!(!is_genuine_mysql_client(
+            "mysql  Ver 8.0.35 for Linux on x86_64",
+            "--binary-mode --ssl-mode=name"
+        ));
+    }
+
+    #[test]
+    fn genuine_mariadb_client_requires_sandbox_and_binary_mode() {
+        assert!(is_genuine_mariadb_client(
+            "mariadb from 11.4.4-MariaDB, client 15.2 for debian-linux-gnu",
+            "--binary-mode --sandbox"
+        ));
+        assert!(!is_genuine_mariadb_client(
+            "mariadb from 10.6.12-MariaDB, client 15.2",
+            "--binary-mode"
+        ));
+        assert!(!is_genuine_mariadb_client(
+            "mysql  Ver 8.4.8 for Linux",
+            "--binary-mode --sandbox"
+        ));
+    }
+
+    #[test]
+    fn native_mysql_client_uses_no_defaults_env_password_and_host_ca() {
+        let mut t = my("mysql");
+        t.tls_mode = "verify-full".into();
+        let (cmd, guard) = native_client_command(
+            &t,
+            Some("Sup3r-Secret_9!"),
+            Tool::Shell,
+            Some("/etc/ssl/certs/ca-certificates.crt"),
+        )
+        .unwrap();
+        assert!(guard.name().is_empty());
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), "mysql");
+        let argv: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.first().map(String::as_str), Some("--no-defaults"));
+        assert!(argv.contains(&"--binary-mode".to_string()));
+        assert!(argv.contains(&"--system-command=OFF".to_string()));
+        assert!(argv.contains(&"--ssl-mode=VERIFY_IDENTITY".to_string()));
+        assert!(argv.contains(&"--ssl-ca=/etc/ssl/certs/ca-certificates.crt".to_string()));
+        assert!(!argv.iter().any(|a| a.contains("Sup3r-Secret_9!")));
+        let has_pwd_env = std_cmd
+            .get_envs()
+            .any(|(k, v)| k == "MYSQL_PWD" && v == Some(std::ffi::OsStr::new("Sup3r-Secret_9!")));
+        assert!(has_pwd_env);
+
+        // verify-full without a host CA bundle must fail closed.
+        let err = native_connection_args(&t, Tool::Shell, None).unwrap_err();
+        assert!(err.contains("CA certificate bundle"));
     }
 
     // ── live tests ────────────────────────────────────────────────────────

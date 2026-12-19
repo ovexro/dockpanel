@@ -496,12 +496,26 @@ pub async fn system_reboot(
 // ── Service installers (proxy to agent, async with SSE progress) ─────────
 
 pub async fn install_status(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     AdminUser(_claims): AdminUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let result = agent.get("/services/install-status").await
+    let mut result = agent.get("/services/install-status").await
         .map_err(|e| agent_error("Install status", e))?;
+    if let Some(mysql_obj) = result.get_mut("mysql").and_then(|v| v.as_object_mut()) {
+        let reg = crate::routes::external_db_servers::find_local_mysql_server(&state.db, server_id)
+            .await
+            .ok()
+            .flatten();
+        if let Some((id, name, can_provision)) = reg {
+            mysql_obj.insert("registered_server_id".to_string(), serde_json::json!(id));
+            mysql_obj.insert("registered_server_name".to_string(), serde_json::json!(name));
+            mysql_obj.insert("can_provision".to_string(), serde_json::json!(can_provision));
+        } else {
+            mysql_obj.insert("registered_server_id".to_string(), serde_json::Value::Null);
+            mysql_obj.insert("registered_server_name".to_string(), serde_json::Value::Null);
+        }
+    }
     Ok(Json(result))
 }
 
@@ -966,6 +980,270 @@ pub async fn install_redis(
     install_service_with_log(&state, agent, claims.sub, &claims.email, "Redis", "/services/install/redis", None).await
 }
 
+#[derive(serde::Deserialize, Default)]
+struct MysqlServiceRequest {
+    #[serde(default)]
+    root_password: Option<String>,
+    #[serde(default = "default_true")]
+    auto_register: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// POST /api/services/install/mysql — Install native MySQL 8.4 on the scoped
+/// host, bind it to 127.0.0.1, and register a loopback-only `dockpanel_admin`
+/// login in `external_db_servers` so Databases works without Docker.
+pub async fn install_mysql(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    ServerScope(server_id, agent): ServerScope,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let req: MysqlServiceRequest = if body.is_empty() {
+        MysqlServiceRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {e}")))?
+    };
+    let install_id = Uuid::new_v4();
+
+    crate::helpers::register_provision_log(
+        &state.provision_logs,
+        &state.deploy_owners,
+        install_id,
+        claims.sub,
+        32,
+    );
+
+    let logs = state.provision_logs.clone();
+    let db = state.db.clone();
+    let jwt_secret = state.config.jwt_secret.clone();
+    let user_id = claims.sub;
+    let email = claims.email.clone();
+    let key_id = claims.key_id;
+    let ip = crate::routes::client_ip(&headers);
+    let auto_register = req.auto_register;
+    let root_password = req.root_password.filter(|s| !s.is_empty());
+    let admin_user = "dockpanel_admin".to_string();
+    let admin_password = crate::routes::databases::external_db_password();
+
+    let agent_body = serde_json::json!({
+        "bootstrap_admin": auto_register,
+        "admin_user": admin_user,
+        "admin_password": if auto_register { Some(admin_password.clone()) } else { None },
+        "root_password": root_password,
+    });
+
+    tokio::spawn(async move {
+        let emit = |step: &str, lbl: &str, status: &str, msg: Option<String>| {
+            let ev = ProvisionStep {
+                step: step.into(),
+                label: lbl.into(),
+                status: status.into(),
+                message: msg,
+            };
+            if let Ok(mut map) = logs.lock()
+                && let Some((history, tx, _)) = map.get_mut(&install_id)
+            {
+                history.push(ev.clone());
+                let _ = tx.send(ev);
+            }
+        };
+
+        emit("install", "Installing native MySQL", "in_progress", None);
+
+        match agent
+            .post_long("/services/install/mysql", Some(agent_body), INSTALL_AGENT_TIMEOUT_SECS)
+            .await
+        {
+            Ok(result) => {
+                let version = result.get("version").and_then(|v| v.as_str()).map(str::to_string);
+                let port = result
+                    .get("port")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p > 0)
+                    .map(i32::from);
+                let bootstrapped = result.get("bootstrapped").and_then(|v| v.as_bool()).unwrap_or(false);
+                let detail = result.get("message").and_then(|v| v.as_str()).map(str::to_string);
+                emit("install", "Installing native MySQL", "done", detail.clone());
+
+                let mut reg_ok = true;
+                if auto_register && bootstrapped {
+                    emit("register", "Registering Local MySQL", "in_progress", None);
+                    let check_msg = match version.as_deref() {
+                        Some(v) => format!("Connected ({v})"),
+                        None => "Connected (native local MySQL)".to_string(),
+                    };
+                    if let Some(port) = port {
+                        match crate::routes::external_db_servers::upsert_local_mysql_server(
+                            &db,
+                            &jwt_secret,
+                            user_id,
+                            server_id,
+                            port,
+                            &admin_user,
+                            &admin_password,
+                            version.as_deref(),
+                            &check_msg,
+                        )
+                        .await
+                        {
+                            Ok(srv) => {
+                                emit(
+                                    "register",
+                                    "Registering Local MySQL",
+                                    "done",
+                                    Some(format!("Registered '{}' on 127.0.0.1:{}", srv.name, srv.port)),
+                                );
+                            }
+                            Err(e) => {
+                                reg_ok = false;
+                                emit(
+                                    "register",
+                                    "Registering Local MySQL",
+                                    "error",
+                                    Some(format!("MySQL installed, but panel registration failed: {e:?}")),
+                                );
+                            }
+                        }
+                    } else {
+                        reg_ok = false;
+                        emit(
+                            "register",
+                            "Registering Local MySQL",
+                            "error",
+                            Some("MySQL installed, but the agent did not report a TCP port for registration".to_string()),
+                        );
+                    }
+                }
+
+                if reg_ok {
+                    emit("complete", "MySQL installed", "done", detail);
+                } else {
+                    emit("complete", "MySQL installed (registration incomplete)", "error", None);
+                }
+                activity::log_activity(
+                    &db, user_id, &email, "service.install",
+                    Some("system"), Some("mysql"), None, ip.as_deref(), key_id,
+                ).await;
+                crate::services::security_hardening::audit_log(
+                    &db, "service.install", Some(&email), ip.as_deref(),
+                    Some("system"), Some("mysql"), None, None, "warning", key_id,
+                ).await;
+                tracing::info!("Service installed: MySQL");
+            }
+            Err(e) => {
+                let msg = crate::error::agent_actionable(&e)
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|| format!("{e}"));
+                emit("install", "Installing native MySQL", "error", Some(msg));
+                emit("complete", "Install failed", "error", None);
+                tracing::error!("Service install failed: MySQL: {e}");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&install_id);
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({
+        "install_id": install_id,
+        "message": "MySQL installation started",
+    }))))
+}
+
+/// POST /api/services/mysql/connect — Bootstrap a loopback-only management
+/// login against an already-installed native MySQL server on the scoped host
+/// and register/update it in `external_db_servers`.
+pub async fn connect_mysql(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    ServerScope(server_id, agent): ServerScope,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req: MysqlServiceRequest = if body.is_empty() {
+        MysqlServiceRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("Invalid JSON body: {e}")))?
+    };
+    let admin_user = "dockpanel_admin";
+    let admin_password = crate::routes::databases::external_db_password();
+    let agent_body = serde_json::json!({
+        "bootstrap_admin": true,
+        "admin_user": admin_user,
+        "admin_password": admin_password,
+        "root_password": req.root_password.filter(|s| !s.is_empty()),
+    });
+
+    let result = agent
+        .post_long(
+            "/services/mysql/connect",
+            Some(agent_body),
+            crate::services::agent::EXTERNAL_DB_ADMIN_TIMEOUT_SECS,
+        )
+        .await
+        .map_err(|e| {
+            if let Some((status, msg)) = crate::error::agent_actionable(&e) {
+                err(status, &msg)
+            } else {
+                agent_error("Connect local MySQL", e)
+            }
+        })?;
+
+    let version = result.get("version").and_then(|v| v.as_str());
+    let port = result
+        .get("port")
+        .and_then(|v| v.as_i64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .map(i32::from)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                "Agent did not report a local MySQL TCP port",
+            )
+        })?;
+    let check_msg = match version {
+        Some(v) => format!("Connected ({v})"),
+        None => "Connected (native local MySQL)".to_string(),
+    };
+
+    let server = crate::routes::external_db_servers::upsert_local_mysql_server(
+        &state.db,
+        &state.config.jwt_secret,
+        claims.sub,
+        server_id,
+        port,
+        admin_user,
+        &admin_password,
+        version,
+        &check_msg,
+    )
+    .await?;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "service.connect",
+        Some("system"), Some("mysql"), Some(&server.name), ip.as_deref(), claims.key_id,
+    ).await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "service.connect", Some(&claims.email), ip.as_deref(),
+        Some("system"), Some("mysql"), None, None, "warning", claims.key_id,
+    ).await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "server": server,
+        "message": result.get("message").and_then(|v| v.as_str()).unwrap_or("Connected local MySQL"),
+    })))
+}
+
 /// Install `sshpass` on the scoped server, for password-authenticated SFTP
 /// backup destinations. `ServerScope` rather than a `server_id` in the body:
 /// this runs a package transaction as root, so the target must be a server the
@@ -1162,6 +1440,87 @@ pub async fn uninstall_redis(
     ServerScope(_server_id, agent): ServerScope,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     install_service_with_log(&state, agent, claims.sub, &claims.email, "Redis (uninstall)", "/services/uninstall/redis", None).await
+}
+
+pub async fn uninstall_mysql(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    ServerScope(server_id, agent): ServerScope,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    crate::routes::external_db_servers::ensure_local_mysql_unused(&state.db, server_id).await?;
+
+    let install_id = Uuid::new_v4();
+    crate::helpers::register_provision_log(
+        &state.provision_logs,
+        &state.deploy_owners,
+        install_id,
+        claims.sub,
+        32,
+    );
+
+    let logs = state.provision_logs.clone();
+    let db = state.db.clone();
+    let user_id = claims.sub;
+    let email = claims.email.clone();
+    let key_id = claims.key_id;
+    let ip = crate::routes::client_ip(&headers);
+
+    tokio::spawn(async move {
+        let emit = |step: &str, lbl: &str, status: &str, msg: Option<String>| {
+            let ev = ProvisionStep {
+                step: step.into(),
+                label: lbl.into(),
+                status: status.into(),
+                message: msg,
+            };
+            if let Ok(mut map) = logs.lock()
+                && let Some((history, tx, _)) = map.get_mut(&install_id)
+            {
+                history.push(ev.clone());
+                let _ = tx.send(ev);
+            }
+        };
+
+        emit("install", "Uninstalling native MySQL", "in_progress", None);
+
+        match agent
+            .post_long("/services/uninstall/mysql", None, INSTALL_AGENT_TIMEOUT_SECS)
+            .await
+        {
+            Ok(resp) => {
+                crate::routes::external_db_servers::delete_unused_local_mysql_servers(&db, server_id).await;
+                let detail = resp.get("message").and_then(|v| v.as_str()).map(str::to_string);
+                emit("install", "Uninstalling native MySQL", "done", detail.clone());
+                emit("complete", "MySQL uninstalled", "done", detail);
+                activity::log_activity(
+                    &db, user_id, &email, "service.uninstall",
+                    Some("system"), Some("mysql"), None, ip.as_deref(), key_id,
+                ).await;
+                crate::services::security_hardening::audit_log(
+                    &db, "service.uninstall", Some(&email), ip.as_deref(),
+                    Some("system"), Some("mysql"), None, None, "warning", key_id,
+                ).await;
+                tracing::info!("Service uninstalled: MySQL");
+            }
+            Err(e) => {
+                let msg = crate::error::agent_actionable(&e)
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|| format!("{e}"));
+                emit("install", "Uninstalling native MySQL", "error", Some(msg));
+                emit("complete", "Uninstall failed", "error", None);
+                tracing::error!("Service uninstall failed: MySQL: {e}");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        logs.lock().unwrap_or_else(|e| e.into_inner()).remove(&install_id);
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({
+        "install_id": install_id,
+        "message": "MySQL uninstallation started",
+    }))))
 }
 
 pub async fn uninstall_nodejs(

@@ -9,7 +9,7 @@
 # going down stopped every other tenant's deploys (manual, webhook and scheduled).
 #
 #   1. no deploy route reads managed_incidents itself (the unscoped count is gone)
-#   2. the site deploy (manual + webhook) asks site_has_open_incident for ITS site
+#   2. the site deploy (manual + webhook + upload) asks site_has_open_incident for ITS site
 #   3. the git deploy (manual + webhook + scheduled) asks git_deploy_has_open_incident
 #   4. the site helper only joins the monitors of that site
 #   5. the git helper only joins monitors of the deploy's OWNER, matched on domain
@@ -51,7 +51,10 @@ reads_incidents_directly "$G" && bad "git_deploys.rs counts managed_incidents di
 
 echo "2. site deploy asks about its own site"
 n=$(count "$D" 'site_has_open_incident\(&state\.db, (id|site_id)\)')
-[ "$n" = 2 ] && ok "deploy.rs: manual trigger and webhook both call site_has_open_incident (2)" || bad "deploy.rs: expected 2 scoped calls, found $n"
+UPLOAD=$(awk '/^pub async fn upload_release\(/,/^}/' <<<"$D")
+if [ "$n" = 3 ] && grep -qF 'site_has_open_incident(&state.db, id)' <<<"$UPLOAD"; then
+  ok "deploy.rs: manual trigger, webhook and release upload all check their site (3)"
+else bad "deploy.rs: expected 3 scoped calls including release upload, found $n"; fi
 
 echo "3. git deploy asks about its own deploy"
 n=$(count "$G" 'git_deploy_has_open_incident\(&(state\.)?db, (id|git_deploy_id)\)')

@@ -13,6 +13,8 @@ interface DeployConfig {
   branch: string;
   deploy_script: string;
   script_as_root: boolean;
+  rust_build: boolean;
+  rust_bin: string | null;
   auto_deploy: boolean;
   webhook_secret: string;
   deploy_key_public: string | null;
@@ -45,10 +47,17 @@ interface ReleaseInfo {
 
 export default function Deploy() {
   const { id } = useParams<{ id: string }>();
+  // Keep the site runtime, saved config and unsaved form edits scoped to one route.
+  return id ? <SiteDeploy key={id} id={id} /> : null;
+}
+
+function SiteDeploy({ id }: { id: string }) {
   const { user } = useAuth();
-  // Deploy scripts run as root: the API accepts one only on an administrator's site.
+  // The API accepts a deploy script only on an administrator's site.
   const isAdmin = user?.role === "admin";
   const [siteDomain, setSiteDomain] = useState<string | null>(null);
+  const [siteRuntime, setSiteRuntime] = useState<string | null>();
+  const [defaultBin, setDefaultBin] = useState("");
   const [config, setConfig] = useState<DeployConfig | null>(null);
   const [logs, setLogs] = useState<DeployLog[]>([]);
   const [releases, setReleases] = useState<ReleaseInfo[]>([]);
@@ -58,6 +67,11 @@ export default function Deploy() {
   const [deployId, setDeployId] = useState<string | null>(null);
   const [generatingKey, setGeneratingKey] = useState(false);
   const [rollingBack, setRollingBack] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [releaseLabel, setReleaseLabel] = useState("");
+  const [sharedDirs, setSharedDirs] = useState("");
+  const [runMigrate, setRunMigrate] = useState(false);
   const [message, setMessage] = useState({ text: "", type: "" });
   const [expandedLog, setExpandedLog] = useState<string | null>(null);
   const [showSecret, setShowSecret] = useState(false);
@@ -68,9 +82,18 @@ export default function Deploy() {
   const [branch, setBranch] = useState("main");
   const [deployScript, setDeployScript] = useState("");
   const [scriptAsRoot, setScriptAsRoot] = useState(false);
+  const [rustBuild, setRustBuild] = useState(false);
+  const [rustBin, setRustBin] = useState("");
   const [autoDeploy, setAutoDeploy] = useState(false);
   const [atomicDeploy, setAtomicDeploy] = useState(false);
   const [keepReleases, setKeepReleases] = useState(5);
+  const buildingRust = siteRuntime === "rust" && rustBuild;
+  // An omitted rust_build defaults to false. Don't overwrite a saved build during a failed/slow site lookup.
+  const waitingForRuntime = rustBuild && !siteRuntime;
+  const rustTarget = buildingRust ? rustBin.trim() || null : null;
+  const invalidTarget = rustTarget !== null && !/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/.test(rustTarget);
+  const scriptConflict = !rustBuild && (Boolean(deployScript) || scriptAsRoot);
+  const useAtomic = buildingRust || atomicDeploy;
 
   // Settled, not all-or-nothing: these are two independent GETs (deploy config,
   // deploy logs), and a rejection from either used to fall into one bare catch
@@ -78,14 +101,17 @@ export default function Deploy() {
   // logs fetch looked identical to "never configured". See Databases.tsx's
   // loadTableDetails for the same fix applied to the same class of bug.
   const load = async () => {
-    const [cfgResult, logsResult] = await Promise.allSettled([
+    const [cfgResult, logsResult, releasesResult] = await Promise.allSettled([
       api.get<DeployConfig | null>(`/sites/${id}/deploy`),
       api.get<DeployLog[]>(`/sites/${id}/deploy/logs?limit=20`),
+      api.get<ReleaseInfo[]>(`/sites/${id}/deploy/releases`),
     ]);
 
     if (cfgResult.status === "fulfilled") {
       const cfg = cfgResult.value;
       setConfig(cfg);
+      setRustBuild(cfg?.rust_build ?? false);
+      setRustBin(cfg?.rust_bin ?? "");
       if (cfg) {
         setRepoUrl(cfg.repo_url);
         setBranch(cfg.branch);
@@ -94,14 +120,11 @@ export default function Deploy() {
         setAutoDeploy(cfg.auto_deploy);
         setAtomicDeploy(cfg.atomic_deploy);
         setKeepReleases(cfg.keep_releases);
-        // Load releases if atomic deploy is enabled
-        if (cfg.atomic_deploy) {
-          try {
-            const rel = await api.get<ReleaseInfo[]>(`/sites/${id}/deploy/releases`);
-            setReleases(rel);
-          } catch { /* no releases yet */ }
-        }
       }
+    }
+
+    if (releasesResult.status === "fulfilled") {
+      setReleases(releasesResult.value);
     }
 
     if (logsResult.status === "fulfilled") {
@@ -123,12 +146,52 @@ export default function Deploy() {
 
   useEffect(() => { load(); }, [id]);
 
-  // Breadcrumb-only: the domain, not the site's full record — same
-  // best-effort fetch Backups.tsx/Crons.tsx/Files.tsx already do for their
-  // own "Sites / {domain} / ..." trail.
+  // Runtime-specific options come from the site, not from the deploy config.
   useEffect(() => {
-    api.get<{ domain: string }>(`/sites/${id}`).then((s) => setSiteDomain(s.domain)).catch(() => {});
+    api
+      .get<{ domain: string; runtime?: string; app_command?: string | null }>(`/sites/${id}`)
+      .then((s) => {
+        setSiteDomain(s.domain);
+        setSiteRuntime(s.runtime ?? null);
+        if (s.runtime === "rust") {
+          setDefaultBin(s.app_command?.trim().split(/\s+/)[0].split("/").pop() ?? "");
+          setSharedDirs((prev) => prev || "storage");
+        }
+      })
+      .catch(() => setSiteRuntime(null));
   }, [id]);
+
+  const handleUploadRelease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!archiveFile) return;
+    setUploading(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const params = new URLSearchParams();
+      if (releaseLabel.trim()) params.set("commit", releaseLabel.trim());
+      if (sharedDirs.trim()) params.set("shared_dirs", sharedDirs.trim());
+      if (siteRuntime === "rust" && runMigrate) params.set("migrate", "true");
+      const qs = params.toString();
+      const log = await api.postBinary<DeployLog>(
+        `/sites/${id}/deploy/upload${qs ? `?${qs}` : ""}`,
+        archiveFile,
+        "application/gzip"
+      );
+      setArchiveFile(null);
+      setReleaseLabel("");
+      if (log.status === "success") {
+        setMessage({ text: "Release archive uploaded and activated.", type: "success" });
+      } else {
+        setMessage({ text: "Release deploy failed — inspect deploy log below.", type: "error" });
+      }
+      setExpandedLog(log.id);
+      await load();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Upload failed", type: "error" });
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -137,10 +200,14 @@ export default function Deploy() {
       const cfg = await api.put<DeployConfig>(`/sites/${id}/deploy`, {
         repo_url: repoUrl,
         branch: branch || "main",
-        deploy_script: (isAdmin && deployScript) || undefined,
-        script_as_root: isAdmin && scriptAsRoot,
+        deploy_script: (isAdmin && !buildingRust && deployScript) || undefined,
+        script_as_root: isAdmin && !buildingRust && scriptAsRoot,
+        ...(siteRuntime === "rust" && {
+          rust_build: rustBuild,
+          rust_bin: rustTarget,
+        }),
         auto_deploy: autoDeploy,
-        atomic_deploy: atomicDeploy,
+        atomic_deploy: useAtomic,
         keep_releases: keepReleases,
       });
       setConfig(cfg);
@@ -213,6 +280,9 @@ export default function Deploy() {
       setRepoUrl("");
       setBranch("main");
       setDeployScript("");
+      setScriptAsRoot(false);
+      setRustBuild(false);
+      setRustBin("");
       setAutoDeploy(false);
       setAtomicDeploy(false);
       setKeepReleases(5);
@@ -265,7 +335,7 @@ export default function Deploy() {
           <div className="flex items-center gap-3">
             <button
               onClick={handleDeploy}
-              disabled={deploying}
+              disabled={deploying || saving}
               className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
             >
               {deploying ? "Deploying..." : "Deploy Now"}
@@ -282,7 +352,7 @@ export default function Deploy() {
 
       {/* Message */}
       {message.text && (
-        <div className={`px-4 py-3 rounded-lg text-sm border ${
+        <div role={message.type === "error" ? "alert" : "status"} className={`px-4 py-3 rounded-lg text-sm border ${
           message.type === "success"
             ? "bg-rust-500/10 text-rust-400 border-rust-500/20"
             : "bg-danger-500/10 text-danger-400 border-danger-500/20"
@@ -329,10 +399,11 @@ export default function Deploy() {
               className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
             />
           </div>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-sm font-medium text-dark-100 mb-1">Branch</label>
+              <label htmlFor="deploy-branch" className="block text-sm font-medium text-dark-100 mb-1">Branch</label>
               <input
+                id="deploy-branch"
                 type="text"
                 value={branch}
                 onChange={(e) => setBranch(e.target.value)}
@@ -352,7 +423,60 @@ export default function Deploy() {
               </label>
             </div>
           </div>
-          {isAdmin && (
+          {siteRuntime === "rust" && (
+            <div className="space-y-3">
+              <div>
+                <label className={`flex items-start gap-2 text-sm text-dark-100 ${scriptConflict ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <input
+                    type="checkbox"
+                    checked={rustBuild}
+                    disabled={scriptConflict}
+                    onChange={(e) => setRustBuild(e.target.checked)}
+                    aria-labelledby="rust-build-label"
+                    aria-describedby="rust-build-help"
+                    className="mt-0.5 w-4 h-4 shrink-0 text-rust-500 border-dark-500 rounded focus-visible:ring-2 focus-visible:ring-accent-500"
+                  />
+                  <span>
+                    <span id="rust-build-label">Build Rust on server</span>
+                    <span id="rust-build-help" className="block mt-1 text-xs text-dark-300">
+                      {scriptConflict ? (
+                        isAdmin ? "Clear Deploy Script and uncheck Run as root to enable Rust builds." : "Ask an administrator to remove the deploy script before enabling Rust builds."
+                      ) : (
+                        <>Commit <code>Cargo.lock</code> and install the system Rust toolchain on the server. Only crates.io dependencies can be downloaded. Builds use the lower of the site and owner CPU limits. Without an owner policy, builds are capped at 50% of one core.</>
+                      )}
+                    </span>
+                  </span>
+                </label>
+              </div>
+              {rustBuild && (
+                <div className="pl-6">
+                  <label htmlFor="rust-bin" className="block text-sm font-medium text-dark-100 mb-1">Cargo binary target (optional)</label>
+                  <input
+                    id="rust-bin"
+                    type="text"
+                    value={rustBin}
+                    onChange={(e) => setRustBin(e.target.value)}
+                    placeholder={defaultBin}
+                    aria-invalid={invalidTarget}
+                    aria-describedby="rust-bin-help"
+                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+                  />
+                  <p id="rust-bin-help" aria-live="polite" className={`mt-1 text-xs ${invalidTarget ? "text-danger-400" : "text-dark-300"}`}>
+                    {invalidTarget
+                      ? "Use up to 128 letters, digits, underscores or hyphens. Don’t start with a hyphen."
+                      : "Leave blank to use the binary name from the site’s start command."}
+                  </p>
+                  <p className="mt-2 text-xs text-dark-200">Deploy Now uses the saved settings. With auto-deploy on, webhook pushes to the selected branch also trigger a build.</p>
+                </div>
+              )}
+            </div>
+          )}
+          {waitingForRuntime && (
+            <p role="status" className="text-sm text-dark-200">
+              {siteRuntime === undefined ? "Loading site runtime…" : "Could not verify the site runtime. Reload the page before changing deploy settings."}
+            </p>
+          )}
+          {isAdmin && !buildingRust && !waitingForRuntime && (
             <div>
               <label className="block text-sm font-medium text-dark-100 mb-1">Deploy Script (optional): path of a script in the repository</label>
               <input
@@ -381,18 +505,21 @@ export default function Deploy() {
                   Capistrano-style atomic symlink deploys. Each deploy creates an immutable release. Rollback is instant.
                 </p>
               </div>
-              <label className="relative inline-flex items-center cursor-pointer">
+              <label className={`relative inline-flex items-center shrink-0 ${buildingRust ? "cursor-not-allowed" : "cursor-pointer"}`}>
                 <input
                   type="checkbox"
-                  checked={atomicDeploy}
+                  aria-label="Zero-Downtime Deploy"
+                  checked={useAtomic}
+                  disabled={buildingRust}
                   onChange={(e) => setAtomicDeploy(e.target.checked)}
                   className="sr-only peer"
                 />
                 <div className="w-11 h-6 bg-dark-600 peer-focus:ring-2 peer-focus:ring-accent-500 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-dark-500 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-rust-500" />
               </label>
             </div>
-            {atomicDeploy && (
-              <div className="flex items-center gap-4">
+            {buildingRust && <p className="text-xs text-dark-200">Server-side Rust builds require Zero-Downtime Deploy.</p>}
+            {useAtomic && (
+              <div className="flex flex-wrap items-center gap-4">
                 <div>
                   <label className="block text-xs font-medium text-dark-200 mb-1">Keep Releases</label>
                   <input
@@ -404,7 +531,7 @@ export default function Deploy() {
                     className="w-20 px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
                   />
                 </div>
-                <p className="text-xs text-dark-300 mt-4">
+                <p className="text-xs text-dark-300 sm:mt-4 sm:flex-1">
                   Old releases are automatically cleaned up. Shared dirs (uploads, .env) persist across releases.
                 </p>
               </div>
@@ -414,7 +541,7 @@ export default function Deploy() {
           <div className="flex items-center gap-3">
             <button
               onClick={handleSave}
-              disabled={saving || !repoUrl.trim()}
+              disabled={saving || !repoUrl.trim() || invalidTarget || waitingForRuntime}
               className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
             >
               {saving ? "Saving..." : config ? "Update Config" : "Save Config"}
@@ -423,8 +550,76 @@ export default function Deploy() {
         </div>
       </div>
 
-      {/* Releases (atomic deploy only) */}
-      {config?.atomic_deploy && releases.length > 0 && (
+      {/* Prebuilt Release Archive Upload */}
+      <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
+        <div className="px-5 py-4 border-b border-dark-600">
+          <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Release Archive Upload</h2>
+          <p className="text-xs text-dark-200 mt-1">
+            Deploy a prebuilt <code className="font-mono">.tar.gz</code> artifact atomically without Docker or on-server compilation (up to 256 MiB).
+          </p>
+        </div>
+        <form onSubmit={handleUploadRelease} className="p-5 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Archive (.tar.gz)</label>
+              <input
+                type="file"
+                accept=".tar.gz,.tgz,application/gzip"
+                onChange={(e) => setArchiveFile(e.target.files?.[0] ?? null)}
+                className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm text-dark-100 file:mr-3 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:bg-dark-700 file:text-dark-100 hover:file:bg-dark-600"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Version / Commit (optional)</label>
+              <input
+                type="text"
+                value={releaseLabel}
+                onChange={(e) => setReleaseLabel(e.target.value)}
+                placeholder="v1.0.0 or short SHA"
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-dark-100 mb-1">Shared Paths (comma-separated)</label>
+              <input
+                type="text"
+                value={sharedDirs}
+                onChange={(e) => setSharedDirs(e.target.value)}
+                placeholder={siteRuntime === "rust" ? "storage" : "storage, uploads"}
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none"
+              />
+            </div>
+          </div>
+          {siteRuntime === "rust" && (
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={runMigrate}
+                onChange={(e) => setRunMigrate(e.target.checked)}
+                className="w-4 h-4 text-rust-500 border-dark-500 rounded focus:ring-accent-500"
+              />
+              <span className="text-sm text-dark-100">
+                Run <code className="font-mono text-xs">migrate --force</code> before activating release
+              </span>
+            </label>
+          )}
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <button
+              type="submit"
+              disabled={uploading || !archiveFile}
+              className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 transition-colors"
+            >
+              {uploading ? "Uploading & Deploying..." : "Upload & Deploy Release"}
+            </button>
+            <p className="text-xs text-dark-400 font-mono">
+              CI: curl -X POST -H &quot;Authorization: Bearer $KEY&quot; --data-binary @release.tar.gz /api/sites/{id}/deploy/upload
+            </p>
+          </div>
+        </form>
+      </div>
+
+      {/* Releases (atomic git deploys and uploaded release archives) */}
+      {releases.length > 0 && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
           <div className="px-5 py-4 border-b border-dark-600">
             <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Releases</h2>

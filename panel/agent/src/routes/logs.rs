@@ -507,6 +507,8 @@ async fn service_logs(
         "docker",
         "opendkim",
         "rspamd",
+        "mysql",
+        "mysqld",
         "redis-server",
         "redis",
         "valkey",
@@ -524,6 +526,8 @@ async fn service_logs(
 
     let unit = if service == "redis-server" {
         crate::services::pkg::service_name(&service).await
+    } else if service == "mysql" {
+        crate::services::pkg::mysql_service_unit().await
     } else {
         service.clone()
     };

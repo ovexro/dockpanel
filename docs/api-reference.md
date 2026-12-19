@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 882 REST endpoints (568 backend + 314 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -180,10 +180,10 @@ returns, and a certificate that is real and healthy sits behind it.
 
 ---
 
-## Databases (14 endpoints)
+## Databases (16 endpoints)
 
 ### `POST /api/databases`
-Create a MySQL or PostgreSQL database in a Docker container.
+Create a managed database in a Docker container, or provision/link one on a native host MySQL or external database server.
 
 ```json
 {
@@ -193,15 +193,17 @@ Create a MySQL or PostgreSQL database in a Docker container.
 }
 ```
 
-**Engines**: `postgres`, `mysql`, `mariadb`
+**Container engines**: `postgres` (`postgres:16`), `mariadb` (`mariadb:11`), and legacy `mysql` alias (runs `mariadb:11`).
 
-**External server** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login. `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
+**Native host MySQL (self-service for site owners)** — when the target site's server has native host MySQL installed and tracked as Local MySQL (listed by `GET /api/databases/local-servers`), any site owner may pass `engine: "mysql"`, `external_server_id: "<local-mysql-id>"`, and `external_mode: "provisioned"`. Native MySQL listens on host loopback (`127.0.0.1`), caps database/login names at 32 characters, and is intended for sites (not Docker stack containers). Non-admin `DELETE /api/databases/{id}` unlinks the panel entry while leaving the MySQL schema/login intact; admins may pass `?drop_remote=true` to drop both.
+
+**Arbitrary external servers** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login (blocked if the server's last test reported `can_provision=false`). `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
 
 ```json
-{ "site_id": "uuid", "name": "shop", "external_server_id": "uuid", "external_mode": "provisioned" }
+{ "site_id": "uuid", "name": "shop", "engine": "mysql", "external_server_id": "uuid", "external_mode": "provisioned" }
 ```
 
-`DELETE /api/databases/{id}` only unlinks an external database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
+`DELETE /api/databases/{id}` only unlinks an external/native database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
 
 ### `GET /api/databases`
 List all databases.
@@ -227,6 +229,8 @@ Execute SQL query.
 
 | Method | Path | Purpose |
 |--------|------|---------|
+| GET | `/api/databases/local-servers` | List tracked native host database servers (e.g., Local MySQL) usable by the caller's sites |
+| GET | `/api/databases/sites` | List sites the caller can target on the Databases page (active server for admins; all owned hosts for non-admins) |
 | DELETE | `/api/databases/{id}` | Delete database + container (external: unlink, or `?drop_remote=true` to drop it on its server) |
 | GET | `/api/databases/{id}/credentials` | Connection string |
 | GET | `/api/databases/{id}/tables` | List tables |
@@ -377,6 +381,12 @@ beside the per-domain tree; the panel keeps the alias and the metadata. Administ
 
 ---
 
+## Native Rust site builds
+
+Read or replace the site deploy configuration with `GET` or `PUT /api/sites/{id}/deploy`. To opt in on an enabled Rust site, send `repo_url`, `branch`, `atomic_deploy: true` and `rust_build: true`. `rust_bin` is an optional Cargo target name, not a path. Omit scripts and root execution. Build CPU limits come from the site and its owner, never the request. Omitting `rust_build` on PUT turns it off.
+
+Use `POST /api/sites/{id}/deploy/trigger` to deploy the saved branch and `GET /api/sites/{id}/deploy/logs` to check the result. With `auto_deploy: true`, send a JSON push with `ref: "refs/heads/<branch>"` to `POST /api/webhooks/deploy/{site_id}/{secret}`. See [Native Rust sites](guides/git-deploy.md#native-rust-sites) for host requirements and limits.
+
 ## Git Deploy (16 endpoints)
 
 ### `POST /api/git-deploys`
@@ -498,8 +508,12 @@ Add a DNS record.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/dns/zones` | List zones |
+| GET | `/api/dns/providers` | Report which DNS providers (`cloudflare`, `powerdns`) are available on this server |
+| GET | `/api/dns/zones` | List caller-owned zones (every role: `admin`, `reseller`, `user`, `client`) |
+| GET | `/api/admin/dns/zones` | **Admin only.** List caller's own zones plus non-admin users' zone ownership metadata |
 | DELETE | `/api/dns/zones/{id}` | Delete zone |
+| PUT | `/api/dns/zones/{id}/credentials` | Rotate Cloudflare API token/email on a caller-owned zone |
+| POST | `/api/dns/zones/{id}/transfer` | **Admin only.** Transfer a Cloudflare or PowerDNS zone to another account (optional replacement CF token) |
 | GET | `/api/dns/zones/{id}/records` | List records |
 | PUT | `/api/dns/zones/{id}/records/{record_id}` | Update record |
 | DELETE | `/api/dns/zones/{id}/records/{record_id}` | Delete record |

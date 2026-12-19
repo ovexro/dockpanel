@@ -61,6 +61,13 @@ async fn main() {
     }
     // A site app's start: runs as the web user, never as the daemon.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|a| a == services::rust_build::FLAG) {
+        if let Err(e) = services::rust_build::run(&argv[1..]).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if argv.first().is_some_and(|a| a == services::env_exec::FLAG) {
         std::process::exit(services::env_exec::run(&argv[1..]));
     }
@@ -246,6 +253,7 @@ async fn main() {
         .merge(routes::diagnostics::router())
         .merge(routes::mail::router())
         .merge(routes::sftp::router())
+        .merge(routes::site_workers::router())
         .merge(routes::migration::router())
         .merge(routes::service_installer::router())
         .merge(routes::server_utils::router())

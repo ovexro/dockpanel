@@ -1,4 +1,5 @@
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
@@ -16,6 +17,8 @@ use crate::services::agent::AgentHandle;
 use crate::services::notifications;
 use crate::AppState;
 
+mod rust_build;
+
 #[derive(serde::Serialize, sqlx::FromRow)]
 pub struct DeployConfig {
     pub id: Uuid,
@@ -32,6 +35,15 @@ pub struct DeployConfig {
     pub last_status: Option<String>,
     pub atomic_deploy: bool,
     pub keep_releases: i32,
+    pub rust_build: bool,
+    pub rust_bin: Option<String>,
+    // Trigger-only snapshot, never part of the public deploy config.
+    #[serde(skip)]
+    #[sqlx(default)]
+    build_server: Option<Uuid>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    build_owner: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -57,6 +69,9 @@ pub struct SetDeployRequest {
     pub auto_deploy: Option<bool>,
     pub atomic_deploy: Option<bool>,
     pub keep_releases: Option<i32>,
+    #[serde(default)]
+    pub rust_build: bool,
+    pub rust_bin: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -146,6 +161,13 @@ pub async fn set_config(
 
     let branch = body.branch.as_deref().unwrap_or("main");
     let deploy_script = body.deploy_script.as_deref().unwrap_or("");
+    let atomic_deploy = body.atomic_deploy.unwrap_or(false);
+    if body.rust_build {
+        rust_build::validate_mode(atomic_deploy, deploy_script, body.script_as_root.unwrap_or(false), branch)?;
+        rust_build::load(&state.db, id, &domain, body.rust_bin.as_deref()).await?;
+    } else if body.rust_bin.is_some() {
+        return Err(err(StatusCode::BAD_REQUEST, "rust_bin requires rust_build"));
+    }
     if !deploy_script.is_empty() {
         if !site_owner_is_admin(&state.db, id).await {
             return Err(err(
@@ -162,7 +184,6 @@ pub async fn set_config(
         return Err(err(StatusCode::FORBIDDEN, "Only an administrator can run a deploy script as root"));
     }
     let auto_deploy = body.auto_deploy.unwrap_or(false);
-    let atomic_deploy = body.atomic_deploy.unwrap_or(false);
     let keep_releases = body.keep_releases.unwrap_or(5).clamp(2, 20);
     let webhook_secret = Uuid::new_v4().to_string().replace('-', "");
     // Only used on first INSERT — ON CONFLICT's DO UPDATE never touches this
@@ -176,9 +197,9 @@ pub async fn set_config(
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
     let mut config: DeployConfig = sqlx::query_as(
-        "INSERT INTO deploy_configs (site_id, repo_url, branch, deploy_script, auto_deploy, webhook_secret, atomic_deploy, keep_releases, script_as_root) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         ON CONFLICT (site_id) DO UPDATE SET \
+        "INSERT INTO deploy_configs (site_id, repo_url, branch, deploy_script, auto_deploy, webhook_secret, atomic_deploy, keep_releases, script_as_root, rust_build, rust_bin) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (site_id) DO UPDATE SET rust_build = EXCLUDED.rust_build, rust_bin = EXCLUDED.rust_bin, \
          repo_url = $2, branch = $3, deploy_script = $4, auto_deploy = $5, atomic_deploy = $7, keep_releases = $8, script_as_root = $9, updated_at = NOW() \
          RETURNING *",
     )
@@ -191,6 +212,8 @@ pub async fn set_config(
     .bind(atomic_deploy)
     .bind(keep_releases)
     .bind(script_as_root)
+    .bind(body.rust_build)
+    .bind(&body.rust_bin)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("set config", e))?;
@@ -203,7 +226,7 @@ pub async fn set_config(
         &state.config.jwt_secret,
     );
 
-    tracing::info!("Deploy config set for {domain}: {}", body.repo_url);
+    tracing::info!("Deploy config set for {domain}");
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "deploy.config",
         Some("deploy"), Some(&domain), Some(&body.repo_url), None, claims.key_id,
@@ -247,15 +270,22 @@ pub async fn trigger(
     // caller, took the host from them, and was left as it was. Both need the site's own row.
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
-    let config: DeployConfig = sqlx::query_as(
-        "SELECT * FROM deploy_configs WHERE site_id = $1",
-    )
+    let config: DeployConfig = sqlx::query_as(&format!(
+        "SELECT d.*, s.server_id AS build_server, s.user_id AS build_owner \
+         FROM deploy_configs d JOIN sites s ON d.site_id = s.id WHERE {}",
+        crate::helpers::SITE_CALLER_PREDICATE,
+    ))
     .bind(id)
+    .bind(claims.sub)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| internal_error("trigger", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "No deploy config found"))?;
 
+    let agent = if config.rust_build {
+        rust_build::preflight(&state.db, &config, &domain).await?;
+        crate::helpers::agent_for_site_server(&state, config.build_server, &domain).await?
+    } else { agent };
     let deploy_id = Uuid::new_v4();
 
     crate::helpers::register_provision_log(
@@ -381,6 +411,7 @@ pub async fn webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((site_id, secret)): Path<(Uuid, String)>,
+    body: Body,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Validate Content-Type
     let content_type = headers
@@ -407,7 +438,8 @@ pub async fn webhook(
 
     // Fetch the deploy config by site_id only (we'll compare the secret in constant time)
     let config: DeployConfig = sqlx::query_as(
-        "SELECT * FROM deploy_configs WHERE site_id = $1 AND auto_deploy = true",
+        "SELECT d.*, s.server_id AS build_server, s.user_id AS build_owner \
+         FROM deploy_configs d JOIN sites s ON d.site_id = s.id WHERE site_id = $1 AND auto_deploy = true",
     )
     .bind(site_id)
     .fetch_optional(&state.db)
@@ -437,6 +469,18 @@ pub async fn webhook(
         return Err(err(StatusCode::NOT_FOUND, "Invalid webhook"));
     }
 
+    // Keep legacy (including empty-body) hooks untouched. Only buffer an
+    // authenticated Rust delivery, and bound it like Axum's JSON extractor.
+    if config.rust_build {
+        let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024).await
+            .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid or oversized webhook body"))?;
+        if !rust_build::matches_push(&headers, &bytes, &config.branch) {
+            return Ok(Json(serde_json::json!({
+                "ok": false, "message": "Ignored: expected a push to the configured branch"
+            })));
+        }
+    }
+
     // Get domain AND the server the site lives on. `sites.server_id` is NOT NULL
     // (20260319000000_multi_server.sql:76), so the row always names its machine.
     let site_row: Option<(String, uuid::Uuid)> =
@@ -457,6 +501,9 @@ pub async fn webhook(
         return Ok(Json(serde_json::json!({ "ok": false, "message": "Deploy skipped: active incident" })));
     }
 
+    if config.rust_build {
+        rust_build::preflight(&state.db, &config, &domain).await?;
+    }
     // Resolve the agent for the server this SITE lives on. A webhook has no
     // authenticated caller and therefore no `ServerScope`, which is why this
     // used to take the local agent — but the site row names its server, and
@@ -481,7 +528,9 @@ pub async fn webhook(
     let db = state.db.clone();
     let domain_clone = domain.clone();
     tokio::spawn(async move {
-        let _ = execute_deploy(&db, &agent, site_id, &domain_clone, &config, "webhook").await;
+        if let Err((status, _)) = execute_deploy(&db, &agent, site_id, &domain_clone, &config, "webhook").await {
+            tracing::error!(%site_id, %status, "Webhook deployment could not be recorded");
+        }
     });
 
     Ok(Json(serde_json::json!({ "ok": true, "message": "Deployment triggered" })))
@@ -518,34 +567,53 @@ async fn execute_deploy(
     // `deploy_script` is already None unless an administrator owns the site.
     let script_as_root = config.script_as_root && deploy_script.is_some();
 
-    // Choose atomic or standard deploy path
-    let result = if config.atomic_deploy {
-        let agent_body = serde_json::json!({
-            "domain": domain,
-            "repo_url": config.repo_url,
-            "branch": config.branch,
-            "deploy_script": deploy_script,
-            "script_as_root": script_as_root,
-            "key_path": config.deploy_key_path,
-            "keep_releases": config.keep_releases,
-        });
+    let mut agent_body = serde_json::json!({
+        "domain": domain,
+        "repo_url": config.repo_url,
+        "branch": config.branch,
+        "deploy_script": deploy_script,
+        "script_as_root": script_as_root,
+        "key_path": config.deploy_key_path,
+    });
+    if config.atomic_deploy {
+        agent_body["keep_releases"] = config.keep_releases.into();
+    }
+    let result = if config.rust_build {
+        // Never retry on /deploy/atomic: old agents could activate unbuilt code.
+        rust_build::dispatch(db, agent, domain, config, agent_body).await
+    } else if config.atomic_deploy {
+        let site_meta: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT runtime, php_preset FROM sites WHERE id = $1",
+        )
+        .bind(site_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        if let Some((ref rt, ref preset)) = site_meta
+            && (rt == "rust" || (rt == "php" && preset.as_deref() == Some("laravel")))
+        {
+            agent_body["shared_dirs"] = serde_json::json!(["storage", ".env"]);
+        }
         agent
             .post("/deploy/atomic", Some(agent_body))
             .await
-            .map_err(|e| agent_error("Atomic deploy execution", e))?
+            .map_err(|e| agent_error("Atomic deploy execution", e))
     } else {
-        let agent_body = serde_json::json!({
-            "domain": domain,
-            "repo_url": config.repo_url,
-            "branch": config.branch,
-            "deploy_script": deploy_script,
-            "script_as_root": script_as_root,
-            "key_path": config.deploy_key_path,
-        });
         agent
             .post("/deploy/run", Some(agent_body))
             .await
-            .map_err(|e| agent_error("Deploy execution", e))?
+            .map_err(|e| agent_error("Deploy execution", e))
+    };
+    // Rust policy/transport refusals have no agent report, but still need a
+    // failed log, last_status and notification on both background paths.
+    let result = match result {
+        Ok(result) => result,
+        Err((status, body)) if config.rust_build => {
+            tracing::warn!(%site_id, %status, "Rust build refused or agent unavailable");
+            serde_json::json!({"success": false, "output": body.0["error"]})
+        }
+        Err(e) => return Err(e),
     };
 
     let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -561,7 +629,9 @@ async fn execute_deploy(
     let status = if success { "success" } else { "failed" };
 
     // GAP 26: Auto-rollback on failed deploy — restore from most recent pre-deploy backup
-    if !success {
+    // A staged Rust failure leaves the live release in place. Restoring an
+    // unrelated backup here would overwrite that good release and shared data.
+    if !success && !config.rust_build {
         let latest_backup: Option<(String,)> = sqlx::query_as(
             "SELECT filename FROM backups WHERE site_id = $1 ORDER BY created_at DESC LIMIT 1"
         )
@@ -588,7 +658,7 @@ async fn execute_deploy(
     }
 
     // GAP 56: Auto-run database migrations for Laravel sites after successful deploy
-    if success {
+    if success && !config.rust_build {
         let site_preset: Option<(Option<String>,)> = sqlx::query_as(
             "SELECT php_preset FROM sites WHERE id = $1"
         )
@@ -831,3 +901,184 @@ pub async fn rollback_release(
 
     Ok(Json(result))
 }
+
+#[derive(serde::Deserialize)]
+pub struct UploadReleaseQuery {
+    pub commit: Option<String>,
+    pub shared_dirs: Option<String>,
+    #[serde(default)]
+    pub migrate: bool,
+}
+
+/// POST /api/sites/{id}/deploy/upload — Stream a prebuilt `.tar.gz` release archive
+/// directly to the site's agent and activate it atomically.
+pub async fn upload_release(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Query(query): Query<UploadReleaseQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<DeployLog>, ApiError> {
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    if crate::helpers::site_has_open_incident(&state.db, id).await {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Deploy blocked: active critical/major incident in progress. Resolve the incident first.",
+        ));
+    }
+
+    let (runtime, app_command, ssl_enabled): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT runtime, app_command, ssl_enabled FROM sites WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("upload release site lookup", e))?;
+
+    let keep_releases: i32 = sqlx::query_scalar(
+        "SELECT keep_releases FROM deploy_configs WHERE site_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(5)
+    .clamp(2, 20);
+
+    let mut qs = vec![
+        format!("runtime={}", urlencoding::encode(&runtime)),
+        format!("keep_releases={keep_releases}"),
+    ];
+    if let Some(c) = query.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("commit={}", urlencoding::encode(c)));
+    }
+    if let Some(cmd) = app_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("app_command={}", urlencoding::encode(cmd)));
+    }
+    if let Some(sd) = query.shared_dirs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qs.push(format!("shared_dirs={}", urlencoding::encode(sd)));
+    }
+    if query.migrate {
+        qs.push("migrate=true".to_string());
+    }
+    let agent_path = format!("/deploy/upload/{domain}?{}", qs.join("&"));
+
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("application/gzip");
+
+    let result = agent
+        .post_stream(&agent_path, body, content_type, crate::services::agent::DB_RESTORE_TIMEOUT_SECS)
+        .await
+        .map_err(|e| agent_error("Release upload deploy", e))?;
+
+    let success = result.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    let output = result.get("output").and_then(|v| v.as_str()).unwrap_or("");
+    let commit_hash = result.get("commit_hash").and_then(|v| v.as_str());
+    let duration_ms = result.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
+    let status = if success { "success" } else { "failed" };
+
+    let log: DeployLog = sqlx::query_as(
+        "INSERT INTO deploy_logs (site_id, commit_hash, status, output, triggered_by, duration_ms) \
+         VALUES ($1, $2, $3, $4, 'upload', $5) RETURNING *",
+    )
+    .bind(id)
+    .bind(commit_hash)
+    .bind(status)
+    .bind(output)
+    .bind(duration_ms)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| internal_error("upload release log", e))?;
+
+    sqlx::query(
+        "UPDATE deploy_configs SET last_deploy = NOW(), last_status = $1, updated_at = NOW() WHERE site_id = $2",
+    )
+    .bind(status)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .ok();
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "deploy.upload",
+        Some("deploy"),
+        Some(&domain),
+        commit_hash,
+        Some(status),
+        claims.key_id,
+    )
+    .await;
+
+    if success {
+        notifications::notify_panel(
+            &state.db,
+            Some(claims.sub),
+            &format!("Release deployed: {domain}"),
+            "Uploaded release archive activated successfully",
+            "info",
+            "deploy",
+            Some(&format!("/sites/{id}")),
+        )
+        .await;
+        // Non-blocking post-deploy health check.
+        let db = state.db.clone();
+        let check_domain = domain.clone();
+        let uid = claims.sub;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let check_url = if ssl_enabled {
+                format!("https://{check_domain}")
+            } else {
+                format!("http://{check_domain}")
+            };
+            if let Ok(client) = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(10))
+                .build()
+                && let Ok(resp) = client.get(&check_url).send().await
+            {
+                let code = resp.status().as_u16();
+                if code >= 500 {
+                    notifications::notify_panel(
+                        &db,
+                        Some(uid),
+                        &format!("Deploy warning: {check_domain} returning HTTP {code}"),
+                        "Uploaded release activated, but the site returned a 5xx response. Check app logs.",
+                        "warning",
+                        "deploy",
+                        Some(&format!("/sites/{id}")),
+                    )
+                    .await;
+                }
+            }
+        });
+    } else {
+        notifications::notify_panel(
+            &state.db,
+            Some(claims.sub),
+            &format!("Release deploy failed: {domain}"),
+            output,
+            "critical",
+            "deploy",
+            Some(&format!("/sites/{id}")),
+        )
+        .await;
+    }
+
+    Ok(Json(log))
+}
+
+#[cfg(test)]
+mod tests;

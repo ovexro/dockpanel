@@ -1,14 +1,18 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
+import { useAuth } from "../context/AuthContext";
 import ConfirmDialog from "../components/ConfirmDialog";
 
 interface DnsZone {
   id: string;
+  user_id?: string;
   domain: string;
   provider: string;
   cf_zone_id?: string;
   created_at: string;
+  owner_email?: string;
+  owner_role?: string;
 }
 
 interface DnsRecord {
@@ -84,8 +88,22 @@ interface AnalyticsData {
 const RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"];
 
 export default function Dns() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const isClient = user?.role === "client";
   const [zones, setZones] = useState<DnsZone[]>([]);
+  const [allUserZones, setAllUserZones] = useState(false);
+  const [providers, setProviders] = useState<{ cloudflare: boolean; powerdns: boolean }>({ cloudflare: true, powerdns: true });
   const [selectedZone, setSelectedZone] = useState<DnsZone | null>(null);
+  const [transferTargets, setTransferTargets] = useState<{ id: string; email: string; role: string }[]>([]);
+  const [showZoneTransfer, setShowZoneTransfer] = useState(false);
+  const [transferEmail, setTransferEmail] = useState("");
+  const [transferToken, setTransferToken] = useState("");
+  const [transferringZone, setTransferringZone] = useState(false);
+  const [showCredentialsForm, setShowCredentialsForm] = useState(false);
+  const [credToken, setCredToken] = useState("");
+  const [credEmail, setCredEmail] = useState("");
+  const [savingCreds, setSavingCreds] = useState(false);
   // The zone on screen right now. A response for a zone the operator has since
   // left must not be written into the page: its transfer addresses would sit in
   // the form of the zone now shown, and Save would put them on that zone.
@@ -175,12 +193,63 @@ export default function Dns() {
   const [axfrText, setAxfrText] = useState("");
   const [notifyText, setNotifyText] = useState("");
 
-  const loadZones = async () => {
+  const isOwnedByMe = (zone: DnsZone | null) =>
+    !zone || !zone.user_id || !user?.id || zone.user_id === user.id;
+
+  const clearZoneDrafts = (provider?: string) => {
+    setShowRecordForm(false);
+    setEditingRecord(null);
+    setRecType("A");
+    setRecName("");
+    setRecContent("");
+    setRecTtl(provider === "powerdns" ? "3600" : "1");
+    setRecProxied(false);
+    setRecPriority("10");
+    setCustomTtl("");
+    setShowZoneTransfer(false);
+    setTransferEmail("");
+    setTransferToken("");
+    setShowCredentialsForm(false);
+    setCredToken("");
+    setCredEmail("");
+    setShowImport(false);
+    setImportText("");
+    setShowTemplates(false);
+    setPropagation(null);
+    setCheckingProp(null);
+  };
+
+  const loadZones = async (showAll = allUserZones, preserveSelection = true) => {
     try {
-      const data = await api.get<DnsZone[]>("/dns/zones");
+      const endpoint = isAdmin && showAll ? "/admin/dns/zones" : "/dns/zones";
+      const data = await api.get<DnsZone[]>(endpoint);
       setZones(data);
-      if (data.length > 0 && !selectedZone) {
+      if (preserveSelection && selectedZone) {
+        const refreshed = data.find((z) => z.id === selectedZone.id) || null;
+        if (refreshed) {
+          if (
+            refreshed.user_id !== selectedZone.user_id ||
+            activeZoneId.current !== refreshed.id
+          ) {
+            selectZone(refreshed);
+          } else {
+            setSelectedZone(refreshed);
+          }
+        } else if (data.length > 0) {
+          selectZone(data[0]);
+        } else {
+          activeZoneId.current = null;
+          clearZoneDrafts();
+          setSelectedZone(null);
+          setRecords([]);
+        }
+      } else if (data.length > 0) {
         selectZone(data[0]);
+      } else {
+        activeZoneId.current = null;
+        clearZoneDrafts();
+        setSelectedZone(null);
+        setRecords([]);
       }
     } catch (e) {
       // Surface the failure instead of silently showing the empty "add a zone" state.
@@ -192,8 +261,8 @@ export default function Dns() {
 
   const selectZone = async (zone: DnsZone) => {
     activeZoneId.current = zone.id;
+    clearZoneDrafts(zone.provider);
     setSelectedZone(zone);
-    setLoadingRecords(true);
     setSelectedRecords(new Set());
     setHealthCheck(null);
     setShowChangelog(false);
@@ -203,6 +272,17 @@ export default function Dns() {
     setDnssec(null);
     setShowDnssec(false);
     setAnalytics(null);
+    setCfSettings(null);
+    setCfMsg("");
+    // When an admin views another user's zone via "All user zones", zone records
+    // and credentials remain strictly owner-scoped; only ownership + transfer
+    // controls are shown.
+    if (zone.user_id && user?.id && zone.user_id !== user.id) {
+      setLoadingRecords(false);
+      setRecords([]);
+      return;
+    }
+    setLoadingRecords(true);
     try {
       const data = await api.get<{ records: DnsRecord[] }>(`/dns/zones/${zone.id}/records`);
       const recs = data.records || [];
@@ -217,8 +297,6 @@ export default function Dns() {
       if (activeZoneId.current === zone.id) setLoadingRecords(false);
     }
     // Load DNSSEC for both Cloudflare and PowerDNS; analytics/settings for Cloudflare
-    setCfSettings(null);
-    setCfMsg("");
     if (zone.provider === "cloudflare" || zone.provider === "powerdns") {
       loadDnssec(zone.id);
     }
@@ -228,7 +306,69 @@ export default function Dns() {
     }
   };
 
-  useEffect(() => { loadZones(); }, []);
+  useEffect(() => {
+    loadZones(allUserZones);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allUserZones, isAdmin]);
+
+  useEffect(() => {
+    api.get<{ cloudflare: boolean; powerdns: boolean }>("/dns/providers")
+      .then(setProviders)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    api.get<{ id: string; email: string; role: string }[]>("/users")
+      .then((rows) => setTransferTargets(rows.filter((u) => u.role !== "suspended")))
+      .catch(() => setTransferTargets([]));
+  }, [isAdmin]);
+
+  const handleTransferZone = async () => {
+    if (!selectedZone || !transferEmail) return;
+    setTransferringZone(true);
+    setMessage({ text: "", type: "" });
+    try {
+      const body: Record<string, unknown> = { email: transferEmail };
+      if (selectedZone.provider === "cloudflare" && transferToken.trim()) {
+        body.cf_api_token = transferToken.trim();
+      }
+      await api.post(`/dns/zones/${selectedZone.id}/transfer`, body);
+      setShowZoneTransfer(false);
+      setTransferEmail("");
+      setTransferToken("");
+      setMessage({ text: `Transferred ${selectedZone.domain} to ${transferEmail}`, type: "success" });
+      activeZoneId.current = null;
+      setSelectedZone(null);
+      setRecords([]);
+      await loadZones(allUserZones, false);
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Transfer failed", type: "error" });
+    } finally {
+      setTransferringZone(false);
+    }
+  };
+
+  const handleUpdateCredentials = async () => {
+    if (!selectedZone || !credToken.trim()) return;
+    setSavingCreds(true);
+    setMessage({ text: "", type: "" });
+    try {
+      await api.put(`/dns/zones/${selectedZone.id}/credentials`, {
+        cf_api_token: credToken.trim(),
+        cf_api_email: credEmail.trim() || undefined,
+      });
+      setShowCredentialsForm(false);
+      setCredToken("");
+      setCredEmail("");
+      setMessage({ text: "Cloudflare credentials updated", type: "success" });
+      selectZone(selectedZone);
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Failed to update credentials", type: "error" });
+    } finally {
+      setSavingCreds(false);
+    }
+  };
 
   const handleAddZone = async () => {
     setSavingZone(true);
@@ -290,11 +430,12 @@ export default function Dns() {
   };
 
   const handleSaveRecord = async () => {
-    if (!selectedZone) return;
+    if (!selectedZone || !isOwnedByMe(selectedZone)) return;
+    const targetZone = selectedZone;
     setSavingRecord(true);
     setMessage({ text: "", type: "" });
 
-    const ttlValue = recTtl === "custom" ? (parseInt(customTtl) || 3600) : (parseInt(recTtl) || (selectedZone.provider === "powerdns" ? 3600 : 1));
+    const ttlValue = recTtl === "custom" ? (parseInt(customTtl) || 3600) : (parseInt(recTtl) || (targetZone.provider === "powerdns" ? 3600 : 1));
     const body: Record<string, unknown> = {
       type: recType,
       name: recName,
@@ -302,7 +443,7 @@ export default function Dns() {
       ttl: ttlValue,
     };
 
-    if (selectedZone.provider === "cloudflare" && ["A", "AAAA", "CNAME"].includes(recType)) {
+    if (targetZone.provider === "cloudflare" && ["A", "AAAA", "CNAME"].includes(recType)) {
       body.proxied = recProxied;
     }
     if (recType === "MX") {
@@ -311,14 +452,16 @@ export default function Dns() {
 
     try {
       if (editingRecord) {
-        await api.put(`/dns/zones/${selectedZone.id}/records/${editingRecord.id}`, body);
+        await api.put(`/dns/zones/${targetZone.id}/records/${editingRecord.id}`, body);
         setMessage({ text: "Record updated", type: "success" });
       } else {
-        await api.post(`/dns/zones/${selectedZone.id}/records`, body);
+        await api.post(`/dns/zones/${targetZone.id}/records`, body);
         setMessage({ text: "Record created", type: "success" });
       }
-      setShowRecordForm(false);
-      selectZone(selectedZone);
+      if (activeZoneId.current === targetZone.id) {
+        setShowRecordForm(false);
+        selectZone(targetZone);
+      }
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Save failed", type: "error" });
     } finally {
@@ -758,7 +901,7 @@ export default function Dns() {
           <p className="page-header-subtitle">Manage DNS records via Cloudflare or PowerDNS</p>
         </div>
         <div className="flex items-center gap-2">
-          {showAddZone ? (
+          {!isClient && (showAddZone ? (
             <button
               onClick={() => setShowAddZone(false)}
               className="px-4 py-2 text-dark-300 border border-dark-600 rounded-lg text-sm font-medium hover:text-dark-100 hover:border-dark-400 transition-colors"
@@ -772,7 +915,7 @@ export default function Dns() {
             >
               Add Zone
             </button>
-          )}
+          ))}
         </div>
       </div>
 
@@ -910,15 +1053,23 @@ export default function Dns() {
                   <path strokeLinecap="round" strokeLinejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
                 </svg>
                 <p className="text-xs text-dark-200">
-                  PowerDNS must be installed and its API URL + key configured in{" "}
-                  <Link to="/settings?tab=services" className="text-accent-400 hover:text-accent-300 underline underline-offset-2">Settings</Link>{" "}
-                  before creating zones. See the setup guide there for installation steps.
+                  {providers.powerdns ? (
+                    "Creates an authoritative zone on this server's PowerDNS nameserver."
+                  ) : isAdmin ? (
+                    <>
+                      PowerDNS must be installed and its API URL + key configured in{" "}
+                      <Link to="/settings?tab=services" className="text-accent-400 hover:text-accent-300 underline underline-offset-2">Settings</Link>{" "}
+                      before creating zones. See the setup guide there for installation steps.
+                    </>
+                  ) : (
+                    "PowerDNS is not configured on this server yet. Ask an administrator to enable it, or use Cloudflare instead."
+                  )}
                 </p>
               </div>
               <div className="flex justify-end">
                 <button
                   onClick={handleAddZone}
-                  disabled={savingZone || !zoneDomain}
+                  disabled={savingZone || !zoneDomain || (!isAdmin && !providers.powerdns)}
                   className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 flex items-center gap-2"
                 >
                   {savingZone && (
@@ -937,11 +1088,22 @@ export default function Dns() {
 
       <div className="flex flex-col md:flex-row gap-6">
         {/* Zone List (sidebar) */}
-        {zones.length > 0 && (
+        {(zones.length > 0 || (isAdmin && allUserZones)) && (
           <div className="md:w-60 shrink-0">
             <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
-              <div className="px-4 py-3 border-b border-dark-600">
+              <div className="px-4 py-3 border-b border-dark-600 flex items-center justify-between gap-2">
                 <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Zones</h3>
+                {isAdmin && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-dark-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allUserZones}
+                      onChange={(e) => setAllUserZones(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-accent-500"
+                    />
+                    <span>All users</span>
+                  </label>
+                )}
               </div>
               <div className="divide-y divide-dark-600">
                 {zones.map((z) => (
@@ -957,18 +1119,24 @@ export default function Dns() {
                         <span className="text-sm font-medium text-dark-50 truncate font-mono">{z.domain}</span>
                         {providerBadge(z.provider)}
                       </div>
-                      {zoneCounts[z.id] !== undefined && (
+                      {allUserZones && z.owner_email && (
+                        <span className="text-[10px] text-dark-400 mt-0.5 block truncate">{z.owner_email}</span>
+                      )}
+                      {isOwnedByMe(z) && zoneCounts[z.id] !== undefined && (
                         <span className="text-[10px] text-dark-300 mt-0.5 block">{zoneCounts[z.id]} record{zoneCounts[z.id] !== 1 ? "s" : ""}</span>
                       )}
                     </div>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); handleDeleteZone(z); }}
-                      className="text-dark-300 hover:text-danger-500 shrink-0 ml-2"
-                    >
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
-                      </svg>
-                    </button>
+                    {isOwnedByMe(z) && (
+                      <button
+                        onClick={(e) => { e.stopPropagation(); handleDeleteZone(z); }}
+                        className="text-dark-300 hover:text-danger-500 shrink-0 ml-2"
+                        aria-label={`Remove ${z.domain}`}
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
+                        </svg>
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -980,10 +1148,91 @@ export default function Dns() {
         <div className="flex-1 min-w-0">
           {!selectedZone ? (
             !showAddZone && (
-              <div className="bg-dark-800 rounded-lg border border-dark-500 p-12 text-center">
-                <p className="text-dark-300">{zones.length === 0 ? "Add a zone to get started" : "Select a zone"}</p>
+              <div className="bg-dark-800 rounded-lg border border-dark-500 p-12 text-center space-y-3">
+                <p className="text-dark-300">
+                  {zones.length === 0
+                    ? isClient
+                      ? "No DNS zones assigned to this account yet. Ask an administrator to transfer a zone to you."
+                      : "Add a zone to get started"
+                    : "Select a zone"}
+                </p>
+                {isAdmin && !allUserZones && zones.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAllUserZones(true)}
+                    className="px-3 py-1.5 text-xs text-dark-200 border border-dark-600 rounded-lg hover:text-dark-50 hover:border-dark-400 transition-colors"
+                  >
+                    Show all users&apos; zones
+                  </button>
+                )}
               </div>
             )
+          ) : !isOwnedByMe(selectedZone) ? (
+            <div className="bg-dark-800 rounded-lg border border-dark-500 p-6 space-y-4">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base sm:text-lg font-semibold text-dark-50 font-mono">{selectedZone.domain}</h2>
+                    {providerBadge(selectedZone.provider)}
+                  </div>
+                  <p className="text-xs text-dark-300 mt-1">
+                    Owned by <span className="font-mono text-dark-100">{selectedZone.owner_email}</span>. Zone records and stored credentials stay private to the zone owner.
+                  </p>
+                </div>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowZoneTransfer((v) => !v)}
+                    className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 transition-colors"
+                  >
+                    {showZoneTransfer ? "Cancel" : "Transfer Zone"}
+                  </button>
+                )}
+              </div>
+              {isAdmin && showZoneTransfer && (
+                <div className="pt-3 border-t border-dark-600 space-y-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-dark-200 mb-1">Transfer to account</label>
+                      <select
+                        value={transferEmail}
+                        onChange={(e) => setTransferEmail(e.target.value)}
+                        className="w-full px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm text-dark-100"
+                      >
+                        <option value="">-- Select an account --</option>
+                        {transferTargets
+                          .filter((u) => u.id !== selectedZone.user_id)
+                          .map((u) => (
+                            <option key={u.id} value={u.email}>
+                              {u.email} ({u.role})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    {isCloudflare && (
+                      <div>
+                        <label className="block text-xs font-medium text-dark-200 mb-1">Replacement Cloudflare API Token (optional)</label>
+                        <input
+                          type="password"
+                          value={transferToken}
+                          onChange={(e) => setTransferToken(e.target.value)}
+                          placeholder="Leave blank to keep existing token"
+                          className="w-full px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm text-dark-100"
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={transferringZone || !transferEmail}
+                    onClick={handleTransferZone}
+                    className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50"
+                  >
+                    {transferringZone ? "Transferring..." : "Confirm Transfer"}
+                  </button>
+                </div>
+              )}
+            </div>
           ) : loadingRecords ? (
             <div className="bg-dark-800 rounded-lg border border-dark-500 p-6 animate-pulse">
               <div className="h-6 bg-dark-700 rounded w-48 mb-4" />
@@ -1050,7 +1299,7 @@ export default function Dns() {
                       className="px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border border-dark-600 rounded-lg text-xs font-medium disabled:opacity-50 transition-colors">
                       {checkingHealth ? "Checking..." : "Health Check"}
                     </button>
-                    {!isCloudflare && (
+                    {isAdmin && !isCloudflare && (
                       <button
                         type="button"
                         onClick={loadTransfers}
@@ -1062,6 +1311,32 @@ export default function Dns() {
                         }`}
                       >
                         {loadingTransfers ? "Loading..." : "Transfers"}
+                      </button>
+                    )}
+                    {isCloudflare && (
+                      <button
+                        type="button"
+                        onClick={() => { setShowCredentialsForm((v) => !v); setShowZoneTransfer(false); }}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium transition-colors ${
+                          showCredentialsForm
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        Token
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => { setShowZoneTransfer((v) => !v); setShowCredentialsForm(false); }}
+                        className={`px-3 py-1.5 border rounded-lg text-xs font-medium transition-colors ${
+                          showZoneTransfer
+                            ? "bg-dark-600 text-dark-50 border-dark-400"
+                            : "bg-dark-700 text-dark-200 hover:bg-dark-600 hover:text-dark-100 border-dark-600"
+                        }`}
+                      >
+                        Transfer
                       </button>
                     )}
                     <button onClick={loadChangelog} disabled={loadingChangelog}
@@ -1086,6 +1361,95 @@ export default function Dns() {
                   </div>
                 </div>
               </div>
+
+              {/* Update Cloudflare Credentials */}
+              {showCredentialsForm && isCloudflare && (
+                <div className="px-5 py-4 bg-dark-900 border-b border-dark-500 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-medium text-dark-100">Rotate Cloudflare API Token</p>
+                    <button type="button" onClick={() => setShowCredentialsForm(false)} className="text-xs text-dark-400 hover:text-dark-200">Cancel</button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-dark-200 mb-1">New API Token (or Global API Key)</label>
+                      <input
+                        type="password"
+                        value={credToken}
+                        onChange={(e) => setCredToken(e.target.value)}
+                        placeholder="Cloudflare API token with Zone:DNS:Edit"
+                        className="w-full px-3 py-1.5 bg-dark-800 border border-dark-500 rounded-md text-sm text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-dark-200 mb-1">Account Email (Global API Key only)</label>
+                      <input
+                        type="email"
+                        value={credEmail}
+                        onChange={(e) => setCredEmail(e.target.value)}
+                        placeholder="Leave blank for scoped API token"
+                        className="w-full px-3 py-1.5 bg-dark-800 border border-dark-500 rounded-md text-sm text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingCreds || !credToken.trim()}
+                    onClick={handleUpdateCredentials}
+                    className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50"
+                  >
+                    {savingCreds ? "Verifying..." : "Save Credentials"}
+                  </button>
+                </div>
+              )}
+
+              {/* Transfer Zone Ownership (Admin) */}
+              {isAdmin && showZoneTransfer && (
+                <div className="px-5 py-4 bg-dark-900 border-b border-dark-500 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-medium text-dark-100">Transfer Zone Ownership</p>
+                    <button type="button" onClick={() => setShowZoneTransfer(false)} className="text-xs text-dark-400 hover:text-dark-200">Cancel</button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-dark-200 mb-1">Transfer to account</label>
+                      <select
+                        value={transferEmail}
+                        onChange={(e) => setTransferEmail(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-dark-800 border border-dark-500 rounded-md text-sm text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                      >
+                        <option value="">-- Select an account --</option>
+                        {transferTargets
+                          .filter((u) => u.id !== selectedZone.user_id)
+                          .map((u) => (
+                            <option key={u.id} value={u.email}>
+                              {u.email} ({u.role})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    {isCloudflare && (
+                      <div>
+                        <label className="block text-xs font-medium text-dark-200 mb-1">Replacement Cloudflare API Token (optional)</label>
+                        <input
+                          type="password"
+                          value={transferToken}
+                          onChange={(e) => setTransferToken(e.target.value)}
+                          placeholder="Leave blank to keep existing token"
+                          className="w-full px-3 py-1.5 bg-dark-800 border border-dark-500 rounded-md text-sm text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={transferringZone || !transferEmail}
+                    onClick={handleTransferZone}
+                    className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50"
+                  >
+                    {transferringZone ? "Transferring..." : "Confirm Transfer"}
+                  </button>
+                </div>
+              )}
 
               {/* Record Form */}
               {showRecordForm && (

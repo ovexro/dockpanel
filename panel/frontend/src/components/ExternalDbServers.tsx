@@ -24,6 +24,7 @@ export interface ExternalDbServer {
   last_check_ok: boolean | null;
   last_check_message: string | null;
   database_count: number;
+  is_local_mysql?: boolean;
 }
 
 interface ServerOption {
@@ -61,9 +62,24 @@ const emptyForm = {
 const inputCls =
   "w-full px-3 py-2 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm bg-dark-800";
 
+interface LocalMysqlStatus {
+  installed?: boolean;
+  running?: boolean;
+  version?: string | null;
+  port?: number;
+  client_native?: boolean;
+  mariadb_conflict?: boolean;
+  registered_server_id?: string | null;
+  registered_server_name?: string | null;
+}
+
 export default function ExternalDbServers({ onChanged }: { onChanged?: () => void }) {
   const [servers, setServers] = useState<ExternalDbServer[]>([]);
   const [hosts, setHosts] = useState<ServerOption[]>([]);
+  const [localMysql, setLocalMysql] = useState<LocalMysqlStatus | null>(null);
+  const [connectingLocalMysql, setConnectingLocalMysql] = useState(false);
+  const [showLocalRootPw, setShowLocalRootPw] = useState(false);
+  const [localRootPw, setLocalRootPw] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -77,16 +93,43 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
 
   const load = async () => {
     try {
-      const [list, hostList] = await Promise.all([
+      const [list, hostList, installStatus] = await Promise.all([
         api.get<ExternalDbServer[]>("/external-db-servers"),
         api.get<ServerOption[]>("/servers").catch(() => [] as ServerOption[]),
+        api.get<{ mysql?: LocalMysqlStatus }>("/services/install-status").catch(() => null),
       ]);
       setServers(list);
       setHosts(hostList);
+      setLocalMysql(installStatus?.mysql ?? null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load external servers");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const connectLocalMysql = async (rootPassword?: string) => {
+    setConnectingLocalMysql(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await api.post<{ message?: string }>(
+        "/services/mysql/connect",
+        rootPassword ? { root_password: rootPassword } : {},
+      );
+      setNotice(res.message || "Local MySQL connected.");
+      setShowLocalRootPw(false);
+      setLocalRootPw("");
+      await load();
+      onChanged?.();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Failed to connect Local MySQL";
+      setError(msg);
+      if (/root password|socket authentication|access denied/i.test(msg)) {
+        setShowLocalRootPw(true);
+      }
+    } finally {
+      setConnectingLocalMysql(false);
     }
   };
 
@@ -199,16 +242,16 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
   };
 
   const editing = editingId ? servers.find((s) => s.id === editingId) : undefined;
-  const addressLocked = !!editing && editing.database_count > 0;
+  const addressLocked = !!editing && (editing.database_count > 0 || !!editing.is_local_mysql);
 
   return (
     <div className="bg-dark-800 rounded-lg border border-dark-500 p-5 mb-6 space-y-4">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-sm font-semibold text-dark-50">External database servers</h2>
+          <h2 className="text-sm font-semibold text-dark-50">External & native database servers</h2>
           <p className="text-xs text-dark-300 mt-1">
-            A database server DockPanel did not create, such as a separate host or a managed service.
-            DockPanel checks it from the server that will use it. With an admin login it can create
+            Database servers outside Docker containers — native host MySQL, a separate DB host, or a managed service.
+            DockPanel checks them from the server that will use them. With an admin login it can create
             databases there; without one you can still link databases that already exist.
           </p>
         </div>
@@ -231,6 +274,38 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
         </div>
       )}
       {notice && <div className="text-xs text-dark-300">{notice}</div>}
+
+      {localMysql?.installed && localMysql?.running && !localMysql?.registered_server_id && (
+        <div className="border border-accent-500/30 bg-accent-500/5 rounded-lg px-4 py-3 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <div className="text-xs text-dark-100">
+            <span className="font-medium text-dark-50">
+              Native MySQL{localMysql.version ? ` v${localMysql.version}` : ""} detected
+            </span>{" "}
+            on <span className="font-mono text-dark-200">127.0.0.1:{localMysql.port ?? 3306}</span>.
+            Connect it to provision or link databases without Docker.
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {showLocalRootPw && (
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={localRootPw}
+                onChange={(e) => setLocalRootPw(e.target.value)}
+                placeholder="MySQL root password (one-time)"
+                className="px-2.5 py-1 text-xs bg-dark-800 border border-dark-500 rounded-lg text-dark-100 w-52"
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => connectLocalMysql(showLocalRootPw ? localRootPw : undefined)}
+              disabled={connectingLocalMysql || (showLocalRootPw && !localRootPw)}
+              className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600 disabled:opacity-50"
+            >
+              {connectingLocalMysql ? "Connecting…" : "Connect Local MySQL"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {showForm && (
         <form onSubmit={save} className="border border-dark-600 rounded-lg p-4 space-y-3">
@@ -312,13 +387,15 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
             ) : (
               <div>
                 <label htmlFor="eds-uhost" className="block text-xs font-medium text-dark-100 mb-1">New users connect from</label>
-                <input id="eds-uhost" value={form.user_host} onChange={(e) => set("user_host", e.target.value)} placeholder="%" className={inputCls} />
+                <input id="eds-uhost" disabled={addressLocked} value={form.user_host} onChange={(e) => set("user_host", e.target.value)} placeholder="%" className={inputCls} />
               </div>
             )}
           </div>
           {addressLocked && (
             <p className="text-xs text-dark-300">
-              Databases use this server, so its host and port are locked. Register a new address as a separate server.
+              {editing?.is_local_mysql
+                ? "This server is managed as Local MySQL, so its host, port and login host are locked. Reconnect Local MySQL if the host port changed, or register a separate external server."
+                : "Databases use this server, so its host, port and login host are locked. Register a new address as a separate server."}
             </p>
           )}
           <p className="text-xs text-dark-300">

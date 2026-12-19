@@ -368,10 +368,10 @@ pub async fn create(
     .await?;
 
     let runtime = body.runtime.as_deref().unwrap_or("static");
-    if !["static", "php", "proxy", "node", "python"].contains(&runtime) {
+    if !["static", "php", "proxy", "node", "python", "rust"].contains(&runtime) {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "Runtime must be static, php, proxy, node, or python",
+            "Runtime must be static, php, proxy, node, python, or rust",
         ));
     }
 
@@ -408,11 +408,11 @@ pub async fn create(
         }
     }
 
-    // Node/Python require app_command
-    if (runtime == "node" || runtime == "python") && body.app_command.as_ref().map_or(true, |c| c.trim().is_empty()) {
+    // Node/Python/Rust require app_command
+    if is_managed_app_runtime(runtime) && body.app_command.as_ref().is_none_or(|c| c.trim().is_empty()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "app_command is required for node/python runtime",
+            "app_command is required for node, python, and rust runtimes",
         ));
     }
 
@@ -454,8 +454,8 @@ pub async fn create(
     let mut tx = state.db.begin().await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Transaction start failed: {e}")))?;
 
-    // Auto-allocate port for node/python runtimes
-    let effective_proxy_port = if (runtime == "node" || runtime == "python") && body.proxy_port.is_none() {
+    // Auto-allocate port for node/python/rust runtimes
+    let effective_proxy_port = if is_managed_app_runtime(runtime) && body.proxy_port.is_none() {
         first_free_app_port(&mut tx, server_id).await?
     } else {
         body.proxy_port
@@ -1688,7 +1688,7 @@ pub async fn switch_runtime(
 /// What a node or python site may be started with. The agent checks again before
 /// it writes the unit; its refusal reaches the operator as a bare reference, so
 /// this is the one that explains.
-fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
+pub(super) fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
     if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "app_command must not contain newlines or null bytes"));
     }
@@ -1719,6 +1719,41 @@ fn validate_app_command(runtime: &str, cmd: &str) -> Result<(), ApiError> {
         if !valid {
             return Err(err(StatusCode::BAD_REQUEST,
                 "app_command for python must start with python/gunicorn/uvicorn/flask/django or be a bare filename"));
+        }
+    } else if runtime == "rust" {
+        validate_rust_app_command(cmd)?;
+    }
+    Ok(())
+}
+
+fn is_managed_app_runtime(runtime: &str) -> bool {
+    matches!(runtime, "node" | "python" | "rust")
+}
+
+/// Validate a Rust `app_command` mirrors the agent's `rust_binary_relpath` rule:
+/// the executable must be a relative path inside the site directory (e.g. `./app serve`).
+fn validate_rust_app_command(cmd: &str) -> Result<(), ApiError> {
+    let trimmed = cmd.trim();
+    let raw_bin = trimmed.split_whitespace().next().unwrap_or("");
+    if raw_bin.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command is required for rust runtime"));
+    }
+    if raw_bin.starts_with('-') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must start with a binary path, not a flag"));
+    }
+    if raw_bin.starts_with('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must be a site-local relative binary path (e.g. ./app serve)"));
+    }
+    let rel = raw_bin.strip_prefix("./").unwrap_or(raw_bin);
+    if rel.is_empty() || rel.ends_with('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "app_command for rust must name an executable file inside the site directory"));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(err(StatusCode::BAD_REQUEST, "app_command for rust contains an invalid path segment"));
+        }
+        if !seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Err(err(StatusCode::BAD_REQUEST, "app_command binary path contains disallowed characters"));
         }
     }
     Ok(())
@@ -1791,6 +1826,10 @@ pub struct UpdateAppRequest {
     pub app_command: String,
     /// Keeps the site's port when absent; a site that has none is given one.
     pub proxy_port: Option<i32>,
+    /// Optional MemoryMax limit in MB (64..=16384); keeps existing value when absent.
+    pub app_memory_mb: Option<i32>,
+    /// Optional CPUQuota percentage (10..=800); keeps existing value when absent.
+    pub app_cpu_quota: Option<i32>,
 }
 
 /// PUT /api/sites/{id}/app — set a node or python site's start command and port.
@@ -1811,8 +1850,8 @@ pub async fn update_app(
         .map_err(|e| internal_error("update app", e))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
 
-    if site.runtime != "node" && site.runtime != "python" {
-        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
     }
     // Writing the unit starts the app, which a disabled site must not do.
     if !site.enabled {
@@ -1830,6 +1869,15 @@ pub async fn update_app(
         return Err(err(StatusCode::BAD_REQUEST, "app_command is required"));
     }
     validate_app_command(&site.runtime, &command)?;
+
+    let app_memory_mb = body.app_memory_mb.unwrap_or(site.app_memory_mb);
+    if !(64..=16_384).contains(&app_memory_mb) {
+        return Err(err(StatusCode::BAD_REQUEST, "App memory limit must be between 64 and 16384 MB"));
+    }
+    let app_cpu_quota = body.app_cpu_quota.unwrap_or(site.app_cpu_quota);
+    if !(10..=800).contains(&app_cpu_quota) {
+        return Err(err(StatusCode::BAD_REQUEST, "App CPU quota must be between 10 and 800%"));
+    }
 
     // Only a port the caller is changing is judged: the one the site already has
     // was accepted when it was set.
@@ -1859,14 +1907,22 @@ pub async fn update_app(
     // Written before the agent is asked, so that the port index refuses a port
     // another site has while nothing on disk has moved yet. Committed only if the
     // agent succeeds.
+    // Compare against the locked row, not the earlier read. A concurrent admin
+    // reduction must not be undone by an owner's stale command/limits form.
     let updated: Site = sqlx::query_as(
-        "UPDATE sites SET app_command = $1, proxy_port = $2, status = 'active', updated_at = NOW() \
-         WHERE id = $3 RETURNING *",
+        "UPDATE sites SET app_command = $1, proxy_port = $2, app_memory_mb = $3, app_cpu_quota = $4, \
+         status = 'active', updated_at = NOW() WHERE id = $5 AND (\
+             (user_id = $6 AND app_cpu_quota >= $4) OR \
+             EXISTS (SELECT 1 FROM users WHERE id = $6 AND role = 'admin')\
+         ) RETURNING *",
     )
     .bind(&command)
     .bind(port)
+    .bind(app_memory_mb)
+    .bind(app_cpu_quota)
     .bind(id)
-    .fetch_one(&mut *tx)
+    .bind(claims.sub)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         if e.to_string().contains("idx_sites_proxy_port_server") {
@@ -1874,7 +1930,8 @@ pub async fn update_app(
         } else {
             internal_error("update app", e)
         }
-    })?;
+    })?
+    .ok_or_else(|| err(StatusCode::FORBIDDEN, "Only administrators can increase the app CPU limit"))?;
 
     let mut agent_body = build_nginx_body(&updated);
     agent_body["app_command"] = serde_json::json!(command);
@@ -1947,8 +2004,8 @@ pub async fn app_status(
         .map_err(|e| internal_error("app status", e))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
 
-    if site.runtime != "node" && site.runtime != "python" {
-        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js and Python sites run an app"));
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
     }
     let (Some(_), Some(port)) = (site.app_command.as_ref(), site.proxy_port) else {
         return Ok(Json(serde_json::json!({ "state": "unconfigured", "log": [] })));
@@ -1962,6 +2019,52 @@ pub async fn app_status(
         Err(AgentError::Status(404, _)) => Ok(Json(serde_json::json!({ "state": "unknown", "log": [] }))),
         Err(e) => Err(agent_error("App status", e)),
     }
+}
+
+/// POST /api/sites/{id}/app/restart — restart a managed Node.js, Python, or Rust app service.
+pub async fn restart_app(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let site: Site = sqlx::query_as(SITE_FOR_CALLER_ALL.as_str())
+        .bind(id)
+        .bind(claims.sub)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("restart app", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    if !is_managed_app_runtime(&site.runtime) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only Node.js, Python, and Rust sites run an app"));
+    }
+    if !site.enabled {
+        return Err(err(StatusCode::BAD_REQUEST, "Enable the site before restarting its app"));
+    }
+    if crate::services::security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+    let result = agent
+        .post(&format!("/nginx/sites/{}/app/restart", site.domain), None)
+        .await
+        .map_err(|e| agent_error("App restart", e))?;
+
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "site.app_restart",
+        Some("site"),
+        Some(&site.domain),
+        None,
+        None,
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(result))
 }
 
 /// GET /api/php/versions — List available PHP versions (proxy to agent).
@@ -2482,12 +2585,32 @@ pub async fn remove(
     )
     .await;
 
-    // Delete from DB (CASCADE removes databases, backups, crons, etc.)
-    sqlx::query("DELETE FROM sites WHERE id = $1")
+    // Delete child database rows and the site atomically in one transaction so
+    // concurrent site/database deletes cannot double-decrement reseller quotas.
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal_error("remove sites begin tx", e))?;
+    let _ = sqlx::query("SELECT 1 FROM sites WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .execute(&state.db)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| internal_error("remove sites lock", e))?;
+    let deleted_dbs = sqlx::query("DELETE FROM databases WHERE site_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal_error("remove site databases", e))?
+        .rows_affected() as i32;
+    let site_del = sqlx::query("DELETE FROM sites WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| internal_error("remove sites", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("remove sites commit tx", e))?;
 
     // Take each database's dumps with it, now that the cascade has removed the
     // rows that would otherwise answer the "is this name still in use" question
@@ -2504,11 +2627,21 @@ pub async fn remove(
         ).await;
     }
 
-    // Decrement reseller site counter
-    let _ = sqlx::query(
-        "UPDATE reseller_profiles SET used_sites = GREATEST(used_sites - 1, 0), updated_at = NOW() \
-         WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
-    ).bind(claims.sub).execute(&state.db).await;
+    // Decrement reseller site and actually-deleted database counters once against
+    // the site's owner (not `claims.sub`, which may be an admin deleting a tenant's site).
+    if site_del.rows_affected() > 0 {
+        let _ = sqlx::query(
+            "UPDATE reseller_profiles \
+             SET used_sites = GREATEST(used_sites - 1, 0), \
+                 used_databases = GREATEST(used_databases - $2, 0), \
+                 updated_at = NOW() \
+             WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
+        )
+        .bind(site.user_id)
+        .bind(deleted_dbs)
+        .execute(&state.db)
+        .await;
+    }
 
     tracing::info!("Site deleted: {}", site.domain);
     let ip = crate::routes::client_ip(&headers);
@@ -2649,14 +2782,23 @@ pub async fn list_redirects(
 
 #[derive(serde::Deserialize)]
 pub struct AddRedirectBody {
+    #[serde(default)]
     pub source: String,
     pub target: String,
     #[serde(default = "default_301")]
     pub redirect_type: String,
+    #[serde(default = "default_redirect_match_type")]
+    pub match_type: String,
+    #[serde(default)]
+    pub preserve_path: bool,
 }
 
 fn default_301() -> String {
     "301".to_string()
+}
+
+fn default_redirect_match_type() -> String {
+    "exact".to_string()
 }
 
 /// POST /api/sites/{id}/redirects — Add a redirect.
@@ -2666,16 +2808,31 @@ pub async fn add_redirect(
     Path(id): Path<Uuid>,
     Json(body): Json<AddRedirectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let match_type = body.match_type.trim().to_ascii_lowercase();
+    if !matches!(match_type.as_str(), "exact" | "prefix" | "domain") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect match_type: must be exact, prefix, or domain",
+        ));
+    }
+    let source = if match_type == "domain" {
+        "/".to_string()
+    } else {
+        body.source.trim().to_string()
+    };
     // Validate source: must start with / and contain no shell metacharacters
-    if !body.source.starts_with('/') || body.source.contains(|c: char| matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '\n' | '\r' | '\0')) {
+    if !source.starts_with('/') || source.contains(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '{' | '}' | '\n' | '\r' | '\0')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect source: must start with / and contain no shell metacharacters"));
     }
     // Validate target: must be a valid URL (http/https) or a valid path (starts with /)
     if !(body.target.starts_with("http://") || body.target.starts_with("https://") || body.target.starts_with('/')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect target: must be a URL (http/https) or path (starts with /)"));
     }
-    if body.target.contains(|c: char| matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '\n' | '\r' | '\0')) {
+    if body.target.contains(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\' | '{' | '}' | '\n' | '\r' | '\0')) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid redirect target: contains shell metacharacters"));
+    }
+    if body.preserve_path && body.target.trim_end_matches('/').is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "preserve_path requires a full target URL or non-root path prefix"));
     }
 
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
@@ -2684,9 +2841,11 @@ pub async fn add_redirect(
             "/nginx/redirects/add",
             Some(serde_json::json!({
                 "domain": domain,
-                "source": body.source,
+                "source": source,
                 "target": body.target,
                 "redirect_type": body.redirect_type,
+                "match_type": match_type,
+                "preserve_path": body.preserve_path,
             })),
         )
         .await
@@ -4625,7 +4784,7 @@ pub async fn optimize_images(
 /// Choosing one enables loopback SSRF (`proxy_pass http://127.0.0.1:<port>`)
 /// into internal services AND lets the auto-firewall `ufw deny <port>/tcp`
 /// clobber a global allow rule (e.g. deny 443 → box-wide HTTPS outage).
-fn is_safe_proxy_port(port: i32) -> bool {
+pub(crate) fn is_safe_proxy_port(port: i32) -> bool {
     const RESERVED: [i32; 20] = [
         22, 25, 53, 80, 110, 143, 443, 465, 587, 993, 995, 3306, 5432, 6379,
         27017, 11211, 3080, 8443, 9443, 2019,
@@ -4672,6 +4831,9 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
         "php_max_workers": site.php_max_workers,
         "csp_policy": site.csp_policy,
         "permissions_policy": site.permissions_policy,
+        "x_frame_options": site.x_frame_options,
+        "app_memory_mb": site.app_memory_mb,
+        "app_cpu_quota": site.app_cpu_quota,
         "bot_protection": site.bot_protection,
     });
     if let Some(ref preset) = site.php_preset {
@@ -4693,7 +4855,7 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
             body["ssl_key"] = serde_json::json!(key);
         }
     }
-    if site.runtime == "proxy" || site.runtime == "node" || site.runtime == "python" {
+    if site.runtime == "proxy" || is_managed_app_runtime(&site.runtime) {
         body["proxy_port"] = serde_json::json!(site.proxy_port);
     }
     if site.sftp_enabled
@@ -4730,8 +4892,32 @@ pub async fn update_security_headers(
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    let csp = body.get("csp_policy").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let perms = body.get("permissions_policy").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let csp = match body.get("csp_policy") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        None => site.csp_policy.clone(),
+    };
+    let perms = match body.get("permissions_policy") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        None => site.permissions_policy.clone(),
+    };
+    let x_frame_options = match body.get("x_frame_options").and_then(|v| v.as_str()) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("SAMEORIGIN") {
+                "SAMEORIGIN".to_string()
+            } else if trimmed.eq_ignore_ascii_case("DENY") {
+                "DENY".to_string()
+            } else if trimmed.eq_ignore_ascii_case("off") {
+                "off".to_string()
+            } else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "x_frame_options must be SAMEORIGIN, DENY, or off",
+                ));
+            }
+        }
+        None => site.x_frame_options.clone(),
+    };
 
     // Validate CSP (max 4KB, no nginx directive injection). Both values render
     // verbatim into `add_header ... "<value>" always;`, so a `"` (or `\`/brace)
@@ -4756,18 +4942,22 @@ pub async fn update_security_headers(
     }
 
     // Update DB
-    sqlx::query("UPDATE sites SET csp_policy = $1, permissions_policy = $2, updated_at = NOW() WHERE id = $3")
-        .bind(&csp)
-        .bind(&perms)
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| internal_error("security headers", e))?;
+    sqlx::query(
+        "UPDATE sites SET csp_policy = $1, permissions_policy = $2, x_frame_options = $3, updated_at = NOW() WHERE id = $4",
+    )
+    .bind(&csp)
+    .bind(&perms)
+    .bind(&x_frame_options)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| internal_error("security headers", e))?;
 
     // Rebuild nginx with updated headers
     let mut updated_site = site.clone();
     updated_site.csp_policy = csp.clone();
     updated_site.permissions_policy = perms.clone();
+    updated_site.x_frame_options = x_frame_options.clone();
     let agent_body = build_nginx_body(&updated_site);
 
     agent.put(
@@ -4786,6 +4976,7 @@ pub async fn update_security_headers(
         "ok": true,
         "csp_policy": csp,
         "permissions_policy": perms,
+        "x_frame_options": x_frame_options,
     })))
 }
 
@@ -5116,5 +5307,18 @@ mod deny_rule_tests {
             { "number": 4, "to": "5000/tcp", "action": "DENY IN", "from": "10.0.0.1" },
         ]});
         assert_eq!(deny_rule_numbers(&status, 5000), vec![4, 2]);
+    }
+
+    #[test]
+    fn rust_app_command_accepts_site_local_binaries_and_rejects_escapes() {
+        assert!(super::validate_app_command("rust", "./sampleapp serve").is_ok());
+        assert!(super::validate_app_command("rust", "sampleapp serve --host 127.0.0.1").is_ok());
+        assert!(super::validate_app_command("rust", "target/release/app").is_ok());
+        assert!(super::validate_app_command("rust", "/bin/sh -c id").is_err());
+        assert!(super::validate_app_command("rust", "../outside/bin").is_err());
+        assert!(super::validate_app_command("rust", "././app serve").is_err());
+        assert!(super::validate_app_command("rust", "--flag").is_err());
+        assert!(super::validate_app_command("rust", "./app; id").is_err());
+        assert!(super::validate_app_command("rust", "").is_err());
     }
 }

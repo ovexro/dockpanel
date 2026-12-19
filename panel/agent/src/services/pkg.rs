@@ -145,6 +145,9 @@ fn rpm_name(debian: &str) -> &str {
         "pdns-backend-pgsql" => "pdns-backend-postgresql",
         "pdns-backend-sqlite3" => "pdns-backend-sqlite",
         "redis-server" => "redis",
+        // RHEL-family ships the MySQL CLI tools in `mysql` (while `mysql-server`
+        // is identical on both families).
+        "mysql-client" => "mysql",
         // Debian splits Dovecot per protocol; the RHEL family ships one package.
         "dovecot-imapd" | "dovecot-pop3d" | "dovecot-lmtpd" => "dovecot",
         // Debian's periodic-upgrade package; dnf's equivalent timer service.
@@ -585,6 +588,92 @@ pub async fn redis_server_installed() -> bool {
         || is_installed("redis-server").await
 }
 
+/// Parse `mysqld --version` output into `(version, is_mariadb)`.
+///
+/// Both MySQL and MariaDB can provide a `mysqld` binary (MariaDB ships a
+/// compatibility symlink to `mariadbd`), so version detection must distinguish
+/// genuine MySQL from MariaDB rather than trusting the binary name alone.
+pub(crate) fn parse_mysqld_version(stdout: &str) -> Option<(String, bool)> {
+    let is_mariadb = stdout.to_ascii_lowercase().contains("mariadb");
+    let mut tokens = stdout.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "Ver" {
+            let raw = tokens.next()?;
+            let ver = raw.split('-').next().unwrap_or(raw).trim_end_matches(',');
+            if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) && ver.contains('.') {
+                return Some((ver.to_string(), is_mariadb));
+            }
+        }
+    }
+    None
+}
+
+/// Detect an installed `mysqld` binary's version and whether it is MariaDB.
+pub async fn detect_mysqld_version() -> Option<(String, bool)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        safe_command("mysqld")
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_mysqld_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// True when a native MariaDB server is installed on this host.
+pub async fn mariadb_server_installed() -> bool {
+    which("mariadbd").await
+        || is_installed("mariadb-server").await
+        || detect_mysqld_version()
+            .await
+            .is_some_and(|(_, is_mariadb)| is_mariadb)
+}
+
+/// True when a native MySQL server (not MariaDB) is installed on this host.
+pub async fn mysql_server_installed() -> bool {
+    if mariadb_server_installed().await {
+        return false;
+    }
+    detect_mysqld_version()
+        .await
+        .is_some_and(|(_, is_mariadb)| !is_mariadb)
+        || is_installed("mysql-server").await
+        || is_installed("mysql-community-server").await
+}
+
+/// Systemd unit name for a native MySQL server on this host (`mysql` on
+/// Debian/Ubuntu, `mysqld` on RHEL-family or Oracle's RPM/DEB packages).
+pub async fn mysql_service_unit() -> String {
+    if manager().await == PkgMgr::Rpm {
+        return "mysqld".to_string();
+    }
+    // Debian/Ubuntu stock `mysql-server` ships `mysql.service`, while Oracle's
+    // `mysql-community-server` can ship `mysqld.service`. Prefer `mysql` when
+    // present, falling back to `mysqld` if only that unit exists.
+    let has_mysql = run_ok("systemctl", &["list-unit-files", "mysql.service"], |out| {
+        out.contains("mysql.service")
+    })
+    .await;
+    if has_mysql {
+        return "mysql".to_string();
+    }
+    let has_mysqld = run_ok("systemctl", &["list-unit-files", "mysqld.service"], |out| {
+        out.contains("mysqld.service")
+    })
+    .await;
+    if has_mysqld {
+        "mysqld".to_string()
+    } else {
+        "mysql".to_string()
+    }
+}
+
 /// Parse the newest `major.minor` version from newline-separated RPM version
 /// strings (as printed by `dnf -q repoquery --qf "%{version}\n" php-fpm`).
 fn parse_major_minor_versions(stdout: &str) -> Option<String> {
@@ -695,6 +784,7 @@ fn rpm_service_name_for(debian_unit: &str, use_valkey: bool) -> &str {
 fn rpm_service_name(debian_unit: &str) -> &str {
     match debian_unit {
         "redis-server" => "redis",
+        "mysql" => "mysqld",
         // NOTE: `pdns-server` is deliberately absent. It is a PACKAGE name, and
         // Debian's unit for that package is already `pdns` — the same as the
         // RHEL family's. Adding it here would invite a caller to pass a package
@@ -953,9 +1043,17 @@ pub async fn remove(packages: &[&str]) -> Result<(), String> {
     transact(Action::Remove, packages).await
 }
 
+/// Remove `packages` without purging config/data directories (uses `apt-get remove`
+/// rather than `apt-get purge` on Debian/Ubuntu, so services like MySQL keep
+/// `/var/lib/mysql` intact on disk).
+pub async fn remove_keep_data(packages: &[&str]) -> Result<(), String> {
+    transact(Action::RemoveKeepData, packages).await
+}
+
 enum Action {
     Install,
     Remove,
+    RemoveKeepData,
 }
 
 async fn transact(action: Action, packages: &[&str]) -> Result<(), String> {
@@ -1020,7 +1118,11 @@ async fn transact(action: Action, packages: &[&str]) -> Result<(), String> {
             args.push("purge".into());
             args.push("-y".into());
         }
-        (Action::Remove, false) => {
+        (Action::RemoveKeepData, true) => {
+            args.push("remove".into());
+            args.push("-y".into());
+        }
+        (Action::Remove | Action::RemoveKeepData, false) => {
             args.push("remove".into());
             args.push("-y".into());
         }
@@ -1046,9 +1148,9 @@ async fn transact(action: Action, packages: &[&str]) -> Result<(), String> {
         return Err(detail.chars().take(400).collect::<String>());
     }
 
-    // apt leaves orphans behind after a purge; dnf's `remove` already takes
+    // apt leaves orphans behind after a remove/purge; dnf's `remove` already takes
     // unused dependencies with it, so autoremove has no counterpart to call.
-    if matches!(action, Action::Remove) && inst.is_apt() {
+    if matches!(action, Action::Remove | Action::RemoveKeepData) && inst.is_apt() {
         let _ = safe_command_unsandboxed("apt-get", &[])
             .args(["autoremove", "-y"])
             .output_with_timeout(INSTALL_TIMEOUT)
@@ -1921,5 +2023,36 @@ enabled=1
         );
         assert_eq!(parse_major_minor_versions(""), None);
         assert_eq!(parse_major_minor_versions("Error: no match\n"), None);
+    }
+
+    #[test]
+    fn maps_mysql_service_unit_on_rpm() {
+        assert_eq!(rpm_service_name("mysql"), "mysqld");
+        assert_eq!(rpm_name("mysql-client"), "mysql");
+        assert_eq!(rpm_name("mysql-server"), "mysql-server");
+    }
+
+    #[test]
+    fn parses_mysqld_versions_and_distinguishes_mariadb() {
+        assert_eq!(
+            parse_mysqld_version(
+                "mysqld  Ver 8.4.8-0ubuntu0.26.04.1 for Linux on x86_64 ((Ubuntu))"
+            ),
+            Some(("8.4.8".to_string(), false))
+        );
+        assert_eq!(
+            parse_mysqld_version(
+                "/usr/sbin/mysqld  Ver 8.4.4 for Linux on x86_64 (MySQL Community Server - GPL)"
+            ),
+            Some(("8.4.4".to_string(), false))
+        );
+        assert_eq!(
+            parse_mysqld_version(
+                "mysqld  Ver 11.4.4-MariaDB-0ubuntu0.24.04.1 for debian-linux-gnu on x86_64"
+            ),
+            Some(("11.4.4".to_string(), true))
+        );
+        assert_eq!(parse_mysqld_version(""), None);
+        assert_eq!(parse_mysqld_version("mysqld: command not found"), None);
     }
 }

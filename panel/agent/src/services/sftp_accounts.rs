@@ -570,10 +570,12 @@ async fn provision_tree(
         return Err(format!("Failed to write owner marker for uid {uid}: {e}"));
     }
 
-    // 6.5. A running node/python app is a systemd unit with its own `User=`:
-    // left on the web user it could no longer read the tree handed over above.
+    // 6.5. A running node/python/rust app and its workers are systemd units with their own `User=`:
+    // left on the web user they could no longer read the tree handed over above.
     crate::services::app_process::set_run_user(domain, username, groupname)
         .map_err(|e| format!("could not move the app service to {username}: {e}"))?;
+    crate::services::site_workers::set_run_user(domain, username, groupname)
+        .map_err(|e| format!("could not move worker services to {username}: {e}"))?;
 
     ensure_sshd_dropin().await?;
 
@@ -691,12 +693,15 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         }
     }
 
-    // 2.5. The app service back to the web user BEFORE the account goes: the
-    // unit has `Restart=always`, so one still naming a deleted user crash-loops.
+    // 2.5. The app service and workers back to the web user BEFORE the account goes: the
+    // units have `Restart=always`, so any still naming a deleted user crash-loop.
     {
         let (u, g) = crate::services::host_env::php_site_owner();
         if let Err(e) = crate::services::app_process::set_run_user(domain, u, g) {
             tracing::warn!("Could not move the app service of {domain} back to {u}: {e}");
+        }
+        if let Err(e) = crate::services::site_workers::set_run_user(domain, u, g) {
+            tracing::warn!("Could not move worker services of {domain} back to {u}: {e}");
         }
     }
 

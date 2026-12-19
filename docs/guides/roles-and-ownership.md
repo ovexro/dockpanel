@@ -225,14 +225,27 @@ returned (v2.82.0):
   failure reports — a failed backup or cron — still come through; the monitoring
   guide lists which are held and which are not.
 
-Still administrator-only, and correctly so: containers, DNS, CDN, the server
-shell, and everything under the Admin group. Mail is now partly a client's — the
-mailboxes on a domain it owns a site for; the mail domain itself is not.
+Still administrator-only, and correctly so: containers, CDN, the server
+shell, PowerDNS AXFR/NOTIFY replication, and everything under the Admin group.
+Mail is partly a client's — the mailboxes on a domain it owns a site for; the
+mail domain itself is not.
 
-DNS zones are administrator-only and also owner-scoped: an administrator sees
-and manages only the zones they added themselves, because a zone carries that
-administrator's stored Cloudflare credential. A second administrator does not
-see them, and asking for one by id answers "DNS zone not found".
+DNS zones are owner-scoped for every account (`admin`, `reseller`, `user`, and
+`client`): each account sees and manages only the zones it owns — across both
+Cloudflare and PowerDNS — including records, DNSSEC, propagation checks,
+health checks, changelog, and Cloudflare zone settings/cache. A `user` or
+`reseller` may create new Cloudflare or PowerDNS zones; a `client` manages
+zones transferred to it by an administrator and cannot introduce new ones.
+Because a Cloudflare zone carries its owner's stored API credential, another
+account — including a second administrator — never sees it, and asking for one
+by id answers "DNS zone not found". Administrators can view non-admin zone
+ownership and transfer their own or non-admin zones to another account.
+
+Native host MySQL (`Local MySQL`) is also available in **Create Database** for
+any site owner on a server where an administrator has installed or connected
+it, creating a database and database-scoped user (`provisioned` mode only).
+Linking arbitrary existing databases and managing external database servers
+remain administrator-only.
 
 ## Every account owns its own security (v2.83.0)
 

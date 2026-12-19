@@ -226,7 +226,7 @@ Checked by `dns.points_here`.
 
 **Runtime**
 
-Static serves files as they are. PHP runs them through PHP-FPM. Node and Python get a managed systemd process with nginx in front. Reverse Proxy is the one to pick when something else already listens on a port — a Docker app, or a service you run yourself — and DockPanel then owns only the front end and the certificate.
+Static serves files as they are. PHP runs them through PHP-FPM. Node, Python, and Rust get a managed systemd process with nginx in front. Reverse Proxy is the one to pick when something else already listens on a port — a Docker app, or a service you run yourself — and DockPanel then owns only the front end and the certificate.
 
 **Admin Password** — Leave blank and DockPanel generates one, then stores it in this site's Secrets vault — it is not shown again anywhere else.
 

@@ -49,6 +49,8 @@ async fn check_services() -> Json<Vec<ServiceStatus>> {
 async fn check_systemd_service(name: &str) -> ServiceStatus {
     let unit = if name == "redis-server" {
         crate::services::pkg::service_name(name).await
+    } else if name == "mysql" {
+        crate::services::pkg::mysql_service_unit().await
     } else {
         name.to_string()
     };

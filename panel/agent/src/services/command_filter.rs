@@ -360,6 +360,16 @@ pub fn is_safe_exec_start(command: &str, runtime: &str) -> Result<(), String> {
         }
     }
 
+    // Reject parent traversal before per-runtime checks
+    if command.contains("..") {
+        return Err("Command must not contain '..'".into());
+    }
+
+    if runtime == "rust" {
+        rust_binary_relpath(command)?;
+        return Ok(());
+    }
+
     // Whitelist allowed command prefixes per runtime
     let allowed_prefixes: &[&str] = match runtime {
         "node" => &[
@@ -387,12 +397,121 @@ pub fn is_safe_exec_start(command: &str, runtime: &str) -> Result<(), String> {
         }
     }
 
-    // Reject absolute paths that escape the working directory
-    if command.contains("..") {
-        return Err("Command must not contain '..'".into());
+    Ok(())
+}
+
+/// Extract and validate the site-local binary relative path from a Rust `app_command`.
+///
+/// A Rust site runs a compiled executable inside its own working directory
+/// (e.g. `./my-app serve`, `my-app serve`, `target/release/app`).
+/// Leading `/` and host binaries are rejected so a tenant cannot point `ExecStart`
+/// at system tools like `/bin/sh`.
+pub fn rust_binary_relpath(command: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    let program = trimmed
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "Command cannot be empty".to_string())?;
+
+    if program.starts_with('/') {
+        return Err("Command for rust runtime must use a site-local binary path (e.g. ./app serve), not an absolute path".into());
+    }
+    if program.starts_with('-') {
+        return Err("Command for rust runtime must start with a binary name, not a flag".into());
+    }
+    if !program
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err("Binary path for rust runtime contains invalid characters".into());
     }
 
-    Ok(())
+    let rel = program.strip_prefix("./").unwrap_or(program);
+    if rel.is_empty() {
+        return Err("Command for rust runtime must name a binary file".into());
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("Binary path for rust runtime contains an invalid path segment".into());
+        }
+    }
+    Ok(rel.to_string())
+}
+
+/// Validate a command intended for a managed per-site background worker unit.
+///
+/// Mirrors [`is_safe_exec_start`] for `rust`, `node`, and `python`, and also
+/// supports Python queue runners (`celery`, `rq`, `dramatiq`, `huey_consumer`)
+/// and `php` workers (`php artisan queue:work`, `php8.4 artisan horizon`, etc.).
+pub fn is_safe_worker_command(command: &str, runtime: &str) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("Worker command cannot be empty".into());
+    }
+    if command.len() > 1024 {
+        return Err("Worker command is too long (max 1024 characters)".into());
+    }
+    if command.contains('\n') || command.contains('\r') {
+        return Err("Worker command must not contain newlines".into());
+    }
+    if command.contains('\0') {
+        return Err("Worker command must not contain null bytes".into());
+    }
+    let forbidden_chars = ['`', '$', '|', ';', '&', '<', '>', '\\', '!', '{', '}', '%'];
+    for ch in &forbidden_chars {
+        if command.contains(*ch) {
+            return Err(format!("Worker command must not contain '{ch}'"));
+        }
+    }
+    if command.contains("..") {
+        return Err("Worker command must not contain '..'".into());
+    }
+
+    match runtime {
+        "rust" => {
+            rust_binary_relpath(command)?;
+            Ok(())
+        }
+        "node" => {
+            let lower = command.to_lowercase();
+            let allowed = ["node ", "npm ", "npx ", "yarn ", "pnpm ", "node\t", "npm\t", "npx\t", "yarn\t", "pnpm\t"];
+            let has_prefix = allowed.iter().any(|p| lower.starts_with(p));
+            let is_bare_filename = !command.contains(' ') && !command.contains('/') && !command.starts_with('-');
+            if !has_prefix && !is_bare_filename {
+                return Err("Worker command for node must start with node/npm/npx/yarn/pnpm or be a bare filename".into());
+            }
+            Ok(())
+        }
+        "python" => {
+            let lower = command.to_lowercase();
+            let allowed = [
+                "python ", "python3 ", "celery ", "rq ", "dramatiq ", "huey_consumer ",
+                "gunicorn ", "uvicorn ", "flask ", "django",
+                "python\t", "python3\t", "celery\t", "rq\t", "dramatiq\t", "huey_consumer\t",
+                "gunicorn\t", "uvicorn\t", "flask\t",
+            ];
+            let has_prefix = allowed.iter().any(|p| lower.starts_with(p));
+            let is_bare_filename = !command.contains(' ') && !command.contains('/') && !command.starts_with('-');
+            if !has_prefix && !is_bare_filename {
+                return Err("Worker command for python must start with python/python3/celery/rq/dramatiq or be a bare filename".into());
+            }
+            Ok(())
+        }
+        "php" => {
+            let mut parts = command.split_whitespace();
+            let bin = parts.next().unwrap_or("");
+            let has_args = parts.next().is_some();
+            let valid_php_bin = bin == "php"
+                || bin
+                    .strip_prefix("php")
+                    .is_some_and(|ver| !ver.is_empty() && ver.len() <= 5 && ver.chars().all(|c| c.is_ascii_digit() || c == '.'));
+            if !valid_php_bin || !has_args {
+                return Err("Worker command for php must start with php (e.g. php artisan queue:work)".into());
+            }
+            Ok(())
+        }
+        other => Err(format!("Unsupported worker runtime: {other} (must be rust, node, python, or php)")),
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +639,27 @@ mod tests {
         assert!(is_safe_exec_start("npm start%h", "node").is_err());
         assert!(is_safe_exec_start("node %u", "node").is_err());
         assert!(is_safe_exec_start("node server.js %t", "node").is_err());
+
+        // Rust site-local binaries
+        assert!(is_safe_exec_start("./sampleapp serve", "rust").is_ok());
+        assert!(is_safe_exec_start("sampleapp serve", "rust").is_ok());
+        assert!(is_safe_exec_start("./sampleapp reverb:start --host 127.0.0.1", "rust").is_ok());
+        assert!(is_safe_exec_start("target/release/app --workers 2", "rust").is_ok());
+        assert_eq!(rust_binary_relpath("./sampleapp serve").unwrap(), "sampleapp");
+        assert_eq!(rust_binary_relpath("sampleapp").unwrap(), "sampleapp");
+        assert_eq!(rust_binary_relpath("./bin/server --port 5000").unwrap(), "bin/server");
+
+        // Rust rejections: absolute host paths, traversal, flags, empty/dot segments, shell chars
+        assert!(is_safe_exec_start("/bin/sh -c id", "rust").is_err());
+        assert!(is_safe_exec_start("/usr/bin/env bash", "rust").is_err());
+        assert!(is_safe_exec_start("../other/app serve", "rust").is_err());
+        assert!(is_safe_exec_start("./", "rust").is_err());
+        assert!(is_safe_exec_start(".", "rust").is_err());
+        assert!(is_safe_exec_start("./.", "rust").is_err());
+        assert!(is_safe_exec_start("bin//app", "rust").is_err());
+        assert!(is_safe_exec_start("--help", "rust").is_err());
+        assert!(is_safe_exec_start("./app; rm -rf /", "rust").is_err());
+        assert!(is_safe_exec_start("./app %h", "rust").is_err());
     }
 
     #[test]
@@ -540,5 +680,25 @@ mod tests {
         // Legitimate hook commands must still pass.
         assert!(is_safe_hook_command("npm run build"));
         assert!(is_safe_hook_command("composer install --no-dev"));
+    }
+
+    #[test]
+    fn test_safe_worker_command() {
+        assert!(is_safe_worker_command("./sampleapp queue:work database --queue=default,webpush --sleep=3", "rust").is_ok());
+        assert!(is_safe_worker_command("./sampleapp schedule:work", "rust").is_ok());
+        assert!(is_safe_worker_command("./sampleapp reverb:start", "rust").is_ok());
+        assert!(is_safe_worker_command("node ops/peerjs/server.cjs", "node").is_ok());
+        assert!(is_safe_worker_command("worker.js", "node").is_ok());
+        assert!(is_safe_worker_command("php artisan queue:work --sleep=3 --tries=3", "php").is_ok());
+        assert!(is_safe_worker_command("php8.4 artisan horizon", "php").is_ok());
+        assert!(is_safe_worker_command("celery -A app worker -l info", "python").is_ok());
+
+        assert!(is_safe_worker_command("/bin/sh -c id", "rust").is_err());
+        assert!(is_safe_worker_command("./app; whoami", "rust").is_err());
+        assert!(is_safe_worker_command("./app %h", "rust").is_err());
+        assert!(is_safe_worker_command("../app queue:work", "rust").is_err());
+        assert!(is_safe_worker_command("php", "php").is_err());
+        assert!(is_safe_worker_command("bash -c id", "php").is_err());
+        assert!(is_safe_worker_command("node a.js", "static").is_err());
     }
 }

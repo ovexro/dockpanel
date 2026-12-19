@@ -5,6 +5,14 @@ use crate::services::files::PinnedDir;
 
 const WEBROOT: &str = "/var/www";
 const DEPLOY_KEYS_DIR: &str = "/etc/dockpanel/deploy-keys";
+const RELEASE_META_FILE: &str = ".dockpanel-release.json";
+
+/// Maximum compressed `.tar.gz` release bundle accepted by `/deploy/upload` (256 MiB).
+pub const MAX_RELEASE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total uncompressed size accepted inside a release archive (2 GiB).
+pub const MAX_RELEASE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum number of entries accepted inside a release archive.
+pub const MAX_RELEASE_EXTRACTED_FILES: usize = 50_000;
 
 pub struct DeployResult {
     pub success: bool,
@@ -567,6 +575,34 @@ fn shared_is_dir(shared: &str) -> bool {
     shared.ends_with('/') || !shared.contains('.')
 }
 
+/// Ensure `/var/www/{domain}/.env` exists (0600, owned by the site user) and
+/// symlink `release/.env` to it so DockPanel's Env Editor, systemd `env_exec`,
+/// and in-release `.env` reads all share one canonical file.
+fn link_site_root_env(domain: &str, site_dir: &str, release: &PinnedDir) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_file = format!("{site_dir}/.env");
+    if !Path::new(&env_file).exists() {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&env_file);
+        let _ = std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600));
+        if let Some(u) = crate::services::site_user::of(domain) {
+            let (uid, gid) = u.ids();
+            let _ = std::os::unix::fs::chown(&env_file, Some(uid), Some(gid));
+        }
+    }
+    if let Ok((dir, leaf)) = release.parent_of(".env", true) {
+        let _ = dir.remove(&leaf);
+        if let Ok(link) = dir.entry(&leaf) {
+            std::os::unix::fs::symlink(&env_file, link)
+                .map_err(|e| format!("Failed to link .env into release: {e}"))?;
+        }
+    }
+    Ok(env_file)
+}
+
 /// Replace each shared path in `release` with a link to its copy under `shared`.
 fn link_shared(
     release: &PinnedDir,
@@ -692,8 +728,150 @@ fn swap_current(site: &PinnedDir, release_dir: &str, release_id: &str) -> Result
         })
 }
 
+/// Generate a unique, lexicographically sortable numeric release ID (<= 20 digits).
+fn next_release_id(releases: &PinnedDir) -> String {
+    let base = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    if !releases.entry(&base).is_ok_and(|p| p.exists()) {
+        return base;
+    }
+    for seq in 1u32..=999 {
+        let candidate = format!("{base}{seq:03}");
+        if !releases.entry(&candidate).is_ok_and(|p| p.exists()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+/// Keep a single storage directory even if the first Rust activation rolls back.
+/// A snapshot would lose writes by the restored flat app on the next attempt.
+fn adopt_flat_storage(site: &PinnedDir, shared: &PinnedDir) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let flat = site.entry("storage")?;
+    let target = shared.entry("storage")?;
+    let link = Path::new("shared/storage");
+    shared.child("storage", false)?;
+    match fs::symlink_metadata(&flat) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return symlink(link, flat),
+        Err(e) => return Err(e),
+        Ok(m) if m.is_symlink() && fs::read_link(&flat)? == link => return Ok(()),
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(std::io::Error::other("unexpected flat storage path")),
+    }
+
+    // Only remove the empty directory created by link_shared. Exchange the
+    // placeholder and live directory in one syscall so flat paths never vanish.
+    fs::remove_dir(&target)?;
+    symlink(link, &target)?;
+    if let Err(e) = renameat_with(CWD, &flat, CWD, &target, RenameFlags::EXCHANGE) {
+        if fs::read_link(&target).is_ok_and(|p| p == link) {
+            let _ = fs::remove_file(&target);
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Carry flat-site data into empty shared directories without following links.
+async fn seed_flat_storage(
+    site: &PinnedDir,
+    shared_root: &PinnedDir,
+    shared_dirs: &[&str],
+) -> Result<(), String> {
+    for shared in shared_dirs {
+        if !shared_is_dir(shared) {
+            continue;
+        }
+        let (Ok((from, name)), Ok((to, to_name))) = (
+            site.parent_of(shared, false),
+            shared_root.parent_of(shared, false),
+        ) else {
+            continue;
+        };
+        let Ok(old) = from.entry(&name) else { continue };
+        if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let (Ok(from_dir), Ok(to_dir)) = (from.child(&name, false), to.child(&to_name, false)) else {
+            continue;
+        };
+        let empty = std::fs::read_dir(to_dir.proc_path()).is_ok_and(|mut d| d.next().is_none());
+        if empty {
+            let src = from_dir.proc_path().join(".");
+            let dst = to_dir.proc_path().join(".");
+            cp_step(&["-a".as_ref(), src.as_os_str(), dst.as_os_str()]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The first native build has no previous release link. Return the managed
+/// processes to the site root without removing the site's existing files.
+fn restore_flat_site(site: &PinnedDir, domain: &str, release_dir: &str, output: &mut String) {
+    use super::app_process::DeployLayout;
+
+    if current_release_target(site).as_deref() != Some(release_dir) {
+        output.push_str("==> Warning: current changed during recovery; left it untouched\n");
+        return;
+    }
+    if let Err(e) = site.entry("current").and_then(std::fs::remove_file) {
+        output.push_str(&format!("==> Warning: could not unlink failed release: {e}\n"));
+    }
+    match super::app_process::restart_app_service_in(domain, DeployLayout::Flat) {
+        Ok(true) => output.push_str("==> Restored flat app service\n"),
+        Ok(false) => output.push_str("==> Warning: flat app service unavailable\n"),
+        Err(e) => output.push_str(&format!("==> Warning: could not restore flat app: {e}\n")),
+    }
+    if let Err(e) = super::site_workers::restart_deploy_workers_in(domain, DeployLayout::Flat) {
+        output.push_str(&format!("==> Warning: could not restore flat workers: {e}\n"));
+    }
+}
+
+/// Read the current target of the site's `current` symlink, if any.
+fn current_release_target(site: &PinnedDir) -> Option<String> {
+    site.entry("current")
+        .ok()
+        .and_then(|p| std::fs::read_link(p).ok())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// Restore `current` to `prev_current` and restart the app/workers after a failed activation.
+fn rollback_failed_activation(
+    site: &PinnedDir,
+    domain: &str,
+    prev_current: Option<&str>,
+    output_buf: &mut String,
+) {
+    let Some(prev) = prev_current else {
+        return;
+    };
+    match swap_current(site, prev, "rollback") {
+        Ok(()) => {
+            output_buf.push_str(&format!("==> Restored previous release {prev}\n"));
+            if let Err(e) = crate::services::app_process::restart_app_service(domain) {
+                output_buf.push_str(&format!("==> Warning: failed to restart previous app service: {e}\n"));
+            }
+            if let Err(e) = crate::services::site_workers::restart_deploy_workers(domain) {
+                output_buf.push_str(&format!("==> Warning: failed to restart previous workers: {e}\n"));
+            }
+        }
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restore previous release {prev}: {e}\n"));
+        }
+    }
+}
+
 /// The oldest release directories beyond the `keep` newest.
+#[allow(dead_code)]
 fn expired_releases(releases: &PinnedDir, keep: u32) -> Vec<String> {
+    expired_releases_excluding(releases, keep, &[])
+}
+
+/// The oldest release directories beyond the `keep` newest, never expiring any ID in `protect`.
+fn expired_releases_excluding(releases: &PinnedDir, keep: u32, protect: &[&str]) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(releases.proc_path()) else {
         return Vec::new();
     };
@@ -705,7 +883,93 @@ fn expired_releases(releases: &PinnedDir, keep: u32) -> Vec<String> {
         .collect();
     names.sort();
     names.truncate(names.len().saturating_sub(keep as usize));
+    names.retain(|n| !protect.iter().any(|p| p == n));
     names
+}
+
+/// Verify a staged binary exists as a regular file inside `staging` and mark it 0755,
+/// keeping its parent `PinnedDir` alive for the full duration of both syscalls.
+fn verify_and_chmod_staged_binary(staging: &Path, rel: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let staging_pin = PinnedDir::open(staging)
+        .map_err(|e| format!("Cannot open staging dir: {e}"))?;
+    let (bin_dir, leaf) = staging_pin.parent_of(rel, false).map_err(|_| {
+        format!("Configured Rust binary '{rel}' was not found in the uploaded archive")
+    })?;
+    let path = bin_dir.entry(&leaf).map_err(|_| {
+        format!("Configured Rust binary '{rel}' was not found in the uploaded archive")
+    })?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("Configured Rust binary '{rel}' is missing from archive: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Configured Rust binary '{rel}' must be a regular file in the archive"));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod 0755 on '{rel}': {e}"))?;
+    drop(bin_dir);
+    drop(staging_pin);
+    Ok(())
+}
+
+/// Atomically write release metadata without following an existing symlink in the release dir.
+fn write_release_metadata_atomic(
+    release: &PinnedDir,
+    commit_label: Option<&str>,
+    release_id: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta_json = serde_json::json!({
+        "commit": commit_label,
+        "source": "upload",
+        "release_id": release_id,
+    });
+    let tmp_name = format!("{RELEASE_META_FILE}.tmp.{}", uuid::Uuid::new_v4());
+    let tmp_path = release
+        .entry(&tmp_name)
+        .map_err(|e| format!("Cannot resolve metadata temp path: {e}"))?;
+    let meta_path = release
+        .entry(RELEASE_META_FILE)
+        .map_err(|e| format!("Cannot resolve metadata path: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create release metadata temp file: {e}"))?;
+    if let Err(e) = file.write_all(meta_json.to_string().as_bytes()).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write release metadata: {e}"));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, &meta_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to atomically replace release metadata: {e}")
+    })
+}
+
+/// Read `commit` from `.dockpanel-release.json` without following symlinks.
+fn read_release_metadata_commit(release_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta_path = release_dir.join(RELEASE_META_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&meta_path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(16 * 1024).read_to_string(&mut buf).ok()?;
+    serde_json::from_str::<serde_json::Value>(&buf)
+        .ok()
+        .and_then(|v| v.get("commit").and_then(|c| c.as_str()).map(String::from))
+        .filter(|s| !s.is_empty())
 }
 
 /// Atomic deploy: clone into a new release directory, run script, then atomically swap symlink.
@@ -724,6 +988,7 @@ pub async fn atomic_deploy(
     script_as_root: bool,
     keep_releases: u32,
     shared_dirs: &[&str],
+    rust_build: Option<&super::rust_build::Build>,
 ) -> Result<DeployResult, String> {
     let start = Instant::now();
     let site_dir = format!("{WEBROOT}/{domain}");
@@ -748,7 +1013,7 @@ pub async fn atomic_deploy(
         .map_err(|e| not_a_directory("shared", e))?;
 
     // Generate release ID (timestamp-based for sorting)
-    let release_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let release_id = next_release_id(&releases);
     let release_dir = format!("{releases_dir}/{release_id}");
 
     let mut output_buf = String::new();
@@ -760,7 +1025,14 @@ pub async fn atomic_deploy(
         None => None,
     };
 
-    let staging = format!("{WEBROOT}/.{domain}.deploy-staging");
+    // Keep source private while building. Bind only the inner checkout into
+    // the transient unit; it never receives access to the release directory.
+    let private = rust_build.map(|_| super::rust_build::Staging::new(Path::new(WEBROOT)))
+        .transpose().map_err(|e| format!("Cannot prepare private staging: {e}"))?;
+    let staging = match &private {
+        Some(dir) => dir.source(),
+        None => format!("{WEBROOT}/.{domain}.deploy-staging"),
+    };
     let _ = std::fs::remove_dir_all(&staging);
 
     let mut cmd = safe_command("git");
@@ -815,7 +1087,41 @@ pub async fn atomic_deploy(
 
     output_buf.push_str(&format!("==> Commit: {}\n", commit_hash.as_deref().unwrap_or("unknown")));
 
+    if let Some(build) = rust_build {
+        match build.compile(Path::new(&staging)).await {
+            Ok(message) => output_buf.push_str(&format!("==> {message}\n")),
+            Err(error) => {
+                output_buf.push_str(&format!("==> {error}\nPrevious release unchanged.\n"));
+                return Ok(DeployResult {
+                    success: false,
+                    output: output_buf,
+                    commit_hash,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        if !super::nginx::is_site_live(domain) || super::app_process::owned_service_name(domain).is_none() {
+            return Err("Site no longer active; Rust release aborted".into());
+        }
+    }
+
     // Link shared paths into the release, then move it into place.
+    // For managed app sites (node/python/rust), keep `.env` pointing at `/var/www/{domain}/.env`
+    // so DockPanel's Env Editor, systemd `env_exec`, and `current/.env` all share one file.
+    let use_site_root_env = shared_dirs.iter().any(|s| s.trim() == ".env")
+        && (rust_build.is_some() || crate::services::app_process::owned_service_name(domain).is_some()
+            || Path::new(&format!("{site_dir}/.env")).is_file());
+    let requested_shared_count = shared_dirs.len();
+    let shared_dirs_owned: Vec<&str> = if use_site_root_env {
+        shared_dirs
+            .iter()
+            .copied()
+            .filter(|s| s.trim() != ".env")
+            .collect()
+    } else {
+        shared_dirs.to_vec()
+    };
+    let shared_dirs = shared_dirs_owned.as_slice();
     let linked = PinnedDir::open(Path::new(&staging))
         .map_err(|e| format!("Cannot open the new release: {e}"))
         .and_then(|release| link_shared(&release, &shared_root, &shared_dir, shared_dirs))
@@ -832,7 +1138,10 @@ pub async fn atomic_deploy(
     let release = releases
         .child(&release_id, false)
         .map_err(|e| format!("Cannot open release {release_id}: {e}"))?;
-    output_buf.push_str(&format!("==> Linked {} shared paths\n", shared_dirs.len()));
+    if use_site_root_env {
+        link_site_root_env(domain, &site_dir, &release)?;
+    }
+    output_buf.push_str(&format!("==> Linked {} shared paths\n", requested_shared_count));
 
     // Copy shared items from previous release if this is the first deploy
     copy_from_previous(&site, &releases, &shared_root, shared_dirs).await?;
@@ -902,69 +1211,124 @@ pub async fn atomic_deploy(
         }
     }
 
+    let prev_current = current_release_target(&site);
+    if rust_build.is_some() {
+        if prev_current.is_none() && shared_dirs.contains(&"storage") {
+            adopt_flat_storage(&site, &shared_root)
+                .map_err(|e| format!("Cannot adopt flat storage into shared storage: {e}"))?;
+        }
+        // A failed handoff must never make an unprepared release live.
+        hand_tree_to_web_user(&shared_root.proc_path().to_string_lossy(), &site_dir).await?;
+        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    }
     // Atomic symlink swap: ln -sfn (create temp link then rename for atomicity)
     swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
 
-    // Create compatibility symlink: /var/www/{domain}/public → current/public
-    // This makes atomic deploys transparent to nginx (which serves from /var/www/{domain}/public)
-    let public_link = site.entry("public").map_err(|e| e.to_string())?;
-    let public_target = format!("{site_dir}/current/public");
-    if Path::new(&public_target).exists() {
-        // Remove existing public dir/symlink if it's not already the right symlink
-        let needs_update = std::fs::read_link(&public_link)
-            .map(|t| t != Path::new(&public_target))
-            .unwrap_or(true);
-        if needs_update {
-            if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
-                // First atomic deploy: existing public/ is a real directory — move to shared as backup
-                let backup_dir = shared_root
-                    .entry("_pre_atomic_public_backup")
-                    .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
-                std::fs::rename(&public_link, &backup_dir)
-                    .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
-                output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
-            } else {
-                if let Err(e) = std::fs::remove_file(&public_link)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(format!("Could not replace the public link: {e}"));
+    // Native Rust is reverse-proxied; leave any original public directory alone.
+    if rust_build.is_none() {
+        // Create compatibility symlink: /var/www/{domain}/public → current/public
+        // This makes atomic deploys transparent to nginx (which serves from /var/www/{domain}/public)
+        let public_link = site.entry("public").map_err(|e| e.to_string())?;
+        let public_target = format!("{site_dir}/current/public");
+        if Path::new(&public_target).exists() {
+            // Remove existing public dir/symlink if it's not already the right symlink
+            let needs_update = std::fs::read_link(&public_link)
+                .map(|t| t != Path::new(&public_target))
+                .unwrap_or(true);
+            if needs_update {
+                if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
+                    // First atomic deploy: existing public/ is a real directory — move to shared as backup
+                    let backup_dir = shared_root
+                        .entry("_pre_atomic_public_backup")
+                        .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
+                    std::fs::rename(&public_link, &backup_dir)
+                        .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
+                    output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
+                } else {
+                    if let Err(e) = std::fs::remove_file(&public_link)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("Could not replace the public link: {e}"));
+                    }
                 }
+                std::os::unix::fs::symlink(&public_target, &public_link)
+                    .map_err(|e| format!("Could not link public to the new release: {e}"))?;
+                output_buf.push_str("==> Created public → current/public symlink\n");
             }
-            std::os::unix::fs::symlink(&public_target, &public_link)
-                .map_err(|e| format!("Could not link public to the new release: {e}"))?;
-            output_buf.push_str("==> Created public → current/public symlink\n");
+        } else {
+            // Static and PHP sites are served from `public/`. A release without one
+            // leaves the placeholder page in place (first deploy) or the link from an
+            // earlier release pointing at nothing; either way the deploy would read
+            // as clean over a site that does not show what was deployed. The
+            // non-atomic path says the same.
+            let meta = std::fs::symlink_metadata(&public_link);
+            if meta.as_ref().is_ok_and(|m| m.is_dir()) && panel_owned(&public_link) {
+                output_buf.push_str(
+                    "==> NOTE: this repository has no public/ directory, and static and PHP sites \
+                     are served from one, so visitors still get the placeholder page. Move the \
+                     site's files under public/, or use a runtime that proxies to a process.\n",
+                );
+            } else if meta.is_ok_and(|m| m.file_type().is_symlink()) {
+                output_buf.push_str(
+                    "==> NOTE: this release has no public/ directory, and static and PHP sites \
+                     are served from one, so the site's document root now points at nothing. \
+                     Move the site's files under public/.\n",
+                );
+            }
         }
-    } else {
-        // Static and PHP sites are served from `public/`. A release without one
-        // leaves the placeholder page in place (first deploy) or the link from an
-        // earlier release pointing at nothing; either way the deploy would read
-        // as clean over a site that does not show what was deployed. The
-        // non-atomic path says the same.
-        let meta = std::fs::symlink_metadata(&public_link);
-        if meta.as_ref().is_ok_and(|m| m.is_dir()) && panel_owned(&public_link) {
-            output_buf.push_str(
-                "==> NOTE: this repository has no public/ directory, and static and PHP sites \
-                 are served from one, so visitors still get the placeholder page. Move the \
-                 site's files under public/, or use a runtime that proxies to a process.\n",
-            );
-        } else if meta.is_ok_and(|m| m.file_type().is_symlink()) {
-            output_buf.push_str(
-                "==> NOTE: this release has no public/ directory, and static and PHP sites \
-                 are served from one, so the site's document root now points at nothing. \
-                 Move the site's files under public/.\n",
-            );
+
+        // Ensure correct ownership. Same split as the non-atomic path: this release
+        // has always been handed to www-data wholesale, which is why `list_releases`
+        // could never read its commit hash back without an ownership exception — and
+        // why an exception was there to be lifted at all.
+        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    }
+
+    let restore = |output: &mut String| {
+        if rust_build.is_some() && prev_current.is_none() {
+            restore_flat_site(&site, domain, &release_dir, output);
+        } else {
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), output);
+        }
+    };
+    let restarted = crate::services::app_process::restart_app_service(domain);
+    let restarted = match restarted {
+        Ok(false) if rust_build.is_some() => Err("Managed Rust app unavailable".to_owned()),
+        result => result,
+    };
+    match restarted {
+        Ok(true) => output_buf.push_str("==> Restarted app service\n"),
+        Ok(false) => {}
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart app service: {e}\n"));
+            restore(&mut output_buf);
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash,
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
         }
     }
 
-    // Ensure correct ownership. Same split as the non-atomic path: this release
-    // has always been handed to www-data wholesale, which is why `list_releases`
-    // could never read its commit hash back without an ownership exception — and
-    // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    match crate::services::site_workers::restart_deploy_workers(domain) {
+        Ok(0) => {}
+        Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            restore(&mut output_buf);
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash,
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
 
-    // Clean up old releases (keep N most recent)
-    for old in expired_releases(&releases, keep_releases) {
+    // Clean up old releases only after activation and restarts succeed.
+    for old in expired_releases_excluding(&releases, keep_releases, &[&release_id]) {
         output_buf.push_str(&format!("==> Removing old release {old}\n"));
         let _ = releases.remove(&old);
     }
@@ -1021,7 +1385,9 @@ pub fn list_releases(domain: &str) -> Result<Vec<ReleaseInfo>, String> {
                     .and_then(|o| if o.status.success() {
                         Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
                     } else { None })
-            } else { None };
+            } else {
+                read_release_metadata_commit(&e.path())
+            };
 
             ReleaseInfo { id: name, active: is_active, commit_hash: commit, created_at: created }
         })
@@ -1038,6 +1404,492 @@ pub struct ReleaseInfo {
     pub created_at: String,
 }
 
+/// Validate a release archive's entry listing (`tar -tzf`) and verbose listing
+/// (`tar -tvzf`) before extracting anything to disk.
+///
+/// Rejects absolute paths, `..` traversal, hardlinks (`h`), devices/FIFOs,
+/// and symlinks whose relative target escapes the release root.
+pub fn validate_tar_entries(names: &str, verbose: &str) -> Result<(), String> {
+    for raw in names.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('/') {
+            return Err(format!("Archive contains absolute path: {line}"));
+        }
+        if line.contains('\0') {
+            return Err("Archive contains NUL byte in entry name".into());
+        }
+        for seg in line.split('/') {
+            if seg == ".." {
+                return Err(format!("Archive contains parent traversal: {line}"));
+            }
+        }
+    }
+
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    for raw in verbose.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        entry_count += 1;
+        if entry_count > MAX_RELEASE_EXTRACTED_FILES {
+            return Err(format!(
+                "Archive exceeds maximum entry count ({MAX_RELEASE_EXTRACTED_FILES})"
+            ));
+        }
+        let kind = line.chars().next().unwrap_or('?');
+        match kind {
+            '-' => {
+                if let Some(size_tok) = line.split_whitespace().nth(2)
+                    && let Ok(sz) = size_tok.parse::<u64>()
+                {
+                    total_bytes = total_bytes.saturating_add(sz);
+                    if total_bytes > MAX_RELEASE_EXTRACTED_BYTES {
+                        return Err(format!(
+                            "Archive exceeds maximum extracted size ({} MiB)",
+                            MAX_RELEASE_EXTRACTED_BYTES / (1024 * 1024)
+                        ));
+                    }
+                }
+            }
+            'd' => {}
+            'l' => {
+                let Some((left, target)) = line.rsplit_once(" -> ") else {
+                    return Err("Archive contains malformed symlink entry".into());
+                };
+                if target.starts_with('/') {
+                    return Err(format!("Archive contains absolute symlink target: {target}"));
+                }
+                // Extract entry path from the last whitespace-separated token before ` -> `.
+                // Paths with spaces are still bounded conservatively because depth starts
+                // at the directory depth of the link's parent.
+                let link_path = left.split_whitespace().last().unwrap_or("");
+                if !symlink_stays_inside_root(link_path, target) {
+                    return Err(format!("Archive symlink escapes release directory: {link_path} -> {target}"));
+                }
+            }
+            'h' => return Err("Archive must not contain hardlinks".into()),
+            _ => return Err(format!("Archive contains unsupported entry type '{kind}'")),
+        }
+    }
+    Ok(())
+}
+
+/// Check lexically whether a symlink at `link_path` pointing to relative `target`
+/// remains inside the archive root.
+fn symlink_stays_inside_root(link_path: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let mut depth: isize = 0;
+    let link_norm = link_path.trim_start_matches("./").trim_end_matches('/');
+    let parent_segs: Vec<&str> = link_norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    // Parent directory of the link itself (all segments except the filename).
+    for seg in parent_segs.iter().take(parent_segs.len().saturating_sub(1)) {
+        if *seg == ".." {
+            return false;
+        }
+        depth += 1;
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// Recursively sanitize an extracted release directory: strip setuid/setgid bits,
+/// refuse special files, and re-verify every symlink stays inside `root`.
+fn sanitize_extracted_tree(root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Cannot canonicalize staging dir: {e}"))?;
+    let mut stack = vec![root.to_path_buf()];
+    let mut file_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Failed to scan {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Directory scan error: {e}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("Stat {}: {e}", path.display()))?;
+            file_count += 1;
+            if file_count > MAX_RELEASE_EXTRACTED_FILES {
+                return Err(format!(
+                    "Extracted archive exceeds maximum entry count ({MAX_RELEASE_EXTRACTED_FILES})"
+                ));
+            }
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                let mode = meta.permissions().mode();
+                if mode & 0o6000 != 0 {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o0777))
+                        .map_err(|e| format!("Chmod {}: {e}", path.display()))?;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_RELEASE_EXTRACTED_BYTES {
+                    return Err(format!(
+                        "Extracted archive exceeds maximum size ({} MiB)",
+                        MAX_RELEASE_EXTRACTED_BYTES / (1024 * 1024)
+                    ));
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o6000 != 0 {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o0777))
+                        .map_err(|e| format!("Chmod {}: {e}", path.display()))?;
+                }
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(&path)
+                    .map_err(|e| format!("Readlink {}: {e}", path.display()))?;
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                let target_str = target.to_string_lossy();
+                if target.is_absolute() || !symlink_stays_inside_root(&rel.to_string_lossy(), &target_str) {
+                    return Err(format!("Extracted symlink escapes release: {} -> {target_str}", rel.display()));
+                }
+                if let Ok(resolved) = path.canonicalize() {
+                    if !resolved.starts_with(&canon_root) {
+                        return Err(format!("Extracted symlink resolves outside release: {}", rel.display()));
+                    }
+                }
+            } else if ft.is_block_device() || ft.is_char_device() || ft.is_fifo() || ft.is_socket() {
+                return Err(format!("Extracted archive contains disallowed special file: {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deploy a prebuilt `.tar.gz` release archive directly onto a site without Docker
+/// or on-host compilation, using atomic `releases/<id>` + `current` symlink swap.
+///
+/// Designed for compiled binaries (e.g. Laravel Rust / Axum) as well as static or
+/// prebuilt Node/PHP bundles:
+///   1. Validates archive entries (no traversal, hardlinks, devices, or escaping symlinks).
+///   2. Unpacks into a root-owned staging dir and moves to `/var/www/{domain}/releases/{id}`.
+///   3. Links `/var/www/{domain}/.env` and shared directories (`storage`, etc.).
+///   4. For `rust` sites, verifies the configured binary exists as a regular file and sets 0755.
+///   5. Optionally runs `./<binary> migrate --force` as the site user before activating.
+///   6. Atomically swaps `current`, updates `public` link when present, prunes old releases,
+///      and restarts `dockpanel-app-{domain}`.
+pub async fn deploy_release_archive(
+    domain: &str,
+    archive_path: &Path,
+    commit_label: Option<&str>,
+    keep_releases: u32,
+    shared_dirs: &[&str],
+    app_command: Option<&str>,
+    runtime: &str,
+    run_migrate: bool,
+) -> Result<DeployResult, String> {
+    let start = Instant::now();
+    let site_dir = format!("{WEBROOT}/{domain}");
+    let releases_dir = format!("{site_dir}/releases");
+    let shared_dir = format!("{site_dir}/shared");
+
+    let site = PinnedDir::open(Path::new(&site_dir))
+        .map_err(|e| format!("Cannot open {site_dir}: {e}"))?;
+    let releases = site
+        .child("releases", true)
+        .map_err(|e| not_a_directory("releases", e))?;
+    let shared_root = site
+        .child("shared", true)
+        .map_err(|e| not_a_directory("shared", e))?;
+
+    let release_id = next_release_id(&releases);
+    let release_dir = format!("{releases_dir}/{release_id}");
+    let mut output_buf = String::new();
+    output_buf.push_str(&format!("==> Creating uploaded release {release_id}\n"));
+    if let Some(c) = commit_label.filter(|s| !s.is_empty()) {
+        output_buf.push_str(&format!("==> Version/commit: {c}\n"));
+    }
+
+    // 1. Validate archive contents before extracting.
+    let archive_str = archive_path.to_string_lossy().to_string();
+    let list_names = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        safe_command("tar")
+            .args(["-tzf", &archive_str])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Timed out inspecting archive".to_string())?
+    .map_err(|e| format!("Failed to inspect archive: {e}"))?;
+    if !list_names.status.success() {
+        return Err(format!(
+            "Invalid .tar.gz archive: {}",
+            String::from_utf8_lossy(&list_names.stderr).trim()
+        ));
+    }
+
+    let list_verbose = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        safe_command("tar")
+            .args(["-tvzf", &archive_str])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Timed out validating archive entries".to_string())?
+    .map_err(|e| format!("Failed to validate archive entries: {e}"))?;
+    if !list_verbose.status.success() {
+        return Err(format!(
+            "Invalid .tar.gz archive: {}",
+            String::from_utf8_lossy(&list_verbose.stderr).trim()
+        ));
+    }
+
+    validate_tar_entries(
+        &String::from_utf8_lossy(&list_names.stdout),
+        &String::from_utf8_lossy(&list_verbose.stdout),
+    )?;
+
+    // 2. Unpack into root-owned staging dir beside the site.
+    let staging = format!("{WEBROOT}/.{domain}.release-staging-{release_id}");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+
+    let extract = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        safe_command("tar")
+            .args([
+                "-xzf",
+                &archive_str,
+                "-C",
+                &staging,
+                "--no-same-owner",
+                "--no-same-permissions",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        let _ = std::fs::remove_dir_all(&staging);
+        "Archive extraction timed out".to_string()
+    })?
+    .map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        format!("Archive extraction failed: {e}")
+    })?;
+    if !extract.status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "Archive extraction failed: {}",
+            String::from_utf8_lossy(&extract.stderr).trim()
+        ));
+    }
+
+    if let Err(e) = sanitize_extracted_tree(Path::new(&staging)) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    // 3. Verify configured Rust binary exists as a regular file and mark executable.
+    let rust_bin_rel = if runtime == "rust" {
+        if let Some(cmd) = app_command.filter(|c| !c.trim().is_empty()) {
+            let rel = match crate::services::command_filter::rust_binary_relpath(cmd) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = verify_and_chmod_staged_binary(Path::new(&staging), &rel) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            output_buf.push_str(&format!("==> Verified binary ./{rel} (0755)\n"));
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 4. Move staged release into releases/{release_id} and link shared paths.
+    let filtered_shared: Vec<&str> = shared_dirs
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".env")
+        .collect();
+
+    let moved = PinnedDir::open(Path::new(&staging))
+        .map_err(|e| format!("Cannot open staged release: {e}"))
+        .and_then(|rel_dir| link_shared(&rel_dir, &shared_root, &shared_dir, &filtered_shared))
+        .and_then(|()| {
+            releases
+                .entry(&release_id)
+                .and_then(|to| std::fs::rename(&staging, to))
+                .map_err(|e| format!("Failed to place release {release_id}: {e}"))
+        });
+    if let Err(e) = moved {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let release = releases
+        .child(&release_id, false)
+        .map_err(|e| format!("Cannot open release {release_id}: {e}"))?;
+
+    // Link site root `.env` so DockPanel's Env Editor and the release share one file.
+    let env_file = link_site_root_env(domain, &site_dir, &release)?;
+
+    // Copy existing shared content from previous release or initial flat site dir.
+    copy_from_previous(&site, &releases, &shared_root, &filtered_shared).await?;
+    seed_flat_storage(&site, &shared_root, &filtered_shared).await?;
+    output_buf.push_str(&format!(
+        "==> Linked .env and {} shared path(s)\n",
+        filtered_shared.len()
+    ));
+
+    // Hand release & shared tree to the site user before optional migration.
+    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    hand_tree_to_web_user(&shared_root.proc_path().to_string_lossy(), &site_dir).await?;
+
+    // 5. Optional pre-activation migration (`./<binary> migrate --force`) for Rust sites.
+    if run_migrate && runtime == "rust" {
+        let Some(ref rel) = rust_bin_rel else {
+            let _ = releases.remove(&release_id);
+            return Err("Cannot run migrations: site has no configured Rust app_command".into());
+        };
+        output_buf.push_str(&format!("==> Running ./{rel} migrate --force\n"));
+        let mut cmd = site_command(&site_dir, "/usr/local/bin/dockpanel-agent")
+            .map_err(|e| format!("Cannot launch migration as site user: {e}"))?;
+        cmd.args([
+            crate::services::env_exec::FLAG,
+            &env_file,
+            "--",
+            &format!("./{rel}"),
+            "migrate",
+            "--force",
+        ])
+        .current_dir(&release_dir)
+        .kill_on_drop(true);
+        let mig_out = tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output())
+            .await
+            .map_err(|_| {
+                let _ = releases.remove(&release_id);
+                "Pre-activation migration timed out (180s); release aborted".to_string()
+            })?
+            .map_err(|e| {
+                let _ = releases.remove(&release_id);
+                format!("Failed to run migration: {e}")
+            })?;
+        output_buf.push_str(&String::from_utf8_lossy(&mig_out.stdout));
+        output_buf.push_str(&String::from_utf8_lossy(&mig_out.stderr));
+        if !mig_out.status.success() {
+            output_buf.push_str("\n==> Migration failed; keeping previous release active\n");
+            let _ = releases.remove(&release_id);
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash: commit_label.map(String::from),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    // Record release metadata atomically without following symlinks.
+    if let Err(e) = write_release_metadata_atomic(&release, commit_label, &release_id) {
+        let _ = releases.remove(&release_id);
+        return Err(e);
+    }
+
+    // 6. Atomically activate release, update `public` compatibility link, restart & then prune.
+    let prev_current = current_release_target(&site);
+    swap_current(&site, &release_dir, &release_id)?;
+    output_buf.push_str(&format!("==> Activated release {release_id}\n"));
+
+    let public_link = site.entry("public").map_err(|e| e.to_string())?;
+    let public_target = format!("{site_dir}/current/public");
+    if Path::new(&public_target).exists() {
+        let needs_update = std::fs::read_link(&public_link)
+            .map(|t| t != Path::new(&public_target))
+            .unwrap_or(true);
+        if needs_update {
+            if std::fs::symlink_metadata(&public_link).is_ok_and(|m| m.is_dir()) {
+                let backup_dir = shared_root
+                    .entry("_pre_atomic_public_backup")
+                    .map_err(|e| format!("Cannot place the public/ backup: {e}"))?;
+                let _ = std::fs::remove_dir_all(&backup_dir);
+                std::fs::rename(&public_link, &backup_dir)
+                    .map_err(|e| format!("Could not move existing public/ aside: {e}"))?;
+            } else if let Err(e) = std::fs::remove_file(&public_link)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("Could not replace public link: {e}"));
+            }
+            std::os::unix::fs::symlink(&public_target, &public_link)
+                .map_err(|e| format!("Could not link public to release: {e}"))?;
+        }
+    }
+
+    match crate::services::app_process::restart_app_service(domain) {
+        Ok(true) => output_buf.push_str("==> Restarted app service\n"),
+        Ok(false) => {}
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart app service: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash: commit_label.map(String::from),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    match crate::services::site_workers::restart_deploy_workers(domain) {
+        Ok(0) => {}
+        Ok(n) => output_buf.push_str(&format!("==> Restarted {n} worker process(es)\n")),
+        Err(e) => {
+            output_buf.push_str(&format!("==> Warning: failed to restart workers: {e}\n"));
+            rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut output_buf);
+            return Ok(DeployResult {
+                success: false,
+                output: output_buf,
+                commit_hash: commit_label.map(String::from),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    // Prune old releases only after activation and restarts succeed.
+    for old in expired_releases_excluding(&releases, keep_releases, &[&release_id]) {
+        output_buf.push_str(&format!("==> Removing old release {old}\n"));
+        let _ = releases.remove(&old);
+    }
+
+    output_buf.push_str("==> Release upload deploy complete\n");
+    Ok(DeployResult {
+        success: true,
+        output: output_buf,
+        commit_hash: commit_label.map(String::from),
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
 /// Activate (rollback to) a specific release by updating the current symlink.
 pub fn activate_release(domain: &str, release_id: &str) -> Result<(), String> {
     // Validate release_id format (timestamp only, no path traversal)
@@ -1052,7 +1904,25 @@ pub fn activate_release(domain: &str, release_id: &str) -> Result<(), String> {
         .and_then(|releases| releases.child(release_id, false))
         .map_err(|_| format!("Release {release_id} not found"))?;
 
-    swap_current(&site, &format!("{site_dir}/releases/{release_id}"), release_id)
+    let prev_current = current_release_target(&site);
+    swap_current(&site, &format!("{site_dir}/releases/{release_id}"), release_id)?;
+    if let Err(e) = crate::services::app_process::restart_app_service(domain) {
+        let mut note = String::new();
+        rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut note);
+        return Err(format!(
+            "Release {release_id} activation failed to restart app service: {e}{}",
+            if prev_current.is_some() { " (previous release restored)" } else { "" }
+        ));
+    }
+    if let Err(e) = crate::services::site_workers::restart_deploy_workers(domain) {
+        let mut note = String::new();
+        rollback_failed_activation(&site, domain, prev_current.as_deref(), &mut note);
+        return Err(format!(
+            "Release {release_id} activation failed to restart workers: {e}{}",
+            if prev_current.is_some() { " (previous release restored)" } else { "" }
+        ));
+    }
+    Ok(())
 }
 
 /// Generate an SSH deploy key pair for a site.
@@ -1539,6 +2409,39 @@ mod atomic_tree_tests {
     }
 
     #[test]
+    fn flat_storage_stays_live_across_rollback_and_retry() {
+        let top = scratch();
+        std::fs::create_dir(top.join("storage")).unwrap();
+        let flat = top.join("storage/data");
+        std::fs::write(&flat, "before").unwrap();
+        let site = pin(top.clone());
+        let shared = pin(top.join("shared"));
+        link(&top, &["storage"]).unwrap();
+        adopt_flat_storage(&site, &shared).unwrap();
+        let deployed = top.join("release/storage/data");
+        assert_eq!(std::fs::read_to_string(&deployed).unwrap(), "before");
+        std::fs::write(&flat, "after rollback").unwrap();
+        adopt_flat_storage(&site, &shared).unwrap();
+        assert_eq!(std::fs::read_to_string(&deployed).unwrap(), "after rollback");
+        std::fs::write(deployed, "after retry").unwrap();
+        assert_eq!(std::fs::read_to_string(flat).unwrap(), "after retry");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn flat_storage_never_overwrites_existing_shared_data() {
+        let top = scratch();
+        std::fs::create_dir(top.join("storage")).unwrap();
+        link(&top, &["storage"]).unwrap();
+        let original = top.join("shared/storage/data");
+        std::fs::write(&original, "kept").unwrap();
+        assert!(adopt_flat_storage(&pin(top.clone()), &pin(top.join("shared"))).is_err());
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "kept");
+        assert!(!top.join("storage").is_symlink());
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
     fn a_link_in_the_repository_never_aims_sharing_elsewhere() {
         let top = scratch();
         symlink(top.join("outside"), top.join("release/wp-content")).unwrap();
@@ -1620,6 +2523,92 @@ mod atomic_tree_tests {
         };
         assert!(apply("www/mine/shell.php").is_err());
         assert!(apply("www/theirs/index.php").is_ok());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn release_tar_validator_accepts_clean_tree_and_rejects_escapes() {
+        let ok_names = "./my-app\npublic/build/manifest.json\npublic/storage\n";
+        let ok_verbose = "-rwxr-xr-x root/root 100 2026-12-17 21:00 ./my-app\n\
+                          -rw-r--r-- root/root 50 2026-12-17 21:00 public/build/manifest.json\n\
+                          lrwxrwxrwx root/root 0 2026-12-17 21:00 public/storage -> ../storage/app/public\n";
+        assert!(validate_tar_entries(ok_names, ok_verbose).is_ok());
+
+        // Absolute path
+        assert!(validate_tar_entries("/etc/passwd\n", "-rw-r--r-- root/root 1 2026-12-17 21:00 /etc/passwd\n").is_err());
+        // Parent traversal
+        assert!(validate_tar_entries("../evil\n", "-rw-r--r-- root/root 1 2026-12-17 21:00 ../evil\n").is_err());
+        // Escaping symlink
+        assert!(validate_tar_entries(
+            "public/escape\n",
+            "lrwxrwxrwx root/root 0 2026-12-17 21:00 public/escape -> ../../etc/shadow\n"
+        ).is_err());
+        // Absolute symlink target
+        assert!(validate_tar_entries(
+            "escape\n",
+            "lrwxrwxrwx root/root 0 2026-12-17 21:00 escape -> /etc/passwd\n"
+        ).is_err());
+        // Hardlink
+        assert!(validate_tar_entries(
+            "a\n",
+            "hrw-r--r-- root/root 0 2026-12-17 21:00 a link to /etc/passwd\n"
+        ).is_err());
+        // Device node
+        assert!(validate_tar_entries(
+            "devnull\n",
+            "crw-rw-rw- root/root 1,3 2026-12-17 21:00 devnull\n"
+        ).is_err());
+        // Oversized expanded archive
+        let huge_line = format!("-rw-r--r-- root/root {} 2026-12-17 21:00 bomb\n", MAX_RELEASE_EXTRACTED_BYTES + 1);
+        assert!(validate_tar_entries("bomb\n", &huge_line).is_err());
+    }
+
+    #[test]
+    fn expired_releases_excluding_protects_active_or_rollback_target() {
+        let top = scratch();
+        for n in ["20260101000000", "20260102000000", "20260103000000"] {
+            std::fs::create_dir_all(top.join("shared").join(n)).unwrap();
+        }
+        assert_eq!(
+            expired_releases_excluding(&pin(top.join("shared")), 2, &["20260101000000"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            expired_releases_excluding(&pin(top.join("shared")), 2, &["20260103000000"]),
+            vec!["20260101000000".to_string()]
+        );
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn verify_and_chmod_staged_binary_works_for_root_and_nested() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = scratch();
+        let staging = top.join("staging");
+        std::fs::create_dir_all(staging.join("bin")).unwrap();
+        std::fs::write(staging.join("app"), b"elf").unwrap();
+        std::fs::write(staging.join("bin/app"), b"elf").unwrap();
+        std::fs::set_permissions(staging.join("app"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(staging.join("bin/app"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        verify_and_chmod_staged_binary(&staging, "app").unwrap();
+        verify_and_chmod_staged_binary(&staging, "bin/app").unwrap();
+        assert_eq!(std::fs::metadata(staging.join("app")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(staging.join("bin/app")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(verify_and_chmod_staged_binary(&staging, "missing").is_err());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn write_release_metadata_replaces_symlink_without_following_it() {
+        let top = scratch();
+        let victim = top.join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let rel = top.join("rel");
+        std::fs::create_dir_all(&rel).unwrap();
+        symlink(&victim, rel.join(RELEASE_META_FILE)).unwrap();
+        write_release_metadata_atomic(&pin(rel.clone()), Some("abc123"), "20260101000000000").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(read_release_metadata_commit(&rel).as_deref(), Some("abc123"));
         std::fs::remove_dir_all(&top).ok();
     }
 }

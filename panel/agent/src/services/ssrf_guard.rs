@@ -68,7 +68,7 @@ fn v6_is_internal(v6: std::net::Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
 }
 
-fn ip_is_internal(ip: std::net::IpAddr) -> bool {
+pub(super) fn ip_is_internal(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4_is_internal(v4),
         std::net::IpAddr::V6(v6) => v6_is_internal(v6),
