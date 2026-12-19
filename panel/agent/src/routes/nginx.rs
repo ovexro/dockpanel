@@ -691,6 +691,59 @@ async fn test_nginx() -> Json<NginxTestResponse> {
     }
 }
 
+/// PUT /nginx/real-ip — Configure or remove global nginx real_ip drop-in.
+#[derive(Deserialize)]
+struct RealIpRequest {
+    enabled: bool,
+    #[serde(default)]
+    trusted_cidrs: Vec<String>,
+    #[serde(default = "default_real_ip_header")]
+    header: String,
+    #[serde(default = "default_true")]
+    recursive: bool,
+}
+
+fn default_real_ip_header() -> String {
+    "CF-Connecting-IP".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn put_real_ip(
+    Json(body): Json<RealIpRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<NginxResponse>)> {
+    match services::nginx::apply_real_ip_conf(
+        body.enabled,
+        &body.trusted_cidrs,
+        &body.header,
+        body.recursive,
+    )
+    .await
+    {
+        Ok(changed) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "changed": changed,
+            "path": services::nginx::NGINX_REALIP_CONF,
+        }))),
+        Err(e) => {
+            let status = if e.starts_with("Invalid") || e.starts_with("Unsupported") || e.starts_with("At least one") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((
+                status,
+                Json(NginxResponse {
+                    success: false,
+                    message: e,
+                }),
+            ))
+        }
+    }
+}
+
 /// POST /nginx/reload — Reload nginx.
 async fn reload_nginx() -> Result<Json<NginxResponse>, (StatusCode, Json<NginxResponse>)> {
     match services::nginx::reload().await {
@@ -3195,6 +3248,7 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/sites/{domain}/optimize-images", post(optimize_images))
         .route("/nginx/test", post(test_nginx))
         .route("/nginx/reload", post(reload_nginx))
+        .route("/nginx/real-ip", put(put_real_ip))
         // Redirects
         .route("/nginx/redirects/add", post(add_redirect))
         .route("/nginx/redirects/{domain}", get(list_redirects))

@@ -69,6 +69,10 @@ pub struct AppState {
     /// only — DB rows in `panel_snapshots` are the durable cross-restart
     /// signal (the api process dies mid-binary-swap).
     pub panel_update_state: services::panel_update::UpdateStateHandle,
+    /// Cached trusted reverse-proxy settings (`trusted_proxy_mode`,
+    /// `trusted_proxy_ips`, `trusted_proxy_header`) used by the real-IP
+    /// middleware on every request without hitting PostgreSQL.
+    pub trusted_proxy: Arc<RwLock<helpers::TrustedProxyConfig>>,
 }
 
 /// Write the generated guidance artefacts and exit.
@@ -296,6 +300,27 @@ async fn main() {
         Arc::new(RwLock::new(ts))
     };
 
+    // Load trusted reverse-proxy config from settings table (survives restart)
+    let trusted_proxy = {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM settings WHERE key IN ('trusted_proxy_mode', 'trusted_proxy_ips', 'trusted_proxy_header')"
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default();
+        let map: HashMap<String, String> = rows.into_iter().collect();
+        let cfg = helpers::TrustedProxyConfig::from_settings_map(&map);
+        if cfg.is_enabled() {
+            tracing::info!(
+                "Loaded trusted proxy config: mode={} header={} cidrs={}",
+                cfg.mode.as_str(),
+                cfg.effective_header(),
+                cfg.effective_trusted_cidrs().len()
+            );
+        }
+        Arc::new(RwLock::new(cfg))
+    };
+
     let state = AppState {
         db,
         config,
@@ -314,6 +339,7 @@ async fn main() {
         shutdown_tx: shutdown_tx.clone(),
         passkey_challenges: routes::passkeys::new_challenge_store(),
         panel_update_state: services::panel_update::new_state_handle(),
+        trusted_proxy,
     };
 
     // Phase 4 W4: close out any in-flight panel-update rows from a previous
@@ -326,6 +352,19 @@ async fn main() {
     // spawned task, so a restart takes them with no chance to write a verdict.
     // On boot nothing is running, so any row still claiming to be is stale.
     routes::migration::finalize_analyzing_on_startup(&state.db).await;
+
+    // Reconcile nginx real-IP drop-in across online agents when trusted-proxy
+    // mode is enabled, so an agent restart or nginx package upgrade cannot
+    // silently drop `/etc/nginx/conf.d/01-dockpanel-realip.conf`.
+    {
+        let startup_state = state.clone();
+        tokio::spawn(async move {
+            let cfg = startup_state.trusted_proxy.read().await.clone();
+            if cfg.is_enabled() {
+                let _ = routes::settings::push_trusted_proxy_to_fleet(&startup_state, &cfg).await;
+            }
+        });
+    }
 
     // Supervised background task spawner: monitors JoinHandle, auto-restarts on panic
     // with exponential backoff, and respects shutdown signal.
@@ -610,6 +649,10 @@ async fn main() {
 
     let app = Router::new()
         .merge(routes::router())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            helpers::apply_trusted_proxy_real_ip,
+        ))
         .layer(cors)
         .layer(axum::middleware::map_response(helpers::unbuffered_event_streams))
         .layer(TimeoutLayer::with_status_code(axum::http::StatusCode::GATEWAY_TIMEOUT, Duration::from_secs(300)))
@@ -624,6 +667,8 @@ async fn main() {
         "DockPanel API v{} listening on {listen_addr}",
         env!("CARGO_PKG_VERSION")
     );
+
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
 
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))

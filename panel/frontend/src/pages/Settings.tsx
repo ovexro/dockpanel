@@ -214,6 +214,11 @@ export default function Settings() {
   const [panelName, setPanelName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [panelIps, setPanelIps] = useState("");
+  const [trustedProxyMode, setTrustedProxyMode] = useState("off");
+  const [trustedProxyIps, setTrustedProxyIps] = useState("");
+  const [trustedProxyHeader, setTrustedProxyHeader] = useState("X-Forwarded-For");
+  const [detectedIp, setDetectedIp] = useState<string | null>(null);
+  const [savingProxy, setSavingProxy] = useState(false);
   const [smtpProvider, setSmtpProvider] = useState("custom");
   const [smtpHost, setSmtpHost] = useState("");
   const [smtpPort, setSmtpPort] = useState("");
@@ -371,6 +376,10 @@ export default function Settings() {
       setPanelName(data.panel_name || "");
       setBaseUrl(data.base_url || "");
       setPanelIps(data.allowed_panel_ips || "");
+      setTrustedProxyMode(data.trusted_proxy_mode || "off");
+      setTrustedProxyIps(data.trusted_proxy_ips || "");
+      setTrustedProxyHeader(data.trusted_proxy_header || "X-Forwarded-For");
+      loadClientIp();
       setSmtpHost(data.smtp_host || "");
       setSmtpPort(data.smtp_port || "");
       setSmtpUser(data.smtp_username || "");
@@ -398,6 +407,15 @@ export default function Settings() {
       });
     } finally {
       setLoading(false);
+    }
+  };
+
+  const loadClientIp = async () => {
+    try {
+      const res = await api.get<{ ip: string | null }>("/settings/client-ip");
+      setDetectedIp(res.ip || null);
+    } catch {
+      setDetectedIp(null);
     }
   };
 
@@ -1750,6 +1768,92 @@ export default function Settings() {
               }} className={`relative w-11 h-6 rounded-full transition-colors ${settings.server_terminal_disabled !== "true" ? "bg-rust-500" : "bg-dark-600"}`}>
                 <div className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-transform ${settings.server_terminal_disabled !== "true" ? "translate-x-5.5 left-0.5" : "left-0.5"}`} />
               </button>
+            </div>
+            <div className="px-5 py-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <p className="text-sm text-dark-100">Reverse Proxy / Real Client IP</p>
+                  <p className="text-xs text-dark-400">
+                    Restore real visitor IPs when the panel or hosted sites sit behind Cloudflare Proxy, Cloudflare Tunnel, or a load balancer.
+                  </p>
+                </div>
+                {detectedIp && (
+                  <span className="text-xs font-mono px-2.5 py-1 rounded bg-dark-700 border border-dark-500 text-dark-100">
+                    Detected IP: {detectedIp}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  value={trustedProxyMode}
+                  onChange={e => setTrustedProxyMode(e.target.value)}
+                  className="px-3 py-2 border border-dark-500 rounded-lg text-sm bg-dark-700 text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                >
+                  <option value="off">Off — Direct connections only</option>
+                  <option value="cloudflare">Cloudflare Proxy (CF-Connecting-IP)</option>
+                  <option value="cloudflare_tunnel">Cloudflare Tunnel + Proxy (CF-Connecting-IP + loopback)</option>
+                  <option value="custom">Custom Reverse Proxy</option>
+                </select>
+                {trustedProxyMode === "custom" && (
+                  <select
+                    value={trustedProxyHeader}
+                    onChange={e => setTrustedProxyHeader(e.target.value)}
+                    className="px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono bg-dark-700 text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none"
+                  >
+                    <option value="X-Forwarded-For">X-Forwarded-For</option>
+                    <option value="CF-Connecting-IP">CF-Connecting-IP</option>
+                    <option value="True-Client-IP">True-Client-IP</option>
+                    <option value="X-Real-IP">X-Real-IP</option>
+                  </select>
+                )}
+              </div>
+              {trustedProxyMode !== "off" && (
+                <div>
+                  <input
+                    type="text"
+                    value={trustedProxyIps}
+                    onChange={e => setTrustedProxyIps(e.target.value)}
+                    placeholder={trustedProxyMode === "custom" ? "10.0.0.0/8, 172.17.0.0/16, 127.0.0.1" : "Optional extra proxy CIDRs (e.g. 172.17.0.0/16 for Docker cloudflared)"}
+                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 outline-none"
+                  />
+                  <p className="text-xs text-dark-400 mt-1">
+                    Only proxies in the trusted list can supply forwarded IP headers. Applied to nginx across all sites and to the panel API. Cloudflare ranges are a built-in snapshot; add any newer range here.
+                  </p>
+                </div>
+              )}
+              <div className="flex justify-end">
+                <button
+                  disabled={savingProxy}
+                  onClick={async () => {
+                    setSavingProxy(true);
+                    try {
+                      const res = await api.put<{ ok: boolean; warning?: string }>("/settings", {
+                        trusted_proxy_mode: trustedProxyMode,
+                        trusted_proxy_ips: trustedProxyIps,
+                        trusted_proxy_header: trustedProxyHeader,
+                      });
+                      setSettings(prev => ({
+                        ...prev,
+                        trusted_proxy_mode: trustedProxyMode,
+                        trusted_proxy_ips: trustedProxyIps,
+                        trusted_proxy_header: trustedProxyHeader,
+                      }));
+                      await loadClientIp();
+                      setMessage({
+                        text: res.warning || "Reverse proxy real-IP settings saved and applied to nginx",
+                        type: res.warning ? "warning" : "success",
+                      });
+                    } catch (e) {
+                      setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" });
+                    } finally {
+                      setSavingProxy(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+                >
+                  {savingProxy ? "Applying..." : "Save"}
+                </button>
+              </div>
             </div>
             <div className="px-5 py-3">
               <p className="text-sm text-dark-100">Panel IP Allowlist</p>

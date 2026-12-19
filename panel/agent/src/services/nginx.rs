@@ -542,6 +542,138 @@ fastcgi_hide_header X-Powered-By;
 proxy_hide_header X-Powered-By;
 ";
 
+/// Global nginx `http`-level drop-in that restores real visitor IPs from
+/// trusted reverse proxies (Cloudflare Proxy, Cloudflare Tunnel, or custom
+/// load balancers) across the panel vhost and every hosted site.
+pub const NGINX_REALIP_CONF: &str = "/etc/nginx/conf.d/01-dockpanel-realip.conf";
+
+const ALLOWED_REAL_IP_HEADERS: &[&str] = &[
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "X-Forwarded-For",
+    "X-Real-IP",
+];
+
+fn is_valid_ip_or_cidr(entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() || entry.chars().any(|c| c.is_whitespace() || c == ';' || c == '{' || c == '}') {
+        return false;
+    }
+    // A /0 range would make every client a trusted proxy for the whole host, so it is
+    // refused for both families.
+    match entry.split_once('/') {
+        None => entry.parse::<std::net::IpAddr>().is_ok(),
+        Some((net, bits)) => match (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) {
+            (Ok(std::net::IpAddr::V4(_)), Ok(b)) => (1..=32).contains(&b),
+            (Ok(std::net::IpAddr::V6(_)), Ok(b)) => (1..=128).contains(&b),
+            _ => false,
+        },
+    }
+}
+
+/// Validate and render `/etc/nginx/conf.d/01-dockpanel-realip.conf`.
+pub fn render_real_ip_conf(
+    trusted_cidrs: &[String],
+    header: &str,
+    recursive: bool,
+) -> Result<String, String> {
+    let canonical_header = ALLOWED_REAL_IP_HEADERS
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(header.trim()))
+        .ok_or_else(|| format!("Unsupported real_ip_header: {header}"))?;
+
+    if trusted_cidrs.is_empty() {
+        return Err("At least one trusted proxy IP or CIDR is required".to_string());
+    }
+
+    let mut out = String::from(
+        "# Managed by DockPanel — restore real visitor IPs from trusted reverse proxies\n",
+    );
+    for raw in trusted_cidrs {
+        let trimmed = raw.trim();
+        if !is_valid_ip_or_cidr(trimmed) {
+            return Err(format!("Invalid trusted proxy IP or CIDR: {trimmed}"));
+        }
+        out.push_str(&format!("set_real_ip_from {trimmed};\n"));
+    }
+    out.push_str(&format!("real_ip_header {canonical_header};\n"));
+    out.push_str(&format!(
+        "real_ip_recursive {};\n",
+        if recursive { "on" } else { "off" }
+    ));
+    Ok(out)
+}
+
+/// Write or remove `/etc/nginx/conf.d/01-dockpanel-realip.conf` atomically,
+/// validate with `nginx -t` (rolling back on failure), and reload nginx if changed.
+pub async fn apply_real_ip_conf(
+    enabled: bool,
+    trusted_cidrs: &[String],
+    header: &str,
+    recursive: bool,
+) -> Result<bool, String> {
+    let conf_dir = std::path::Path::new("/etc/nginx/conf.d");
+    if !conf_dir.is_dir() {
+        return Err("/etc/nginx/conf.d does not exist on this host".to_string());
+    }
+
+    let previous = std::fs::read_to_string(NGINX_REALIP_CONF).ok();
+
+    if !enabled || trusted_cidrs.is_empty() {
+        if previous.is_none() {
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::remove_file(NGINX_REALIP_CONF) {
+            return Err(format!("Failed to remove {NGINX_REALIP_CONF}: {e}"));
+        }
+        match test_config().await {
+            Ok(out) if out.success => {
+                reload().await.map_err(|e| format!("nginx reload failed: {e}"))?;
+                tracing::info!("Removed global nginx real-IP drop-in at {NGINX_REALIP_CONF}");
+                return Ok(true);
+            }
+            Ok(out) => {
+                restore_or_remove(NGINX_REALIP_CONF, previous.as_deref());
+                return Err(format!("nginx -t failed after removal: {}", out.stderr.trim()));
+            }
+            Err(e) => {
+                restore_or_remove(NGINX_REALIP_CONF, previous.as_deref());
+                return Err(format!("nginx -t unavailable: {e}"));
+            }
+        }
+    }
+
+    let rendered = render_real_ip_conf(trusted_cidrs, header, recursive)?;
+    if previous.as_deref() == Some(rendered.as_str()) {
+        return Ok(false);
+    }
+
+    let tmp_path = format!("{NGINX_REALIP_CONF}.tmp");
+    if let Err(e) = std::fs::write(&tmp_path, &rendered)
+        .and_then(|_| std::fs::rename(&tmp_path, NGINX_REALIP_CONF))
+    {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(format!("Failed to write {NGINX_REALIP_CONF}: {e}"));
+    }
+
+    match test_config().await {
+        Ok(out) if out.success => {
+            reload().await.map_err(|e| format!("nginx reload failed: {e}"))?;
+            tracing::info!("Applied global nginx real-IP drop-in at {NGINX_REALIP_CONF}");
+            Ok(true)
+        }
+        Ok(out) => {
+            restore_or_remove(NGINX_REALIP_CONF, previous.as_deref());
+            Err(format!("nginx -t rejected real-IP config: {}", out.stderr.trim()))
+        }
+        Err(e) => {
+            restore_or_remove(NGINX_REALIP_CONF, previous.as_deref());
+            Err(format!("nginx -t unavailable: {e}"))
+        }
+    }
+}
+
 /// Write the global nginx `http`-level hardening drop-in atomically, validate
 /// with `nginx -t` (rolling back if rejected), and reload nginx when changed.
 ///
@@ -2348,5 +2480,25 @@ mod tests {
                 .replace("listen.group = sftpg30000", "listen.group = www-data")
         );
         assert!(pool_with_reachable_socket(&repaired, "www-data", "www-data").is_none());
+    }
+
+    #[test]
+    fn real_ip_conf_renders_valid_cidrs_and_rejects_injection() {
+        let cidrs = vec!["173.245.48.0/20".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+        let conf = render_real_ip_conf(&cidrs, "cf-connecting-ip", true).unwrap();
+        assert!(conf.contains("set_real_ip_from 173.245.48.0/20;"));
+        assert!(conf.contains("set_real_ip_from 127.0.0.1;"));
+        assert!(conf.contains("set_real_ip_from ::1;"));
+        assert!(conf.contains("real_ip_header CF-Connecting-IP;"));
+        assert!(conf.contains("real_ip_recursive on;"));
+
+        assert!(render_real_ip_conf(&[], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&cidrs, "X-Custom; return 200", true).is_err());
+        assert!(render_real_ip_conf(&["127.0.0.1; return 200".into()], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&["10.0.0.1/33".into()], "CF-Connecting-IP", true).is_err());
+        // A /0 range trusts every client on the host, for both families.
+        assert!(render_real_ip_conf(&["0.0.0.0/0".into()], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&["::/0".into()], "CF-Connecting-IP", true).is_err());
+        assert!(render_real_ip_conf(&["10.0.0.0/8".into()], "CF-Connecting-IP", true).is_ok());
     }
 }

@@ -59,6 +59,11 @@ pub const ALLOWED_KEYS: &[&str] = &[
     // (routes/terminal.rs). Both were documented or relied upon while no API
     // accepted them and no control existed.
     "allowed_panel_ips", "server_terminal_disabled",
+    // Trusted reverse-proxy / real client IP settings (Cloudflare Proxy,
+    // Cloudflare Tunnel, or custom load balancer). Read by main.rs on boot,
+    // enforced by helpers::apply_trusted_proxy_real_ip, and pushed to nginx
+    // as /etc/nginx/conf.d/01-dockpanel-realip.conf.
+    "trusted_proxy_mode", "trusted_proxy_ips", "trusted_proxy_header",
     // The same class again, found in the v2.110.0 door census: the panel's own
     // public URL, read by services/notifications.rs to build the "Open runbook"
     // link every alert carries. It was read from this table, absent from this
@@ -234,7 +239,7 @@ pub async fn update(
 
     // Reject a malformed IP allowlist BEFORE storing it. Every entry must be one
     // `panel_ip_allowed` can match, or the operator locks themselves out of the
-    // panel and the only way back in is editing the settings table by hand.
+    // panel and the only way back in is editing the database by hand.
     if let Some(list) = body.get("allowed_panel_ips") {
         if let Some(bad) = list
             .split(',')
@@ -248,6 +253,8 @@ pub async fn update(
             ));
         }
     }
+
+    validate_trusted_proxy_updates(&body).map_err(|m| err(StatusCode::BAD_REQUEST, &m))?;
 
     // Reject a malformed menu_hidden_* array BEFORE storing it. Every layout
     // parses this on render and falls back to "show everything" when it cannot,
@@ -392,6 +399,16 @@ pub async fn update(
         }
     }
 
+    let proxy_keys = ["trusted_proxy_mode", "trusted_proxy_ips", "trusted_proxy_header"];
+    if body.keys().any(|k| proxy_keys.contains(&k.as_str())) {
+        let push = reload_and_push_trusted_proxy(&state).await?;
+        if let Some(w) = push.warning("Trusted proxy") {
+            tracing::warn!("{w}");
+            resp["warning"] = serde_json::json!(w);
+        }
+        resp["trusted_proxy"] = push.to_json();
+    }
+
     Ok(Json(resp))
 }
 
@@ -516,6 +533,156 @@ async fn push_smtp_to_fleet(state: &AppState, agent_body: serde_json::Value) -> 
     .unwrap_or_default();
 
     push
+}
+
+fn validate_trusted_proxy_updates(body: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(mode) = body.get("trusted_proxy_mode")
+        && !crate::helpers::valid_trusted_proxy_mode(mode)
+    {
+        return Err(format!(
+            "Invalid trusted_proxy_mode '{mode}': expected off, cloudflare, cloudflare_tunnel, or custom"
+        ));
+    }
+    if let Some(list) = body.get("trusted_proxy_ips")
+        && let Some(bad) = list
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .find(|e| !crate::helpers::valid_trusted_proxy_entry(e))
+    {
+        return Err(format!(
+            "Invalid IP or CIDR in trusted_proxy_ips: {bad} (a /0 range would trust every client)"
+        ));
+    }
+    if let Some(header) = body.get("trusted_proxy_header")
+        && crate::helpers::normalize_trusted_proxy_header(header).is_none()
+    {
+        return Err(format!(
+            "Unsupported trusted_proxy_header '{header}': expected CF-Connecting-IP, True-Client-IP, X-Forwarded-For, or X-Real-IP"
+        ));
+    }
+    if body
+        .get("trusted_proxy_mode")
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("custom"))
+        && let Some(list) = body.get("trusted_proxy_ips")
+    {
+        let has_any = list.split(',').any(|e| !e.trim().is_empty());
+        if !has_any {
+            return Err(
+                "Custom reverse proxy mode requires at least one trusted proxy IP or CIDR"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct RealIpPush {
+    configured: Vec<String>,
+    failed: Vec<(String, String)>,
+    not_asked: Vec<(String, String)>,
+}
+
+impl RealIpPush {
+    fn total(&self) -> usize {
+        self.configured.len() + self.failed.len() + self.not_asked.len()
+    }
+
+    fn warning(&self, label: &str) -> Option<String> {
+        if self.failed.is_empty() && self.not_asked.is_empty() {
+            return None;
+        }
+        let listed = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(name, why)| format!("{name} ({why})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = Vec::new();
+        if !self.failed.is_empty() {
+            parts.push(format!("rejected by {}", listed(&self.failed)));
+        }
+        if !self.not_asked.is_empty() {
+            parts.push(format!("never reached {}", listed(&self.not_asked)));
+        }
+        Some(format!(
+            "{label} settings saved, but nginx real-IP config reached only {} of {} servers — {}.",
+            self.configured.len(),
+            self.total(),
+            parts.join("; "),
+        ))
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "configured": self.configured,
+            "failed": self.failed.iter()
+                .map(|(server, error)| serde_json::json!({ "server": server, "error": error }))
+                .collect::<Vec<_>>(),
+            "not_asked": self.not_asked.iter()
+                .map(|(server, status)| serde_json::json!({ "server": server, "status": status }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Push the current trusted-proxy nginx real-IP drop-in to every online agent.
+pub(crate) async fn push_trusted_proxy_to_fleet(
+    state: &AppState,
+    cfg: &crate::helpers::TrustedProxyConfig,
+) -> RealIpPush {
+    let cidrs = cfg.effective_trusted_cidrs();
+    let agent_body = serde_json::json!({
+        "enabled": cfg.is_enabled(),
+        "trusted_cidrs": cidrs,
+        "header": cfg.effective_header(),
+        "recursive": true,
+    });
+
+    let fleet = state.agents.online_fleet().await;
+    let mut push = RealIpPush {
+        configured: Vec::new(),
+        failed: Vec::new(),
+        not_asked: Vec::new(),
+    };
+
+    for member in &fleet {
+        match member.agent.put("/nginx/real-ip", agent_body.clone()).await {
+            Ok(_) => push.configured.push(member.name.clone()),
+            Err(e) => {
+                tracing::warn!(
+                    "Nginx real-IP configure failed on {} ({}): {e}",
+                    member.name,
+                    member.id
+                );
+                push.failed.push((member.name.clone(), e.to_string()));
+            }
+        }
+    }
+
+    let asked: Vec<uuid::Uuid> = fleet.iter().map(|m| m.id).collect();
+    push.not_asked = sqlx::query_as(
+        "SELECT name, status FROM servers WHERE NOT (id = ANY($1)) ORDER BY name",
+    )
+    .bind(asked.as_slice())
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    push
+}
+
+async fn reload_and_push_trusted_proxy(state: &AppState) -> Result<RealIpPush, ApiError> {
+    let rows: Vec<SettingRow> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN ('trusted_proxy_mode', 'trusted_proxy_ips', 'trusted_proxy_header')",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("load trusted proxy settings", e))?;
+    let map: HashMap<String, String> = rows.into_iter().map(|r| (r.key, r.value)).collect();
+    let cfg = crate::helpers::TrustedProxyConfig::from_settings_map(&map);
+    *state.trusted_proxy.write().await = cfg.clone();
+    Ok(push_trusted_proxy_to_fleet(state, &cfg).await)
 }
 
 /// POST /api/settings/smtp/test — Send a test email (admin only).
@@ -914,6 +1081,12 @@ pub async fn import_config(
             check_menu_hidden(key, val).map_err(|m| err(StatusCode::BAD_REQUEST, &m))?;
         }
     }
+    let imported_str_map: HashMap<String, String> = settings_obj
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect();
+    validate_trusted_proxy_updates(&imported_str_map)
+        .map_err(|m| err(StatusCode::BAD_REQUEST, &m))?;
 
     // `SENSITIVE_KEYS` is the module-level const above, not a local copy.
     let mut imported = 0;
@@ -1162,6 +1335,13 @@ pub async fn import_config(
 
     let ip = crate::routes::client_ip(&headers);
 
+    if ["trusted_proxy_mode", "trusted_proxy_ips", "trusted_proxy_header"]
+        .iter()
+        .any(|k| imported_str_map.contains_key(*k))
+    {
+        let _ = reload_and_push_trusted_proxy(&state).await;
+    }
+
     crate::services::activity::log_activity(
         &state.db, claims.sub, &claims.email, "settings.import",
         Some("settings"), None, None, ip.as_deref(), claims.key_id,
@@ -1291,6 +1471,27 @@ pub async fn health(
         "agent": agent_status,
         "uptime": uptime,
     })))
+}
+
+/// GET /api/settings/client-ip — Return the caller's resolved client IP and
+/// active reverse-proxy configuration so admins can verify real-IP detection.
+pub async fn client_ip_info(
+    State(state): State<AppState>,
+    AdminUser(_claims): AdminUser,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    let cfg = state.trusted_proxy.read().await.clone();
+    let ip = crate::routes::client_ip(&headers);
+    let cf_ip = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    Json(serde_json::json!({
+        "ip": ip,
+        "mode": cfg.mode.as_str(),
+        "header": cfg.effective_header(),
+        "cf_connecting_ip": cf_ip,
+    }))
 }
 
 /// POST /api/settings/credentials/reencrypt — rewrite every stored credential

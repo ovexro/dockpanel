@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 854 REST endpoints (551 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -723,10 +723,13 @@ leaves the stored value unchanged — there is no way to clear one through this 
 | GET/PUT | `/api/settings` | Panel settings |
 | GET | `/api/menu-options` | Menu entries hidden for the caller's own role (any signed-in account) |
 | GET | `/api/settings/health` | Health check (DB + agent) |
+| GET | `/api/settings/client-ip` | The caller's resolved client IP and the active trusted-proxy mode (admin) |
 | POST | `/api/settings/smtp/test` | Test email delivery |
 | POST | `/api/settings/test-webhook` | Test Slack/Discord webhook |
 | GET | `/api/settings/export` | Export config as JSON |
 | POST | `/api/settings/import` | Import config |
+
+**Trusted reverse proxies (`trusted_proxy_mode`, `trusted_proxy_ips`, `trusted_proxy_header`).** `off` (default) never reads forwarded headers. `cloudflare` and `cloudflare_tunnel` trust Cloudflare's published ranges (plus loopback for the tunnel) and read `CF-Connecting-IP`; `custom` trusts only `trusted_proxy_ips` and reads the chosen header. The Cloudflare ranges are a snapshot of https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6: an edge range added later is simply not trusted until you add it to `trusted_proxy_ips`. A `/0` range is refused. The same list is written to nginx as `/etc/nginx/conf.d/01-dockpanel-realip.conf`.
 
 ### Logs (10)
 | Method | Path | Purpose |
