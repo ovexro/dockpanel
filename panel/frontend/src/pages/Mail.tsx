@@ -344,8 +344,8 @@ export default function Mail() {
     catch { setBackups([]); }
   };
 
+  useEffect(() => { loadDomains(); }, []);
   useEffect(() => {
-    loadDomains();
     loadStorage();
     api.get<{ installed: boolean; running: boolean; port?: number; sso_ready?: boolean; mail_host?: string | null }>("/mail/webmail/status").then(setWebmail).catch(() => {});
   }, []);

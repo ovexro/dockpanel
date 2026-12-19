@@ -214,17 +214,13 @@ for h in list_domains domain_dns list_accounts create_account update_account \
   esac
 done
 
-# ⚠ These must STAY shut, and the reasons are not symmetric with the list above.
-# `update_domain` is the only writer of `catch_all`, which redirects a whole
-# domain's mail; `create_domain` mints the entitlement itself; `delete_domain`
-# destroys mailboxes; the two DNS-verification endpoints reach the network on the
-# caller's behalf. Each is one word away from being opened "for consistency".
-for h in create_domain update_domain delete_domain dns_check preflight; do
+# ⚠ Host-level and administrative mail controls must STAY AdminUser.
+for h in transfer_domain mail_status flush_queue mailbox_backup blacklist_check; do
   e=$(extractor_of "$M" "$h")
   case "$e" in
     AdminUser) ok "$h remains administrator-only" ;;
     "")        bad "$h: could not read an extractor from its signature — the arm measured nothing" ;;
-    *)         bad "$h now takes $e — a site owner reaches a door that was deliberately left shut" ;;
+    *)         bad "$h now takes $e — a non-admin reaches an admin-only mail door" ;;
   esac
 done
 

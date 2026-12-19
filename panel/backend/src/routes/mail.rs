@@ -1291,7 +1291,7 @@ pub async fn delete_alias(
 pub async fn get_queue(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
     Query(query): Query<MailDomainFilterQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let requested_domain = query
@@ -1318,25 +1318,16 @@ pub async fn get_queue(
         return Ok(Json(result));
     }
 
-    let owned = caller_owned_mail_domains(&state.db, &claims, requested_domain.as_deref()).await?;
+    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, requested_domain.as_deref()).await?;
     if owned.is_empty() {
         return Ok(Json(serde_json::json!({ "queue": [], "count": 0, "scoped": true })));
     }
-    let owned_set: std::collections::HashSet<String> = owned.iter().map(|(d, _)| d.clone()).collect();
-    let mut by_server: std::collections::BTreeMap<Uuid, String> = std::collections::BTreeMap::new();
-    for (dom, srv) in &owned {
-        if let Some(sid) = srv {
-            by_server.entry(*sid).or_insert_with(|| dom.clone());
-        }
-    }
-    let mut combined: Vec<serde_json::Value> = Vec::new();
-    for (sid, sample_dom) in by_server {
-        if let Ok(srv_agent) = crate::helpers::agent_for_site_server(&state, Some(sid), &sample_dom).await {
-            if let Ok(raw) = srv_agent.get("/mail/queue").await {
-                combined.extend(filter_queue_json(&raw, &owned_set));
-            }
-        }
-    }
+    let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
+    let raw = match agent.get("/mail/queue").await {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({ "queue": [], "count": 0 }),
+    };
+    let combined = filter_queue_json(&raw, &owned_set);
 
     Ok(Json(serde_json::json!({
         "queue": combined,
@@ -1370,44 +1361,34 @@ pub async fn flush_queue(
 pub async fn delete_queued(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
     Path(queue_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let target_agent = if claims.role == "admin" {
-        agent
-    } else {
-        let owned = caller_owned_mail_domains(&state.db, &claims, None).await?;
-        let owned_set: std::collections::HashSet<String> = owned.iter().map(|(d, _)| d.clone()).collect();
-        let mut by_server: std::collections::BTreeMap<Uuid, String> = std::collections::BTreeMap::new();
-        for (dom, srv) in &owned {
-            if let Some(sid) = srv {
-                by_server.entry(*sid).or_insert_with(|| dom.clone());
-            }
+    if claims.role != "admin" {
+        let owned = caller_owned_mail_domains(&state.db, &claims, server_id, None).await?;
+        let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
+        let raw = agent
+            .get("/mail/queue")
+            .await
+            .map_err(|e| agent_error("Read mail queue", e))?;
+        let allowed = raw
+            .get("queue")
+            .and_then(|q| q.as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("id").and_then(|v| v.as_str()) == Some(queue_id.as_str())
+                        && item
+                            .get("sender")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| address_matches_domains(s, &owned_set))
+                })
+            });
+        if !allowed {
+            return Err(err(StatusCode::NOT_FOUND, "Queued message not found"));
         }
-        let mut found_agent: Option<AgentHandle> = None;
-        for (sid, sample_dom) in by_server {
-            if let Ok(srv_agent) = crate::helpers::agent_for_site_server(&state, Some(sid), &sample_dom).await {
-                if let Ok(raw) = srv_agent.get("/mail/queue").await {
-                    let items = raw.get("queue").and_then(|q| q.as_array());
-                    if let Some(items) = items {
-                        if items.iter().any(|item| {
-                            item.get("id").and_then(|v| v.as_str()) == Some(queue_id.as_str())
-                                && item
-                                    .get("sender")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| address_matches_domains(s, &owned_set))
-                        }) {
-                            found_agent = Some(srv_agent);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        found_agent.ok_or_else(|| err(StatusCode::NOT_FOUND, "Queued message not found"))?
-    };
+    }
 
-    let result = target_agent
+    let result = agent
         .post("/mail/queue/delete", Some(serde_json::json!({ "id": queue_id })))
         .await
         .map_err(|e| agent_error("Delete queued message", e))?;
@@ -2030,7 +2011,7 @@ pub async fn webmail_install(
 /// Admins receive full status including port and mail_host; non-admins receive
 /// only `{ installed, running, sso_ready }` so they know whether Webmail SSO is available.
 pub async fn webmail_status(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     AuthUser(claims): AuthUser,
     ServerScope(_server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -2039,13 +2020,7 @@ pub async fn webmail_status(
             .map_err(|e| agent_error("Webmail", e))?;
         return Ok(Json(result));
     }
-    let owned = caller_owned_mail_domains(&state.db, &claims, None).await?;
-    let target_agent = if let Some((dom, Some(sid))) = owned.first() {
-        crate::helpers::agent_for_site_server(&state, Some(*sid), dom).await.unwrap_or(agent)
-    } else {
-        agent
-    };
-    let result = match target_agent.get("/mail/webmail/status").await {
+    let result = match agent.get("/mail/webmail/status").await {
         Ok(v) => v,
         Err(_) => serde_json::json!({ "installed": false, "running": false, "sso_ready": false }),
     };
@@ -2314,7 +2289,7 @@ pub async fn preflight(
 pub async fn mail_logs(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
     Query(query): Query<MailDomainFilterQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let requested_domain = query
@@ -2324,7 +2299,7 @@ pub async fn mail_logs(
         .filter(|d| !d.is_empty());
 
     if claims.role == "admin" {
-        let path = match requested_domain { 
+        let path = match requested_domain {
             Some(ref d) if crate::routes::is_valid_domain(d) => format!("/mail/logs?domains={d}"),
             _ => "/mail/logs".to_string(),
         };
@@ -2333,7 +2308,7 @@ pub async fn mail_logs(
         return Ok(Json(result));
     }
 
-    let owned = caller_owned_mail_domains(&state.db, &claims, requested_domain.as_deref()).await?;
+    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, requested_domain.as_deref()).await?;
     if owned.is_empty() {
         return Ok(Json(serde_json::json!({
             "stats": { "sent": 0, "received": 0, "bounced": 0, "rejected": 0 },
@@ -2342,57 +2317,27 @@ pub async fn mail_logs(
         })));
     }
 
-    let mut by_server: std::collections::BTreeMap<Uuid, Vec<String>> = std::collections::BTreeMap::new();
-    for (dom, srv) in owned {
-        if let Some(sid) = srv {
-            by_server.entry(sid).or_default().push(dom);
-        }
+    let csv = owned.join(",");
+    let mut v = match agent.get(&format!("/mail/logs?domains={csv}")).await {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({
+            "stats": { "sent": 0, "received": 0, "bounced": 0, "rejected": 0 },
+            "recent": [],
+        }),
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("scoped".to_string(), serde_json::json!(true));
     }
-
-    let mut total_sent = 0u64;
-    let mut total_received = 0u64;
-    let mut total_bounced = 0u64;
-    let mut total_rejected = 0u64;
-    let mut recent: Vec<serde_json::Value> = Vec::new();
-
-    for (sid, doms) in by_server {
-        let sample = doms[0].clone();
-        let csv = doms.join(",");
-        if let Ok(srv_agent) = crate::helpers::agent_for_site_server(&state, Some(sid), &sample).await {
-            if let Ok(v) = srv_agent.get(&format!("/mail/logs?domains={csv}")).await {
-                if let Some(stats) = v.get("stats") {
-                    total_sent += stats.get("sent").and_then(|n| n.as_u64()).unwrap_or(0);
-                    total_received += stats.get("received").and_then(|n| n.as_u64()).unwrap_or(0);
-                    total_bounced += stats.get("bounced").and_then(|n| n.as_u64()).unwrap_or(0);
-                    total_rejected += stats.get("rejected").and_then(|n| n.as_u64()).unwrap_or(0);
-                }
-                if let Some(arr) = v.get("recent").and_then(|r| r.as_array()) {
-                    recent.extend(arr.iter().cloned());
-                }
-            }
-        }
-    }
-    recent.truncate(50);
-
-    Ok(Json(serde_json::json!({
-        "stats": {
-            "sent": total_sent,
-            "received": total_received,
-            "bounced": total_bounced,
-            "rejected": total_rejected,
-        },
-        "recent": recent,
-        "scoped": true,
-    })))
+    Ok(Json(v))
 }
 
 /// GET /api/mail/storage — Get storage usage for mailboxes.
 /// Admins see all mailboxes on the selected server; non-admins see only mailboxes
-/// under mail domains they own.
+/// under mail domains they own on the selected server.
 pub async fn mail_storage(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
-    ServerScope(_server_id, agent): ServerScope,
+    ServerScope(server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if claims.role == "admin" {
         let result = agent.get("/mail/storage").await
@@ -2400,28 +2345,21 @@ pub async fn mail_storage(
         return Ok(Json(result));
     }
 
-    let owned = caller_owned_mail_domains(&state.db, &claims, None).await?;
+    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, None).await?;
     if owned.is_empty() {
         return Ok(Json(serde_json::json!({ "accounts": [] })));
     }
-    let owned_set: std::collections::HashSet<String> = owned.iter().map(|(d, _)| d.clone()).collect();
-    let mut by_server: std::collections::BTreeMap<Uuid, String> = std::collections::BTreeMap::new();
-    for (dom, srv) in &owned {
-        if let Some(sid) = srv {
-            by_server.entry(*sid).or_insert_with(|| dom.clone());
-        }
-    }
-
+    let owned_set: std::collections::HashSet<String> = owned.into_iter().collect();
     let mut accounts: Vec<serde_json::Value> = Vec::new();
-    for (sid, sample_dom) in by_server {
-        if let Ok(srv_agent) = crate::helpers::agent_for_site_server(&state, Some(sid), &sample_dom).await {
-            if let Ok(v) = srv_agent.get("/mail/storage").await {
-                if let Some(arr) = v.get("accounts").and_then(|a| a.as_array()) {
-                    for item in arr {
-                        if item.get("email").and_then(|e| e.as_str()).is_some_and(|e| address_matches_domains(e, &owned_set)) {
-                            accounts.push(item.clone());
-                        }
-                    }
+    if let Ok(v) = agent.get("/mail/storage").await {
+        if let Some(arr) = v.get("accounts").and_then(|a| a.as_array()) {
+            for item in arr {
+                if item
+                    .get("email")
+                    .and_then(|e| e.as_str())
+                    .is_some_and(|e| address_matches_domains(e, &owned_set))
+                {
+                    accounts.push(item.clone());
                 }
             }
         }
@@ -2831,33 +2769,35 @@ const MAIL_DOMAIN_CALLER_PREDICATE: &str = "md.id = $1 AND (EXISTS (\
     SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
     AND lower(s2.domain) = md.domain AND s2.user_id <> $2)))";
 
-/// List `(domain, server_id)` for all mail domains owned by a non-admin caller.
+/// List domain names for all mail domains owned by a non-admin caller on `server_id`.
 /// If `requested_domain` is Some, verifies ownership of that specific domain (404 otherwise).
 async fn caller_owned_mail_domains(
     db: &sqlx::PgPool,
     claims: &Claims,
+    server_id: Uuid,
     requested_domain: Option<&str>,
-) -> Result<Vec<(String, Option<Uuid>)>, ApiError> {
-    let rows: Vec<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT md.domain, md.server_id FROM mail_domains md WHERE \
+) -> Result<Vec<String>, ApiError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
          md.user_id = $1 \
          OR (md.user_id IS NULL AND EXISTS (\
          SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
          AND lower(s.domain) = md.domain AND s.user_id = $1) \
          AND NOT EXISTS (\
          SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
-         AND lower(s2.domain) = md.domain AND s2.user_id <> $1)) \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
          ORDER BY md.domain",
     )
     .bind(claims.sub)
+    .bind(server_id)
     .fetch_all(db)
     .await
     .map_err(|e| internal_error("list caller mail domains", e))?;
 
     if let Some(target) = requested_domain {
-        let filtered: Vec<(String, Option<Uuid>)> = rows
+        let filtered: Vec<String> = rows
             .into_iter()
-            .filter(|(d, _)| d.eq_ignore_ascii_case(target))
+            .filter(|d| d.eq_ignore_ascii_case(target))
             .collect();
         if filtered.is_empty() {
             return Err(err(StatusCode::NOT_FOUND, "Domain not found"));
