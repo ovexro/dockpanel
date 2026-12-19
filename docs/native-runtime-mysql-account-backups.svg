@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1020" viewBox="0 0 1200 1020" role="img" aria-labelledby="title desc">
+  <title id="title">Runtime switching, native DB tools &amp; account backups</title>
+  <desc id="desc">Switch existing sites across static, PHP, proxy, Node.js, and Python runtimes with safe vhost-first ordering and systemd unit cleanup, prefer native host database client binaries over Docker containers, and create or selectively restore cPanel-style full account tar.gz archives.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#142e40}
+      .label{font-size:20px;font-weight:700;letter-spacing:2px;fill:#02695f}
+      .heading{font-size:31px;font-weight:700;letter-spacing:-.6px}
+      .body{font-size:22px;fill:#354e60}
+      .note{font-size:22px;fill:#dce7ed}
+      .icon{stroke:#153447;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .pipe{stroke:#04786c;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="1020" rx="20" fill="#f7f8f4"/>
+  <path fill="#132f40" d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V154H0Z"/>
+  <text x="52" y="72" style="font-size:44px;font-weight:730;letter-spacing:-1.3px;fill:#fff">Runtime switching &amp; account backups</text>
+  <text x="54" y="118" style="font-size:23px;fill:#bcdcd8">In-place runtime switches, native host DB clients &amp; full account .tar.gz backups.</text>
+  <g transform="translate(1018 30)" class="icon" style="stroke:#e6f4f0">
+    <rect x="4" y="12" width="116" height="68" rx="8"/>
+    <path d="M4 32h116M46 52h32"/>
+    <path d="M28 52h8m52 0h8" style="stroke:#fa985f;stroke-width:5"/>
+  </g>
+  <path d="M600 186v712M54 422h1092M54 662h1092" stroke="#c6d3d4" stroke-width="2"/>
+  <g transform="translate(54 186)">
+    <g class="icon" transform="translate(2 4)">
+      <rect x="4" y="8" width="28" height="24" rx="5" fill="#d0eee6"/>
+      <rect x="40" y="38" width="28" height="24" rx="5" fill="#ffdec4"/>
+      <path class="pipe" d="M36 20h18v12m-6-6 6 6 6-6M36 50H18V38m-6 6 6-6 6 6"/>
+    </g>
+    <text class="label" x="96" y="25">01 / RUNTIMES</text>
+    <text class="heading" x="95" y="67">Full runtime switching</text>
+    <text class="body" y="116">Convert sites between static, PHP,</text>
+    <text class="body" y="150">proxy, Node.js &amp; Python in place.</text>
+    <text class="body" y="184">Writes nginx vhost before DB update.</text>
+  </g>
+  <g transform="translate(648 186)">
+    <g class="icon" transform="translate(2 4)">
+      <rect x="6" y="10" width="58" height="42" rx="7" fill="#ffdec4"/>
+      <path d="M16 24l8 7-8 7m14 0h14"/>
+      <circle cx="56" cy="54" r="13" fill="#fff"/>
+      <path class="pipe" d="M50 48l12 12m0-12-12 12"/>
+    </g>
+    <text class="label" x="96" y="25">02 / CLEANUP</text>
+    <text class="heading" x="95" y="67">Systemd unit cleanup</text>
+    <text class="body" y="116">When leaving Node.js or Python, pass</text>
+    <text class="body" y="150">remove_app_service=true to stop and</text>
+    <text class="body" y="184">remove old managed systemd units.</text>
+  </g>
+  <g transform="translate(54 452)">
+    <g class="icon" transform="translate(3 3)">
+      <path d="M2 14v45c0 18 68 18 68 0V14" fill="#ffdec4"/>
+      <ellipse cx="36" cy="14" rx="34" ry="13" fill="#fff"/>
+      <path d="M2 36c0 18 68 18 68 0"/>
+    </g>
+    <text class="label" x="96" y="25">03 / NATIVE DB</text>
+    <text class="heading" x="95" y="67">Host DB client binaries</text>
+    <text class="body" y="116">Runs mysqldump, mariadb-dump, mysql,</text>
+    <text class="body" y="150">pg_dump &amp; psql natively on the host</text>
+    <text class="body" y="184">without spawning helper containers.</text>
+  </g>
+  <g transform="translate(648 452)">
+    <g class="icon" transform="translate(2 2)">
+      <path d="M3 19L37 2l34 17-34 18Z" fill="#d0eee6"/>
+      <path d="M3 19v39l34 18V37Z" fill="#fff"/>
+      <path d="M71 19v39L37 76V37Z" fill="#f5a46f"/>
+      <path d="M20 11l34 17v15"/>
+    </g>
+    <text class="label" x="96" y="25">04 / ARCHIVES</text>
+    <text class="heading" x="95" y="67">Full account backups</text>
+    <text class="body" y="116">Bundles sites, databases, maildirs,</text>
+    <text class="body" y="150">DNS, crons &amp; manifest.json into one</text>
+    <text class="body" y="184">root-only .tar.gz with SHA-256 hash.</text>
+  </g>
+  <g transform="translate(54 692)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="6" y="8" width="58" height="54" rx="8" fill="#fff"/>
+      <path class="pipe" d="M22 24h26M22 36h26M22 48h16"/>
+      <circle cx="15" cy="24" r="2.5" fill="#04786c"/>
+      <circle cx="15" cy="36" r="2.5" fill="#04786c"/>
+      <circle cx="15" cy="48" r="2.5" fill="#f5a46f"/>
+    </g>
+    <text class="label" x="96" y="25">05 / RESTORE</text>
+    <text class="heading" x="95" y="67">Selective restore UI</text>
+    <text class="body" y="116">New /account-backups page for all</text>
+    <text class="body" y="150">roles: inspect manifests, download,</text>
+    <text class="body" y="184">or restore sites, DBs &amp; mail cleanly.</text>
+  </g>
+  <g transform="translate(648 692)">
+    <g class="icon" transform="translate(6 2)">
+      <path d="M30 4L58 15v20c0 18-12 31-28 38C14 66 2 53 2 35V15Z" fill="#d0eee6"/>
+      <path class="pipe" d="M19 37l8 8 16-18"/>
+    </g>
+    <text class="label" x="96" y="25">06 / ISOLATION</text>
+    <text class="heading" x="95" y="67">Owner-scoped archives</text>
+    <text class="body" y="116">Stored under root-only directories</text>
+    <text class="body" y="150">per account slug with strict owner</text>
+    <text class="body" y="184">checks on download and restore.</text>
+  </g>
+  <path fill="#132f40" d="M0 932H1200V1000Q1200 1020 1180 1020H20Q0 1020 0 1000Z"/>
+  <circle cx="61" cy="976" r="7" fill="#f5a46f"/>
+  <text class="note" x="85" y="984">Docker DB helpers remain as automatic fallback. Additive account_backups table uses IF NOT EXISTS.</text>
+</svg>
