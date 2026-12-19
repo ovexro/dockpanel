@@ -93,7 +93,7 @@ check_count cdn 1
 check_count crons 1
 check_count databases 3
 check_count external_db_servers 1
-check_count dns 3
+check_count dns 5
 check_count docker_apps 4
 check_count extensions 3
 check_count git_deploys 2
@@ -125,10 +125,10 @@ for f in $FILES; do
   n=$(code "$ROUTES/$f.rs" | grep -c "audit_log(")
   TOTAL=$((TOTAL + n))
 done
-if [ "$TOTAL" -eq 116 ]; then
-  ok "grand total audit_log() calls across all 33 files is 116 (13 pre-existing + 97 from this session's own extension + 3 from the later SFTP feature's own enable/disable/reset-password credential-lifecycle events, minus 2 for the retired Traefik install/uninstall, plus 2 from external database servers (GH #225): a credential change and a remote drop, plus 3 from native MySQL install/connect/uninstall)"
+if [ "$TOTAL" -eq 118 ]; then
+  ok "grand total audit_log() calls across all 33 files is 118 (13 pre-existing + 97 from this session's own extension + 3 from the later SFTP feature's own enable/disable/reset-password credential-lifecycle events, minus 2 for the retired Traefik install/uninstall, plus 2 from external database servers (GH #225): a credential change and a remote drop, plus 3 from native MySQL install/connect/uninstall, plus 2 from per-user DNS credential rotation and zone transfer)"
 else
-  bad "grand total audit_log() calls: expected 116, found $TOTAL"
+  bad "grand total audit_log() calls: expected 118, found $TOTAL"
 fi
 
 # ── 3. Targeted content checks — the highest-value / trickiest sites ───

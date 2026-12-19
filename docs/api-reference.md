@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 876 REST endpoints (562 backend + 314 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 882 REST endpoints (568 backend + 314 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -180,10 +180,10 @@ returns, and a certificate that is real and healthy sits behind it.
 
 ---
 
-## Databases (14 endpoints)
+## Databases (15 endpoints)
 
 ### `POST /api/databases`
-Create a MySQL or PostgreSQL database in a Docker container.
+Create a managed database in a Docker container, or provision/link one on a native host MySQL or external database server.
 
 ```json
 {
@@ -193,15 +193,17 @@ Create a MySQL or PostgreSQL database in a Docker container.
 }
 ```
 
-**Engines**: `postgres`, `mysql`, `mariadb`
+**Container engines**: `postgres` (`postgres:16`), `mariadb` (`mariadb:11`), and legacy `mysql` alias (runs `mariadb:11`).
 
-**External server** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login. `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
+**Native host MySQL (self-service for site owners)** — when the target site's server has native host MySQL installed and tracked as Local MySQL (listed by `GET /api/databases/local-servers`), any site owner may pass `engine: "mysql"`, `external_server_id: "<local-mysql-id>"`, and `external_mode: "provisioned"`. Native MySQL listens on host loopback (`127.0.0.1`), caps database/login names at 32 characters, and is intended for sites (not Docker stack containers). Non-admin `DELETE /api/databases/{id}` unlinks the panel entry while leaving the MySQL schema/login intact; admins may pass `?drop_remote=true` to drop both.
+
+**Arbitrary external servers** (admin only, #225): add `external_server_id` and `external_mode`. `provisioned` creates the database and a login of the same name on the server with its admin login (blocked if the server's last test reported `can_provision=false`). `linked` stores an existing database's own login after checking it, and takes `db_user` and `password`. The engine comes from the server.
 
 ```json
-{ "site_id": "uuid", "name": "shop", "external_server_id": "uuid", "external_mode": "provisioned" }
+{ "site_id": "uuid", "name": "shop", "engine": "mysql", "external_server_id": "uuid", "external_mode": "provisioned" }
 ```
 
-`DELETE /api/databases/{id}` only unlinks an external database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
+`DELETE /api/databases/{id}` only unlinks an external/native database. Add `?drop_remote=true` (admin only, provisioned databases only) to drop it and its login on the server too.
 
 ### `GET /api/databases`
 List all databases.
@@ -228,6 +230,7 @@ Execute SQL query.
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/databases/local-servers` | List tracked native host database servers (e.g., Local MySQL) usable by the caller's sites |
+| GET | `/api/databases/sites` | List sites the caller can target on the Databases page (active server for admins; all owned hosts for non-admins) |
 | DELETE | `/api/databases/{id}` | Delete database + container (external: unlink, or `?drop_remote=true` to drop it on its server) |
 | GET | `/api/databases/{id}/credentials` | Connection string |
 | GET | `/api/databases/{id}/tables` | List tables |

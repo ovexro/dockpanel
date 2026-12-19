@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-thirteen suites, **5505 assertions**:
+survivable. Two-hundred-thirteen suites, **5510 assertions**:
 
 | Suite | Assertions |
 |---|---|
@@ -617,7 +617,7 @@ survivable. Two-hundred-thirteen suites, **5505 assertions**:
 | `site-workers-pin-e2e.sh` | 16 |
 | `native-mysql-pin-e2e.sh` | 16 |
 | `bare-metal-ingress-pin-e2e.sh` | 16 |
-| `user-dns-and-local-mysql-pin-e2e.sh` | 12 |
+| `user-dns-and-local-mysql-pin-e2e.sh` | 17 |
 
 **On a schedule, from outside** (`live-surfaces.yml`, daily). Every layer above
 runs because something changed, which is exactly why none of them could catch the

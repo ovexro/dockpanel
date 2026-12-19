@@ -245,6 +245,52 @@ fn pdns_parse_record_id(id: &str) -> Result<(String, String, String), ApiError> 
     Ok((parts[0].to_string(), parts[1].to_string(), parts[2].to_string()))
 }
 
+/// Parse the `rrsets` array from a PowerDNS zone response. Fails closed if
+/// the payload does not contain an explicit `rrsets` array so a malformed or
+/// error response can never be mistaken for an empty zone before a PATCH.
+fn parse_pdns_zone_rrsets(zone_data: &serde_json::Value) -> Result<Vec<serde_json::Value>, ApiError> {
+    zone_data
+        .get("rrsets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                "Invalid PowerDNS zone response; no changes were made",
+            )
+        })
+}
+
+/// Read a PowerDNS zone's current rrsets before mutating it. Always checks HTTP
+/// status and JSON shape so a transient failure never causes a REPLACE/DELETE
+/// patch to wipe existing sibling records.
+async fn pdns_fetch_zone_rrsets(
+    client: &reqwest::Client,
+    pdns_url: &str,
+    headers: &reqwest::header::HeaderMap,
+    zone_fqdn: &str,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let resp = client
+        .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|e| upstream_error("PowerDNS API", e))?;
+    if !resp.status().is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
+        tracing::warn!("PowerDNS error (read zone {zone_fqdn}): {body_text}");
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            "Failed to read current PowerDNS zone records; no changes were made",
+        ));
+    }
+    let zone_data: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| upstream_error("PowerDNS response", e))?;
+    parse_pdns_zone_rrsets(&zone_data)
+}
+
 /// Flatten PowerDNS rrsets into individual records matching the Cloudflare format.
 fn pdns_flatten_records(rrsets: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut records = Vec::new();
@@ -416,12 +462,27 @@ pub async fn create_zone(
         }
     }
 
-    let domain = body.domain.trim();
+    let domain = body.domain.trim().to_ascii_lowercase();
     if domain.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Domain is required"));
     }
-    if !crate::routes::is_valid_domain(domain) {
+    if !crate::routes::is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain name"));
+    }
+    let domain = domain.as_str();
+    let local_server_id = state.agents.local_server_id().await;
+
+    // Reject duplicates up front (including legacy rows where server_id is NULL,
+    // which PostgreSQL's unique index on (domain, server_id) treats as distinct).
+    let existing_zone: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM dns_zones WHERE lower(domain) = lower($1) LIMIT 1",
+    )
+    .bind(domain)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("check existing dns zone", e))?;
+    if existing_zone.is_some() {
+        return Err(err(StatusCode::CONFLICT, "Zone already exists"));
     }
 
     match provider {
@@ -465,10 +526,11 @@ pub async fn create_zone(
                 cf_api_token, &state.config.jwt_secret,
             ).map_err(|e| internal_error("encrypt cf token", e))?;
             let zone: DnsZone = sqlx::query_as(
-                "INSERT INTO dns_zones (user_id, domain, provider, cf_zone_id, cf_api_token, cf_api_email) \
-                 VALUES ($1, $2, 'cloudflare', $3, $4, $5) RETURNING *",
+                "INSERT INTO dns_zones (user_id, server_id, domain, provider, cf_zone_id, cf_api_token, cf_api_email) \
+                 VALUES ($1, $2, $3, 'cloudflare', $4, $5, $6) RETURNING *",
             )
             .bind(claims.sub)
+            .bind(local_server_id)
             .bind(domain)
             .bind(cf_zone_id)
             .bind(&cf_token_enc)
@@ -585,10 +647,11 @@ pub async fn create_zone(
             }
 
             let zone: DnsZone = sqlx::query_as(
-                "INSERT INTO dns_zones (user_id, domain, provider) \
-                 VALUES ($1, $2, 'powerdns') RETURNING *",
+                "INSERT INTO dns_zones (user_id, server_id, domain, provider) \
+                 VALUES ($1, $2, $3, 'powerdns') RETURNING *",
             )
             .bind(claims.sub)
+            .bind(local_server_id)
             .bind(domain)
             .fetch_one(&state.db)
             .await
@@ -823,24 +886,41 @@ pub async fn transfer_zone(
             token, &state.config.jwt_secret,
         ).map_err(|e| internal_error("encrypt cf token", e))?;
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE dns_zones SET user_id = $1, cf_api_token = $2, cf_api_email = $3, updated_at = NOW() \
-             WHERE id = $4",
+             WHERE id = $4 AND user_id = $5",
         )
         .bind(new_owner)
         .bind(&cf_token_enc)
         .bind(cf_email)
         .bind(zone_id)
+        .bind(previous_owner)
         .execute(&state.db)
         .await
         .map_err(|e| internal_error("transfer zone", e))?;
+        if res.rows_affected() == 0 {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "DNS zone ownership changed during transfer; refresh and try again",
+            ));
+        }
     } else {
-        sqlx::query("UPDATE dns_zones SET user_id = $1, updated_at = NOW() WHERE id = $2")
-            .bind(new_owner)
-            .bind(zone_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| internal_error("transfer zone", e))?;
+        let res = sqlx::query(
+            "UPDATE dns_zones SET user_id = $1, updated_at = NOW() \
+             WHERE id = $2 AND user_id = $3",
+        )
+        .bind(new_owner)
+        .bind(zone_id)
+        .bind(previous_owner)
+        .execute(&state.db)
+        .await
+        .map_err(|e| internal_error("transfer zone", e))?;
+        if res.rows_affected() == 0 {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "DNS zone ownership changed during transfer; refresh and try again",
+            ));
+        }
     }
 
     let ip = crate::routes::client_ip(&req_headers);
@@ -1021,28 +1101,18 @@ pub async fn create_record(
                 body.content.clone()
             };
 
-            // First, get existing records for this name+type to merge
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
+            // First, get existing records for this name+type to merge — fail closed if
+            // PowerDNS cannot be read so a transient error never wipes sibling records.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
             let mut existing_records: Vec<serde_json::Value> = Vec::new();
-            if get_resp.status().is_success() {
-                let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-                if let Some(rrsets) = zone_data.get("rrsets").and_then(|v| v.as_array()) {
-                    for rrset in rrsets {
-                        let rr_name = rrset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let rr_type = rrset.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if rr_name == rec_name && rr_type == body.rtype {
-                            if let Some(recs) = rrset.get("records").and_then(|v| v.as_array()) {
-                                existing_records = recs.clone();
-                            }
-                            break;
-                        }
+            for rrset in &rrsets {
+                let rr_name = rrset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let rr_type = rrset.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if rr_name == rec_name && rr_type == body.rtype {
+                    if let Some(recs) = rrset.get("records").and_then(|v| v.as_array()) {
+                        existing_records = recs.clone();
                     }
+                    break;
                 }
             }
 
@@ -1190,16 +1260,8 @@ pub async fn update_record(
                 body.content.clone()
             };
 
-            // Get current rrsets for the old name+type
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
-            let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-            let rrsets = zone_data.get("rrsets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            // Get current rrsets for the old name+type — fail closed on read error.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
 
             let mut patch_rrsets: Vec<serde_json::Value> = Vec::new();
 
@@ -1391,16 +1453,8 @@ pub async fn delete_record(
                 return Err(err(StatusCode::BAD_REQUEST, "Invalid record ID"));
             }
 
-            // Get current rrset
-            let get_resp = client
-                .get(&format!("{pdns_url}/api/v1/servers/localhost/zones/{zone_fqdn}"))
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(|e| upstream_error("PowerDNS API", e))?;
-
-            let zone_data: serde_json::Value = get_resp.json().await.unwrap_or_default();
-            let rrsets = zone_data.get("rrsets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            // Get current rrset — fail closed on read error.
+            let rrsets = pdns_fetch_zone_rrsets(&client, &pdns_url, &headers, &zone_fqdn).await?;
 
             let mut remaining: Vec<serde_json::Value> = Vec::new();
             for rrset in &rrsets {
@@ -3013,5 +3067,14 @@ mod tests {
         assert!(is_record_in_zone("a.b.EXAMPLE.COM.", "example.com."));
         assert!(!is_record_in_zone("evil-example.com.", "example.com."));
         assert!(!is_record_in_zone("other.net.", "example.com."));
+    }
+
+    #[test]
+    fn parse_pdns_zone_rrsets_fails_closed_when_missing_or_invalid() {
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({})).is_err());
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({"error": "Not Found"})).is_err());
+        assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": null})).is_err());
+        let ok = super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": [{"name": "example.com.", "type": "A"}]})).unwrap();
+        assert_eq!(ok.len(), 1);
     }
 }

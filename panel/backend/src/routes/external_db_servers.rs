@@ -59,6 +59,7 @@ pub struct ExternalDbServer {
     pub last_check_ok: Option<bool>,
     pub last_check_message: Option<String>,
     pub database_count: i64,
+    pub is_local_mysql: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -69,6 +70,7 @@ const SELECT_SERVER: &str = "SELECT eds.id, eds.server_id, s.name AS server_name
      eds.maintenance_db, eds.user_host, eds.server_version, eds.can_provision, \
      eds.last_checked_at, eds.last_check_ok, eds.last_check_message, \
      (SELECT COUNT(*) FROM databases d WHERE d.external_server_id = eds.id) AS database_count, \
+     EXISTS(SELECT 1 FROM servers ls WHERE ls.local_mysql_server_id = eds.id) AS is_local_mysql, \
      eds.created_at, eds.updated_at \
      FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id";
 
@@ -405,6 +407,19 @@ pub async fn update(
         .unwrap_or(&current.user_host)
         .to_string();
     validate_common(&host, port, &tls_mode, &maintenance_db, &user_host)?;
+
+    // A tracked Local MySQL registration backs self-service native MySQL for
+    // every site owner on that host, so its address/port/login host cannot be
+    // repointed to another machine even while database_count == 0.
+    if current.is_local_mysql
+        && (host != current.host || port != current.port || user_host != current.user_host)
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This server is managed as Local MySQL, so its host, port and login host cannot change. \
+             Reconnect Local MySQL if the host port changed, or register a separate external server.",
+        ));
+    }
 
     // Repointing a server that live apps use would move them to a different
     // machine without a word. The login host part is locked too: provisioned

@@ -196,6 +196,29 @@ export default function Dns() {
   const isOwnedByMe = (zone: DnsZone | null) =>
     !zone || !zone.user_id || !user?.id || zone.user_id === user.id;
 
+  const clearZoneDrafts = (provider?: string) => {
+    setShowRecordForm(false);
+    setEditingRecord(null);
+    setRecType("A");
+    setRecName("");
+    setRecContent("");
+    setRecTtl(provider === "powerdns" ? "3600" : "1");
+    setRecProxied(false);
+    setRecPriority("10");
+    setCustomTtl("");
+    setShowZoneTransfer(false);
+    setTransferEmail("");
+    setTransferToken("");
+    setShowCredentialsForm(false);
+    setCredToken("");
+    setCredEmail("");
+    setShowImport(false);
+    setImportText("");
+    setShowTemplates(false);
+    setPropagation(null);
+    setCheckingProp(null);
+  };
+
   const loadZones = async (showAll = allUserZones) => {
     try {
       const endpoint = isAdmin && showAll ? "/admin/dns/zones" : "/dns/zones";
@@ -209,6 +232,7 @@ export default function Dns() {
           selectZone(data[0]);
         } else {
           activeZoneId.current = null;
+          clearZoneDrafts();
           setSelectedZone(null);
           setRecords([]);
         }
@@ -225,13 +249,12 @@ export default function Dns() {
 
   const selectZone = async (zone: DnsZone) => {
     activeZoneId.current = zone.id;
+    clearZoneDrafts(zone.provider);
     setSelectedZone(zone);
     setSelectedRecords(new Set());
     setHealthCheck(null);
     setShowChangelog(false);
     setShowTransfers(false);
-    setShowZoneTransfer(false);
-    setShowCredentialsForm(false);
     setAxfrText("");
     setNotifyText("");
     setDnssec(null);
@@ -395,11 +418,12 @@ export default function Dns() {
   };
 
   const handleSaveRecord = async () => {
-    if (!selectedZone) return;
+    if (!selectedZone || !isOwnedByMe(selectedZone)) return;
+    const targetZone = selectedZone;
     setSavingRecord(true);
     setMessage({ text: "", type: "" });
 
-    const ttlValue = recTtl === "custom" ? (parseInt(customTtl) || 3600) : (parseInt(recTtl) || (selectedZone.provider === "powerdns" ? 3600 : 1));
+    const ttlValue = recTtl === "custom" ? (parseInt(customTtl) || 3600) : (parseInt(recTtl) || (targetZone.provider === "powerdns" ? 3600 : 1));
     const body: Record<string, unknown> = {
       type: recType,
       name: recName,
@@ -407,7 +431,7 @@ export default function Dns() {
       ttl: ttlValue,
     };
 
-    if (selectedZone.provider === "cloudflare" && ["A", "AAAA", "CNAME"].includes(recType)) {
+    if (targetZone.provider === "cloudflare" && ["A", "AAAA", "CNAME"].includes(recType)) {
       body.proxied = recProxied;
     }
     if (recType === "MX") {
@@ -416,14 +440,16 @@ export default function Dns() {
 
     try {
       if (editingRecord) {
-        await api.put(`/dns/zones/${selectedZone.id}/records/${editingRecord.id}`, body);
+        await api.put(`/dns/zones/${targetZone.id}/records/${editingRecord.id}`, body);
         setMessage({ text: "Record updated", type: "success" });
       } else {
-        await api.post(`/dns/zones/${selectedZone.id}/records`, body);
+        await api.post(`/dns/zones/${targetZone.id}/records`, body);
         setMessage({ text: "Record created", type: "success" });
       }
-      setShowRecordForm(false);
-      selectZone(selectedZone);
+      if (activeZoneId.current === targetZone.id) {
+        setShowRecordForm(false);
+        selectZone(targetZone);
+      }
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Save failed", type: "error" });
     } finally {

@@ -1,8 +1,9 @@
 # Databases
 
-DockPanel runs each managed database in its own Docker container, deliberately
-isolated from everything else on the box. That isolation is the reason most
-questions about databases have surprising answers, so this guide leads with it.
+DockPanel runs managed container databases in isolated Docker containers, and
+also supports native host **MySQL 8.4** (plus external database servers) when
+installed and connected on a host. Isolation is the reason most questions about
+databases have surprising answers, so this guide leads with it.
 
 ## The one thing to know first
 
@@ -29,15 +30,26 @@ what keeps them from reaching each other too.
 
 ## Engines
 
-| Engine | Image | Shown in the panel as |
-|--------|-------|-----------------------|
-| PostgreSQL | `postgres:16` | PostgreSQL 16 |
-| MariaDB | `mariadb:11` | MariaDB 11 |
-| MySQL | `mariadb:11` | — |
+| Engine | Runtime | Shown in the panel as |
+|--------|---------|-----------------------|
+| PostgreSQL | `postgres:16` container | PostgreSQL 16 |
+| MariaDB | `mariadb:11` container | MariaDB 11 |
+| MySQL (legacy container alias) | `mariadb:11` container | — |
+| MySQL (Native host) | Host `mysqld` (`127.0.0.1:3306`) | MySQL 8.4 (Native) |
 
-Choosing **MySQL** gives you **MariaDB**. They are wire-compatible for ordinary
-application use, but if you depend on a MySQL-specific feature, know that you are
-talking to MariaDB.
+Choosing the legacy container `mysql` engine via the API gives you **MariaDB**.
+When native host MySQL is installed and connected on a site's server, the panel
+offers **MySQL (Native)** directly in the Engine picker for sites on that host.
+
+### Native host MySQL
+
+- **Host loopback only (`127.0.0.1:3306`):** reachable from bare-metal sites
+  running on the same server, not from ordinary Docker stack containers.
+- **32-character name limit:** MySQL caps login names at 32 characters, and
+  DockPanel creates a per-database login matching the database name.
+- **Unlink vs drop:** deleting a native MySQL database as a non-admin **unlinks**
+  it from DockPanel while leaving the schema and login on MySQL intact. Only an
+  administrator can physically drop it on the server (`?drop_remote=true`).
 
 Redis and MongoDB are **not** managed database engines. They exist only as
 one-click app templates, which means none of this guide applies to them — no

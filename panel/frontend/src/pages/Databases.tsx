@@ -967,12 +967,13 @@ export default function Databases() {
   // Password reset state
   const [resettingPw, setResettingPw] = useState<string | null>(null);
   const [pwResetSuccess, setPwResetSuccess] = useState<string | null>(null);
+  const [engineNotice, setEngineNotice] = useState("");
 
   const fetchData = async () => {
     try {
       const [dbs, sitesData, stacksData, localDbData] = await Promise.all([
         api.get<Database[]>("/databases"),
-        api.get<Site[]>("/sites"),
+        api.get<Site[]>("/databases/sites"),
         // Stacks are admin-only server-side (require_admin) — skip the call
         // entirely for non-admins rather than surfacing its 403 as a page error.
         isAdmin ? api.get<Stack[]>("/stacks") : Promise.resolve([] as Stack[]),
@@ -994,17 +995,20 @@ export default function Databases() {
     }
   };
 
-  const selectedOwnerServerId =
-    ownerType === "site"
-      ? sites.find((x) => x.id === siteId)?.server_id ?? null
-      : stacks.find((x) => x.id === stackId)?.server_id ?? null;
+  const selectedSite =
+    ownerType === "site" ? sites.find((x) => x.id === siteId) ?? null : null;
   const availableLocalMysql =
-    localServers.find(
-      (s) => s.engine === "mysql" && (!selectedOwnerServerId || s.server_id === selectedOwnerServerId),
-    ) ?? null;
-  const localMysqlLabel = availableLocalMysql
+    ownerType === "site" && selectedSite?.server_id
+      ? localServers.find(
+          (s) => s.engine === "mysql" && s.server_id === selectedSite.server_id,
+        ) ?? null
+      : null;
+  const anyLocalMysql =
+    ownerType === "site" ? localServers.find((s) => s.engine === "mysql") ?? null : null;
+  const localMysqlSource = availableLocalMysql ?? (!selectedSite ? anyLocalMysql : null);
+  const localMysqlLabel = localMysqlSource
     ? (() => {
-        const ver = availableLocalMysql.server_version?.match(/^(\d+\.\d+)/)?.[1];
+        const ver = localMysqlSource.server_version?.match(/^(\d+\.\d+)/)?.[1];
         return ver ? `MySQL ${ver} (Native)` : "MySQL (Native)";
       })()
     : null;
@@ -1012,8 +1016,17 @@ export default function Databases() {
   useEffect(() => {
     if (engine === "local-mysql" && !availableLocalMysql) {
       setEngine("postgres");
+      if (ownerType === "stack") {
+        setEngineNotice(
+          "Switched to PostgreSQL 16 — Native MySQL binds to host loopback (127.0.0.1), which Docker stack containers cannot reach.",
+        );
+      } else if (selectedSite) {
+        setEngineNotice(
+          "Switched to PostgreSQL 16 — Native MySQL is not installed on this site's server.",
+        );
+      }
     }
-  }, [engine, availableLocalMysql]);
+  }, [engine, availableLocalMysql, ownerType, selectedSite]);
 
   useEffect(() => {
     fetchData();
@@ -1027,6 +1040,10 @@ export default function Databases() {
     setSubmitting(true);
     try {
       const ext = externalServers.find((x) => x.id === location);
+      if (!ext && engine === "local-mysql" && !availableLocalMysql) {
+        setError("Select a site on a server with Native MySQL installed.");
+        return;
+      }
       const useLocalMysql = !ext && engine === "local-mysql" && availableLocalMysql;
       await api.post("/databases", {
         site_id: ownerType === "site" ? siteId : undefined,
@@ -1311,7 +1328,11 @@ export default function Databases() {
                     }}
                     className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm bg-dark-800"
                   >
-                    <option value="">New DockPanel container</option>
+                    <option value="">
+                      {ownerType === "site" && (availableLocalMysql || anyLocalMysql)
+                        ? "Managed on this server (Docker or Native MySQL)"
+                        : "New DockPanel container"}
+                    </option>
                     {usable.map((x) => (
                       <option key={x.id} value={x.id}>
                         {x.name} ({engineLabels[x.engine] ?? x.engine}, {x.host})
@@ -1476,20 +1497,30 @@ export default function Databases() {
               <select
                 id="db-engine"
                 value={engine}
-                onChange={(e) => setEngine(e.target.value)}
+                onChange={(e) => {
+                  setEngine(e.target.value);
+                  setEngineNotice("");
+                }}
                 className="w-full px-3 py-2.5 border border-dark-500 rounded-lg focus:ring-2 focus:ring-accent-500 focus:border-accent-500 outline-none text-sm bg-dark-800"
               >
                 <option value="postgres">PostgreSQL 16</option>
                 <option value="mariadb">MariaDB 11</option>
-                {availableLocalMysql && (
-                  <option value="local-mysql">{localMysqlLabel}</option>
+                {ownerType === "site" && localMysqlLabel && (availableLocalMysql || !selectedSite) && (
+                  <option value="local-mysql" disabled={!availableLocalMysql}>
+                    {availableLocalMysql ? localMysqlLabel : `${localMysqlLabel} (select a site first)`}
+                  </option>
                 )}
               </select>
               <p className="text-xs text-dark-300 mt-1">
-                {availableLocalMysql
-                  ? "Native MySQL on this server, or Docker MariaDB / PostgreSQL"
-                  : "MariaDB or PostgreSQL container"}
+                {ownerType === "site" && availableLocalMysql
+                  ? "Native MySQL on this server (127.0.0.1), or Docker MariaDB / PostgreSQL"
+                  : ownerType === "site" && !selectedSite && anyLocalMysql
+                    ? "Select a site first to enable Native MySQL on its server, or use a Docker container"
+                    : "MariaDB or PostgreSQL container"}
               </p>
+              {engineNotice && (
+                <p className="text-xs text-warn-400 mt-1">{engineNotice}</p>
+              )}
             </div>
             )}
           </div>
@@ -1710,7 +1741,7 @@ export default function Databases() {
                             onClick={() => handleDelete(db.id)}
                             className="text-xs text-danger-500 hover:text-danger-500"
                           >
-                            Delete
+                            {db.external_server_id && !(db.external_mode === "provisioned" && isAdmin) ? "Unlink" : "Delete"}
                           </button>
                         )}
                       </div>

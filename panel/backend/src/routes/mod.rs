@@ -1209,6 +1209,7 @@ pub fn router() -> Router<AppState> {
         // Databases
         .route("/api/databases", get(databases::list).post(databases::create))
         .route("/api/databases/local-servers", get(databases::list_local_servers))
+        .route("/api/databases/sites", get(databases::list_sites))
         .route("/api/databases/{id}", delete(databases::remove))
         .route("/api/databases/{id}/credentials", get(databases::credentials))
         .route("/api/databases/{id}/tables", get(databases::tables))

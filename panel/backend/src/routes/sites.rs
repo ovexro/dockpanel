@@ -2607,11 +2607,20 @@ pub async fn remove(
         ).await;
     }
 
-    // Decrement reseller site counter
+    // Decrement reseller site and cascaded-database counters against the site's owner
+    // (not `claims.sub`, which may be an administrator deleting a tenant's site).
+    let cascaded_dbs = databases.len() as i32;
     let _ = sqlx::query(
-        "UPDATE reseller_profiles SET used_sites = GREATEST(used_sites - 1, 0), updated_at = NOW() \
+        "UPDATE reseller_profiles \
+         SET used_sites = GREATEST(used_sites - 1, 0), \
+             used_databases = GREATEST(used_databases - $2, 0), \
+             updated_at = NOW() \
          WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
-    ).bind(claims.sub).execute(&state.db).await;
+    )
+    .bind(site.user_id)
+    .bind(cascaded_dbs)
+    .execute(&state.db)
+    .await;
 
     tracing::info!("Site deleted: {}", site.domain);
     let ip = crate::routes::client_ip(&headers);

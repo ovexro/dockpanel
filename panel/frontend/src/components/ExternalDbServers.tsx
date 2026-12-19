@@ -24,6 +24,7 @@ export interface ExternalDbServer {
   last_check_ok: boolean | null;
   last_check_message: string | null;
   database_count: number;
+  is_local_mysql?: boolean;
 }
 
 interface ServerOption {
@@ -241,7 +242,7 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
   };
 
   const editing = editingId ? servers.find((s) => s.id === editingId) : undefined;
-  const addressLocked = !!editing && editing.database_count > 0;
+  const addressLocked = !!editing && (editing.database_count > 0 || !!editing.is_local_mysql);
 
   return (
     <div className="bg-dark-800 rounded-lg border border-dark-500 p-5 mb-6 space-y-4">
@@ -386,13 +387,15 @@ export default function ExternalDbServers({ onChanged }: { onChanged?: () => voi
             ) : (
               <div>
                 <label htmlFor="eds-uhost" className="block text-xs font-medium text-dark-100 mb-1">New users connect from</label>
-                <input id="eds-uhost" value={form.user_host} onChange={(e) => set("user_host", e.target.value)} placeholder="%" className={inputCls} />
+                <input id="eds-uhost" disabled={addressLocked} value={form.user_host} onChange={(e) => set("user_host", e.target.value)} placeholder="%" className={inputCls} />
               </div>
             )}
           </div>
           {addressLocked && (
             <p className="text-xs text-dark-300">
-              Databases use this server, so its host and port are locked. Register a new address as a separate server.
+              {editing?.is_local_mysql
+                ? "This server is managed as Local MySQL, so its host, port and login host are locked. Reconnect Local MySQL if the host port changed, or register a separate external server."
+                : "Databases use this server, so its host, port and login host are locked. Register a new address as a separate server."}
             </p>
           )}
           <p className="text-xs text-dark-300">
