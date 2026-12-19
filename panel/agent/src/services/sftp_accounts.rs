@@ -888,22 +888,17 @@ pub async fn sync_authorized_keys(uid: i32, keys: &[String]) -> Result<usize, St
         let _ = std::fs::set_permissions(SFTP_KEYS_DIR, std::fs::Permissions::from_mode(0o755));
     }
     let target = format!("{SFTP_KEYS_DIR}/{username}");
-    let tmp = format!("{target}.tmp.{}", uuid::Uuid::new_v4());
     let body = if clean_lines.is_empty() {
         String::new()
     } else {
         format!("{}\n", clean_lines.join("\n"))
     };
-    std::fs::write(&tmp, body).map_err(|e| format!("Failed to write {target}: {e}"))?;
+    std::fs::write(&target, body).map_err(|e| format!("Failed to write {target}: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644));
     }
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Failed to install {target}: {e}")
-    })?;
     ensure_sshd_dropin().await?;
     Ok(clean_lines.len())
 }
