@@ -1,3 +1,4 @@
+pub mod account_backups;
 pub mod activity;
 pub mod agent_checkin;
 pub mod alerts;
@@ -1584,6 +1585,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/notifications/read", delete(notifications::delete_read))
         .route("/api/notifications/{id}", delete(notifications::delete_one))
         // Backup Orchestrator
+        // Full Account Backups (cPanel-style per-account archives)
+        .route("/api/account-backups", get(account_backups::list).post(account_backups::create))
+        .route("/api/account-backups/{id}", delete(account_backups::remove))
+        .route("/api/account-backups/{id}/manifest", get(account_backups::get_manifest))
+        .route("/api/account-backups/{id}/download", get(account_backups::download))
+        .route("/api/account-backups/{id}/restore", post(account_backups::restore))
         .route("/api/backup-orchestrator/all", get(backup_orchestrator::list_all_backups))
         .route("/api/backup-orchestrator/health", get(backup_orchestrator::health))
         .route("/api/backup-orchestrator/preflight", get(backup_orchestrator::preflight))

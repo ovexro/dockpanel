@@ -5,8 +5,12 @@ use axum::{
     Json, Router,
 };
 
+use axum::body::Body;
+use axum::http::header;
+use axum::response::Response;
+
 use super::{is_valid_domain, AppState};
-use crate::services::backups;
+use crate::services::{account_backups, backups};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -186,8 +190,66 @@ async fn chown_restored_tree(target: &str) {
     crate::services::host_env::hand_tree_except_git_async(target).await;
 }
 
+/// POST /backups/accounts/{slug}/create — Create a full account backup archive.
+async fn account_create(
+    Path(slug): Path<String>,
+    Json(body): Json<account_backups::CreateAccountBackupRequest>,
+) -> Result<Json<account_backups::AccountBackupResult>, ApiErr> {
+    if !account_backups::is_valid_account_slug(&slug) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid account slug"));
+    }
+    let res = account_backups::create_account_backup(&slug, &body)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(res))
+}
+
+/// GET /backups/accounts/{slug}/download/{filename} — Download a full account archive.
+async fn account_download(
+    Path((slug, filename)): Path<(String, String)>,
+) -> Result<Response, ApiErr> {
+    let path = account_backups::resolve_account_backup_path(&slug, &filename)
+        .map_err(|e| err(StatusCode::NOT_FOUND, &e))?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Read failed: {e}")))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/gzip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(bytes))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Response error: {e}")))
+}
+
+/// POST /backups/accounts/{slug}/restore/{filename} — Restore a full account archive.
+async fn account_restore(
+    Path((slug, filename)): Path<(String, String)>,
+    Json(body): Json<account_backups::RestoreAccountBackupRequest>,
+) -> Result<Json<account_backups::AccountRestoreReport>, ApiErr> {
+    let report = account_backups::restore_account_backup(&slug, &filename, &body)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(report))
+}
+
+/// DELETE /backups/accounts/{slug}/{filename} — Delete a full account archive.
+async fn account_delete(
+    Path((slug, filename)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    account_backups::delete_account_backup(&slug, &filename)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/backups/accounts/{slug}/create", post(account_create))
+        .route("/backups/accounts/{slug}/download/{filename}", get(account_download))
+        .route("/backups/accounts/{slug}/restore/{filename}", post(account_restore))
+        .route("/backups/accounts/{slug}/{filename}", delete(account_delete))
         .route("/backups/{domain}/create", post(create))
         .route("/backups/{domain}/list", get(list))
         .route("/backups/{domain}/browse/{filename}", get(browse))
