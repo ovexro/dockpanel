@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1020" viewBox="0 0 1200 1020" role="img" aria-labelledby="title desc">
+  <title id="title">PowerDNS wildcards, error pages &amp; WP Toolkit</title>
+  <desc id="desc">Issue and auto-renew DNS-01 wildcard SSL certificates on PowerDNS alongside Cloudflare, configure custom nginx error pages (400 to 504) per site with rename and delete cleanup, and open WordPress Toolkit to non-admin site owners scoped strictly to their own sites.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#142e40}
+      .label{font-size:20px;font-weight:700;letter-spacing:2px;fill:#02695f}
+      .heading{font-size:31px;font-weight:700;letter-spacing:-.6px}
+      .body{font-size:22px;fill:#354e60}
+      .note{font-size:22px;fill:#dce7ed}
+      .icon{stroke:#153447;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .pipe{stroke:#04786c;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="1020" rx="20" fill="#f7f8f4"/>
+  <path fill="#132f40" d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V154H0Z"/>
+  <text x="52" y="72" style="font-size:44px;font-weight:730;letter-spacing:-1.3px;fill:#fff">PowerDNS SSL, error pages &amp; WP</text>
+  <text x="54" y="118" style="font-size:23px;fill:#bcdcd8">DNS-01 wildcard certs on PowerDNS, custom nginx error pages &amp; non-admin WP Toolkit.</text>
+  <g transform="translate(1020 28)" class="icon" style="stroke:#e6f4f0">
+    <path d="M58 6L106 24v26c0 24-18 42-48 52C28 92 10 74 10 50V24Z"/>
+    <path d="M38 52l14 14 26-28" style="stroke:#fa985f;stroke-width:4.5"/>
+  </g>
+  <path d="M600 186v712M54 422h1092M54 662h1092" stroke="#c6d3d4" stroke-width="2"/>
+  <g transform="translate(54 186)">
+    <g class="icon" transform="translate(2 3)">
+      <circle cx="36" cy="36" r="30" fill="#d0eee6"/>
+      <ellipse cx="36" cy="36" rx="13" ry="30" fill="#fff"/>
+      <path d="M7 36h58M12 20h48M12 52h48"/>
+      <circle cx="56" cy="54" r="12" fill="#ffdec4"/>
+      <path class="pipe" d="M51 54h10M56 49v10"/>
+    </g>
+    <text class="label" x="96" y="25">01 / WILDCARD SSL</text>
+    <text class="heading" x="95" y="67">PowerDNS DNS-01 certs</text>
+    <text class="body" y="116">Provision &amp; renew *.domain wildcard</text>
+    <text class="body" y="150">certs via the PowerDNS API alongside</text>
+    <text class="body" y="184">existing Cloudflare DNS-01 zones.</text>
+  </g>
+  <g transform="translate(648 186)">
+    <g class="icon" transform="translate(4 4)">
+      <path class="pipe" d="M56 26A24 24 0 1 0 58 44"/>
+      <path class="pipe" d="M46 26h12V14"/>
+      <rect x="24" y="26" width="20" height="18" rx="4" fill="#ffdec4"/>
+      <path d="M28 26v-5a6 6 0 0 1 12 0v5"/>
+    </g>
+    <text class="label" x="96" y="25">02 / RENEWALS</text>
+    <text class="heading" x="95" y="67">Shared DNS-01 renewal</text>
+    <text class="body" y="116">One payload builder powers both UI</text>
+    <text class="body" y="150">issuance and background auto-renew,</text>
+    <text class="body" y="184">keeping legacy Cloudflare calls valid.</text>
+  </g>
+  <g transform="translate(54 452)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="4" y="8" width="62" height="52" rx="7" fill="#fff"/>
+      <path d="M4 22h62" fill="none"/>
+      <path d="M22 36l10 10m0-10-10 10" stroke="#f5a46f" stroke-width="4"/>
+      <path class="pipe" d="M40 41h16"/>
+    </g>
+    <text class="label" x="96" y="25">03 / ERROR PAGES</text>
+    <text class="heading" x="95" y="67">Custom nginx errors</text>
+    <text class="body" y="116">Map 400, 401, 403, 404, 410, 429 &amp;</text>
+    <text class="body" y="150">500–504 to custom paths per site,</text>
+    <text class="body" y="184">with rename &amp; delete config cleanup.</text>
+  </g>
+  <g transform="translate(648 452)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="4" y="8" width="62" height="54" rx="8" fill="#ffdec4"/>
+      <rect x="12" y="18" width="46" height="36" rx="4" fill="#fff"/>
+      <path class="pipe" d="M20 28h30M20 38h22M20 46h16"/>
+    </g>
+    <text class="label" x="96" y="25">04 / SITE TOOLS</text>
+    <text class="heading" x="95" y="67">Unified Site Detail UI</text>
+    <text class="body" y="116">Manages Custom Error Pages right</text>
+    <text class="body" y="150">beside existing Redirects and</text>
+    <text class="body" y="184">Directory Privacy on each site.</text>
+  </g>
+  <g transform="translate(54 692)">
+    <g class="icon" transform="translate(4 2)">
+      <circle cx="34" cy="36" r="30" fill="#d0eee6"/>
+      <path d="M18 24l10 26 7-18 7 18 10-26" stroke-width="4"/>
+    </g>
+    <text class="label" x="96" y="25">05 / WORDPRESS</text>
+    <text class="heading" x="95" y="67">Non-admin WP Toolkit</text>
+    <text class="body" y="116">Shows WP Toolkit in navigation for</text>
+    <text class="body" y="150">regular site owners, listing only the</text>
+    <text class="body" y="184">WordPress sites each user owns.</text>
+  </g>
+  <g transform="translate(648 692)">
+    <g class="icon" transform="translate(6 2)">
+      <path d="M30 4L58 15v20c0 18-12 31-28 38C14 66 2 53 2 35V15Z" fill="#ffdec4"/>
+      <path class="pipe" d="M19 37l8 8 16-18"/>
+    </g>
+    <text class="label" x="96" y="25">06 / OWNERSHIP</text>
+    <text class="heading" x="95" y="67">Scoped bulk updates</text>
+    <text class="body" y="116">Enforces site ownership per target</text>
+    <text class="body" y="150">on bulk WP updates so tenants can</text>
+    <text class="body" y="184">never touch another user's sites.</text>
+  </g>
+  <path fill="#132f40" d="M0 932H1200V1000Q1200 1020 1180 1020H20Q0 1020 0 1000Z"/>
+  <circle cx="61" cy="976" r="7" fill="#f5a46f"/>
+  <text class="note" x="85" y="984">Zero database migrations required. Preserves existing Cloudflare DNS-01 hints and workflows.</text>
+</svg>
