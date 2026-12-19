@@ -99,9 +99,10 @@ fn dns01_failure_or(
         return err(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!(
-                "The DNS-01 challenge for {subject} could not be completed: {reason}. Check that \
-                 the DNS provider credentials for the {zone} zone may edit its DNS records \
-                 (Cloudflare scoped tokens need DNS:Edit; PowerDNS needs a valid API URL and key)."
+                "The DNS-01 challenge for {subject} could not be completed: {reason}. If Cloudflare \
+                 rejected the change, check that the API token for the {zone} zone may edit its DNS \
+                 records — a scoped token needs the DNS:Edit permission. For PowerDNS zones, verify \
+                 the configured PowerDNS API URL and key."
             ),
         );
     }
