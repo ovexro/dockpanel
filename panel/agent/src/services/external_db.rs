@@ -19,8 +19,11 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use crate::routes::is_valid_name;
-use crate::safe_cmd::{DockerEnvFile, safe_command};
+use crate::safe_cmd::{DockerEnvFile, safe_command, safe_command_sync};
 use crate::services::backups::{BackupInfo, compute_file_sha256};
 use crate::services::database::{QueryResult, mysql_string_escape, pg_string_escape, run_query};
 use crate::services::database_backup::{
@@ -231,6 +234,10 @@ pub fn make_env_file(t: &RemoteTarget, password: Option<&str>) -> Result<DockerE
 
 /// Host, port and TLS arguments for the client.
 fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
+    connection_args_with_ca(t, tool, MYSQL_IMAGE_CA_BUNDLE)
+}
+
+fn connection_args_with_ca(t: &RemoteTarget, tool: Tool, mysql_ca_bundle: &str) -> Vec<String> {
     let mut a = vec!["-h".to_string(), t.host.clone()];
     if t.is_pg() {
         a.extend(["-p".to_string(), t.port.to_string()]);
@@ -272,9 +279,9 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
         if mode == "VERIFY_IDENTITY" {
             // The mysql client verifies against no CA by default and refuses
             // VERIFY_IDENTITY without one ("ERROR 2026: CA certificate is
-            // required"); the image's system bundle is the public-CA trust a
-            // managed server's certificate chains to.
-            a.push(format!("--ssl-ca={MYSQL_IMAGE_CA_BUNDLE}"));
+            // required"); the system bundle is the public-CA trust a managed
+            // server's certificate chains to.
+            a.push(format!("--ssl-ca={mysql_ca_bundle}"));
         }
     } else {
         // MariaDB 11.4+ clients verify the server certificate by default, which
@@ -297,25 +304,229 @@ fn connection_args(t: &RemoteTarget, tool: Tool) -> Vec<String> {
 /// The system CA bundle inside the `mysql:8.4` image (Oracle Linux).
 const MYSQL_IMAGE_CA_BUNDLE: &str = "/etc/pki/tls/certs/ca-bundle.crt";
 
-/// A named client container, removed when this is dropped.
+/// System CA bundles searched when running a native host `mysql` client with
+/// `VERIFY_IDENTITY`.
+const HOST_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
+
+fn native_ca_bundle() -> &'static str {
+    HOST_CA_BUNDLES
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or(MYSQL_IMAGE_CA_BUNDLE)
+}
+
+const NATIVE_SEARCH_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+fn find_in_safe_path(binary: &str) -> Option<PathBuf> {
+    for dir in NATIVE_SEARCH_DIRS {
+        let p = Path::new(dir).join(binary);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MysqlClientFlavor {
+    Mysql,
+    Mariadb,
+}
+
+fn parse_mysql_flavor(version_output: &str) -> MysqlClientFlavor {
+    if version_output.to_ascii_lowercase().contains("mariadb") {
+        MysqlClientFlavor::Mariadb
+    } else {
+        MysqlClientFlavor::Mysql
+    }
+}
+
+fn probe_mysql_flavor(bin: &Path) -> Option<MysqlClientFlavor> {
+    let out = safe_command_sync(bin.to_str()?).arg("--version").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(parse_mysql_flavor(&text))
+}
+
+fn parse_pg_version(version_output: &str) -> Option<(u32, u32)> {
+    // e.g. "psql (PostgreSQL) 17.6 (Debian 17.6-1)" or "pg_dump (PostgreSQL) 18.1"
+    for token in version_output.split_whitespace() {
+        let mut parts = token.split('.');
+        let Some(maj_s) = parts.next() else { continue };
+        let Some(min_s) = parts.next() else { continue };
+        if let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>()) {
+            if maj >= 9 && maj < 100 {
+                return Some((maj, min));
+            }
+        }
+    }
+    None
+}
+
+/// `psql` added `\restrict` in 17.6, 16.10, 15.14, 14.19, 13.22 (and all 18+).
+/// Running `pump_pg_restricted` against an older native `psql` fails on the
+/// very first line, so older host `psql` binaries fall back to Docker.
+fn pg_supports_restrict((major, minor): (u32, u32)) -> bool {
+    match major {
+        18.. => true,
+        17 => minor >= 6,
+        16 => minor >= 10,
+        15 => minor >= 14,
+        14 => minor >= 19,
+        13 => minor >= 22,
+        _ => false,
+    }
+}
+
+struct NativeClients {
+    mysql_shell: Option<(PathBuf, MysqlClientFlavor)>,
+    mysql_dump: Option<(PathBuf, MysqlClientFlavor)>,
+    mysql_ping: Option<(PathBuf, MysqlClientFlavor)>,
+    mariadb_shell: Option<PathBuf>,
+    mariadb_dump: Option<PathBuf>,
+    mariadb_ping: Option<PathBuf>,
+    psql: Option<(PathBuf, Option<(u32, u32)>)>,
+    pg_dump: Option<(PathBuf, Option<(u32, u32)>)>,
+    pg_isready: Option<PathBuf>,
+}
+
+fn probe_pg_tool(bin: &str) -> Option<(PathBuf, Option<(u32, u32)>)> {
+    let path = find_in_safe_path(bin)?;
+    let ver = safe_command_sync(path.to_str()?)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| parse_pg_version(&String::from_utf8_lossy(&o.stdout)));
+    Some((path, ver))
+}
+
+fn detect_native_clients() -> &'static NativeClients {
+    static CACHE: OnceLock<NativeClients> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let probe_my = |bin: &str| {
+            find_in_safe_path(bin).and_then(|p| probe_mysql_flavor(&p).map(|f| (p, f)))
+        };
+        NativeClients {
+            mysql_shell: probe_my("mysql"),
+            mysql_dump: probe_my("mysqldump"),
+            mysql_ping: probe_my("mysqladmin"),
+            mariadb_shell: find_in_safe_path("mariadb"),
+            mariadb_dump: find_in_safe_path("mariadb-dump"),
+            mariadb_ping: find_in_safe_path("mariadb-admin"),
+            psql: probe_pg_tool("psql"),
+            pg_dump: probe_pg_tool("pg_dump"),
+            pg_isready: find_in_safe_path("pg_isready"),
+        }
+    })
+}
+
+/// Resolve a compatible native host binary for `(target, tool)`, or `None` to
+/// fall back to the containerized client image.
+fn find_native_client(t: &RemoteTarget, tool: Tool) -> Option<PathBuf> {
+    let c = detect_native_clients();
+    match t.engine.as_str() {
+        "mysql" => {
+            // Genuine MySQL client only: MariaDB's `mysql`/`mysqldump` symlinks
+            // reject `--ssl-mode=` and `--set-gtid-purged=OFF`.
+            let entry = match tool {
+                Tool::Shell => c.mysql_shell.as_ref(),
+                Tool::Dump => c.mysql_dump.as_ref(),
+                Tool::Ping => c.mysql_ping.as_ref(),
+            }?;
+            (entry.1 == MysqlClientFlavor::Mysql).then(|| entry.0.clone())
+        }
+        "mariadb" => match tool {
+            Tool::Shell => c.mariadb_shell.clone().or_else(|| {
+                c.mysql_shell
+                    .as_ref()
+                    .filter(|(_, f)| *f == MysqlClientFlavor::Mariadb)
+                    .map(|(p, _)| p.clone())
+            }),
+            Tool::Dump => c.mariadb_dump.clone().or_else(|| {
+                c.mysql_dump
+                    .as_ref()
+                    .filter(|(_, f)| *f == MysqlClientFlavor::Mariadb)
+                    .map(|(p, _)| p.clone())
+            }),
+            Tool::Ping => c.mariadb_ping.clone().or_else(|| {
+                c.mysql_ping
+                    .as_ref()
+                    .filter(|(_, f)| *f == MysqlClientFlavor::Mariadb)
+                    .map(|(p, _)| p.clone())
+            }),
+        },
+        "postgres" => match tool {
+            Tool::Ping => c.pg_isready.clone(),
+            Tool::Shell => c
+                .psql
+                .as_ref()
+                .filter(|(_, ver)| ver.is_some_and(pg_supports_restrict))
+                .map(|(p, _)| p.clone()),
+            Tool::Dump => c
+                .pg_dump
+                .as_ref()
+                .filter(|(_, ver)| {
+                    let Some((maj, _)) = ver else { return false };
+                    t.server_major.map_or(true, |sm| *maj >= sm)
+                })
+                .map(|(p, _)| p.clone()),
+        },
+        _ => None,
+    }
+}
+
+/// True when every tool needed for `t` is available natively on this host,
+/// allowing bare-metal servers to run queries, dumps, and restores without
+/// pulling or running a Docker client container.
+pub fn has_native_client_for_target(t: &RemoteTarget) -> bool {
+    find_native_client(t, Tool::Shell).is_some()
+        && find_native_client(t, Tool::Dump).is_some()
+        && find_native_client(t, Tool::Ping).is_some()
+}
+
+/// A named client container (when running via Docker), removed on drop.
+/// When running via a native host client binary, `name` is `None` and drop is a
+/// no-op.
 ///
 /// `kill_on_drop` kills only the `docker` CLI. The container itself goes on: a
 /// timed-out query keeps running on the database server, and a cut-off restore
 /// sees its stdin close and carries on. Dropping this (on success too, where
 /// `--rm` already removed it and this is a no-op) force-removes it.
 pub struct ClientContainer {
-    name: String,
+    name: Option<String>,
 }
 
 impl ClientContainer {
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_deref().unwrap_or("")
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.name.is_none()
     }
 }
 
 impl Drop for ClientContainer {
     fn drop(&mut self) {
-        let name = std::mem::take(&mut self.name);
+        let Some(name) = self.name.take() else { return };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let _ = safe_command("docker")
@@ -329,12 +540,30 @@ impl Drop for ClientContainer {
     }
 }
 
-/// Build a client child. THE ONE builder: every external operation comes here.
-///
-/// `docker run --rm [-i] --name N --network host --env-file F <image> <tool> <conn args>`.
-/// The caller appends the tool's own arguments, and keeps the returned
-/// `ClientContainer` alive until the child is done.
-pub fn client_command(
+/// Build a native host client child directly (no Docker container). Credentials
+/// are read from `env_file` and passed strictly via child environment variables,
+/// never on argv.
+fn native_client_command(
+    t: &RemoteTarget,
+    binary: &Path,
+    env_file: &DockerEnvFile,
+    tool: Tool,
+) -> (tokio::process::Command, ClientContainer) {
+    let mut cmd = safe_command(binary.to_str().unwrap_or_else(|| tool_name(t, tool)));
+    if let Ok(contents) = std::fs::read_to_string(env_file.path()) {
+        for line in contents.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+    }
+    cmd.args(connection_args_with_ca(t, tool, native_ca_bundle()))
+        .kill_on_drop(true);
+    (cmd, ClientContainer { name: None })
+}
+
+/// Build a containerized client child via `docker run --rm --network host`.
+pub fn docker_client_command(
     t: &RemoteTarget,
     env_file: &DockerEnvFile,
     tool: Tool,
@@ -342,7 +571,7 @@ pub fn client_command(
 ) -> (tokio::process::Command, ClientContainer) {
     // Not `dockpanel-extdb-…`: that prefix is the site-archive sentinel.
     let container = ClientContainer {
-        name: format!("dockpanel-dbclient-{}", uuid::Uuid::new_v4().simple()),
+        name: Some(format!("dockpanel-dbclient-{}", uuid::Uuid::new_v4().simple())),
     };
     let mut cmd = safe_command("docker");
     cmd.arg("run")
@@ -365,8 +594,30 @@ pub fn client_command(
     (cmd, container)
 }
 
-/// Pull the client image once, so a 15-second query never pays for a pull.
+/// Build a client child. THE ONE builder: every external operation comes here.
+///
+/// Prefers a compatible native host client binary (`mysql`/`mysqldump`,
+/// `mariadb`/`mariadb-dump`, `psql`/`pg_dump`) when installed on the host so
+/// bare-metal servers need no Docker client container, and transparently falls
+/// back to `docker run --rm --network host <image> <tool>` otherwise.
+pub fn client_command(
+    t: &RemoteTarget,
+    env_file: &DockerEnvFile,
+    tool: Tool,
+    interactive: bool,
+) -> (tokio::process::Command, ClientContainer) {
+    if let Some(bin) = find_native_client(t, tool) {
+        return native_client_command(t, &bin, env_file, tool);
+    }
+    docker_client_command(t, env_file, tool, interactive)
+}
+
+/// Ensure a client is ready for `t`. No-op when a compatible native host client
+/// is installed; otherwise pulls the Docker client image once.
 pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
+    if has_native_client_for_target(t) {
+        return Ok(());
+    }
     use bollard::image::CreateImageOptions;
     use tokio_stream::StreamExt;
     let image = client_image(t);
@@ -1558,7 +1809,7 @@ mod tests {
     fn the_password_never_reaches_argv() {
         let t = pg();
         let env = make_env_file(&t, Some("s3cret-pw")).unwrap();
-        let (cmd, _container) = client_command(&t, &env, Tool::Shell, false);
+        let (cmd, _container) = docker_client_command(&t, &env, Tool::Shell, false);
         let argv: Vec<String> = cmd
             .as_std()
             .get_args()
@@ -1581,7 +1832,7 @@ mod tests {
     fn mysql_uses_tcp_and_capital_p() {
         let t = my("mysql");
         let env = make_env_file(&t, Some("x")).unwrap();
-        let argv: Vec<String> = client_command(&t, &env, Tool::Dump, false)
+        let argv: Vec<String> = docker_client_command(&t, &env, Tool::Dump, false)
             .0
             .as_std()
             .get_args()
@@ -1591,6 +1842,51 @@ mod tests {
         assert!(argv.contains(&"--protocol=TCP".to_string()));
         assert!(argv.contains(&"mysqldump".to_string()));
         assert!(argv.contains(&"--ssl-mode=PREFERRED".to_string()));
+    }
+
+    #[test]
+    fn native_client_keeps_password_out_of_argv_and_sets_env() {
+        let t = my("mysql");
+        let env = make_env_file(&t, Some("s3cret-native")).unwrap();
+        let (cmd, container) = native_client_command(&t, Path::new("/usr/bin/mysqldump"), &env, Tool::Dump);
+        assert!(container.is_native());
+        assert_eq!(container.name(), "");
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!argv.iter().any(|a| a.contains("s3cret-native")));
+        assert!(argv.windows(2).any(|w| w[0] == "-P" && w[1] == "3306"));
+        assert!(argv.contains(&"--protocol=TCP".to_string()));
+        assert!(argv.contains(&"--ssl-mode=PREFERRED".to_string()));
+        let has_pwd = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "MYSQL_PWD" && v.and_then(|x| x.to_str()) == Some("s3cret-native"));
+        assert!(has_pwd);
+    }
+
+    #[test]
+    fn native_client_flavor_and_pg_version_parsing() {
+        assert_eq!(
+            parse_mysql_flavor("mysql  Ver 8.4.13 for Linux on x86_64 (MySQL Community Server - GPL)"),
+            MysqlClientFlavor::Mysql
+        );
+        assert_eq!(
+            parse_mysql_flavor("mariadb from 11.4.2-MariaDB, client 15.2 for debian-linux-gnu"),
+            MysqlClientFlavor::Mariadb
+        );
+        assert_eq!(
+            parse_pg_version("pg_dump (PostgreSQL) 17.6 (Debian 17.6-1)"),
+            Some((17, 6))
+        );
+        assert_eq!(parse_pg_version("psql (PostgreSQL) 18.0"), Some((18, 0)));
+        assert!(pg_supports_restrict((18, 0)));
+        assert!(pg_supports_restrict((17, 6)));
+        assert!(!pg_supports_restrict((17, 5)));
+        assert!(pg_supports_restrict((16, 10)));
+        assert!(!pg_supports_restrict((16, 9)));
     }
 
     #[test]
@@ -1672,7 +1968,7 @@ mod tests {
     fn client_containers_are_named_for_cleanup() {
         let t = pg();
         let env = make_env_file(&t, Some("x")).unwrap();
-        let (cmd, container) = client_command(&t, &env, Tool::Shell, false);
+        let (cmd, container) = docker_client_command(&t, &env, Tool::Shell, false);
         let argv: Vec<String> = cmd
             .as_std()
             .get_args()

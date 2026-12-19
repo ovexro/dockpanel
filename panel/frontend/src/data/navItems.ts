@@ -114,6 +114,7 @@ export const navGroups: NavGroup[] = [
       // this row to any single role would contradict the API in one direction
       // or the other. What the page SHOWS is decided in Mail.tsx, per caller.
       { to: "/mail", label: "Mail", iconName: "mail" },
+      { to: "/account-backups", label: "Account Backups", iconName: "backups" },
       { to: "/backup-orchestrator", label: "Backup Manager", iconName: "backups", adminOnly: true },
       { to: "/monitoring", label: "Monitoring", iconName: "monitoring" },
       { to: "/notifications", label: "Notifications", iconName: "notifications" },
