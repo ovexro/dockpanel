@@ -337,7 +337,7 @@ export default function Users() {
     setMessage({ text: "", type: "" });
     const payload = {
       name: pkgName,
-      description: pkgDesc || null,
+      description: pkgDesc.trim(),
       max_sites: parseOptInt(pkgSites),
       max_databases: parseOptInt(pkgDbs),
       max_mailboxes: parseOptInt(pkgMail),

@@ -42,7 +42,7 @@ export default function LayoutShell() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      <div className="sticky top-0 z-[60] bg-warn-500/20 border-b border-warn-500/40 backdrop-blur px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-warn-200">
+      <div className="sticky top-0 z-[60] bg-warn-500/20 border-b border-warn-500/40 backdrop-blur px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-warn-400">
         <div className="flex items-center gap-2 min-w-0">
           <span className="inline-flex px-2 py-0.5 rounded bg-warn-500 text-dark-950 font-semibold uppercase tracking-wide shrink-0">
             Impersonating
@@ -50,7 +50,7 @@ export default function LayoutShell() {
           <span className="truncate">
             Viewing as <strong className="font-mono text-dark-50">{user.email}</strong> ({user.role})
             {user.impersonator_email && <> &middot; signed in as <span className="font-mono">{user.impersonator_email}</span></>}
-            <span className="hidden md:inline text-warn-300/80"> &mdash; password, 2FA, passkey &amp; API key changes disabled</span>
+            <span className="hidden md:inline text-dark-200"> &mdash; password, 2FA, passkey &amp; API key changes disabled</span>
           </span>
         </div>
         <button

@@ -86,7 +86,7 @@ check_count() {
 }
 
 check_count api_keys 3
-check_count auth 11
+check_count auth 13
 check_count backup_orchestrator 2
 check_count backups 2
 check_count cdn 1
@@ -115,7 +115,7 @@ check_count staging 2
 check_count system 4
 check_count teams 1
 check_count tls_certificates 3
-check_count users 6
+check_count users 12
 check_count webhook_gateway 1
 check_count whmcs 2
 
@@ -125,10 +125,10 @@ for f in $FILES; do
   n=$(code "$ROUTES/$f.rs" | grep -c "audit_log(")
   TOTAL=$((TOTAL + n))
 done
-if [ "$TOTAL" -eq 113 ]; then
-  ok "grand total audit_log() calls across all 33 files is 113 (13 pre-existing + 97 from this session's own extension + 3 from the later SFTP feature's own enable/disable/reset-password credential-lifecycle events, minus 2 for the retired Traefik install/uninstall, plus 2 from external database servers (GH #225): a credential change and a remote drop)"
+if [ "$TOTAL" -eq 121 ]; then
+  ok "grand total audit_log() calls across all 33 files is 121 (including lockouts, impersonation, session revocation, invites, and hosting packages)"
 else
-  bad "grand total audit_log() calls: expected 113, found $TOTAL"
+  bad "grand total audit_log() calls: expected 121, found $TOTAL"
 fi
 
 # ── 3. Targeted content checks — the highest-value / trickiest sites ───

@@ -301,7 +301,7 @@ pub async fn create(
     };
 
     let user: User = sqlx::query_as(
-        "INSERT INTO users (email, password_hash, role, email_verified, package_id, reset_token, reset_expires) \
+        "INSERT INTO users (email, password_hash, role, email_verified, package_id, invite_token, invite_expires) \
          VALUES ($1, $2, $3, TRUE, $4, $5, $6) RETURNING *",
     )
     .bind(email_trimmed)
@@ -1340,7 +1340,7 @@ pub async fn send_invite(
     let expires = chrono::Utc::now() + chrono::Duration::hours(24);
 
     sqlx::query(
-        "UPDATE users SET reset_token = $1, reset_expires = $2, updated_at = NOW() WHERE id = $3",
+        "UPDATE users SET invite_token = $1, invite_expires = $2, updated_at = NOW() WHERE id = $3",
     )
     .bind(&token_hash)
     .bind(expires)

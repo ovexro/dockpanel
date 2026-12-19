@@ -901,6 +901,12 @@ pub async fn stop_impersonating(
         ));
     }
 
+    // Re-check panel IP allowlist and lockdown before minting the restored session.
+    enforce_panel_ip_allowlist(&state.db, &headers).await?;
+    if admin_user.role != "admin" && security_hardening::is_locked_down(&state.db).await {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "System is in lockdown mode"));
+    }
+
     // Blacklist the impersonation JWT and delete its session record.
     {
         let mut blacklist = state.token_blacklist.write().await;
@@ -1340,7 +1346,8 @@ pub async fn reset_password(
     let now = chrono::Utc::now();
 
     let user: Option<User> = sqlx::query_as(
-        "SELECT * FROM users WHERE reset_token = $1 AND reset_expires > $2",
+        "SELECT * FROM users WHERE (reset_token = $1 AND reset_expires > $2) \
+         OR (invite_token = $1 AND invite_expires > $2)",
     )
     .bind(&token_hash)
     .bind(now)
@@ -1366,6 +1373,7 @@ pub async fn reset_password(
 
     sqlx::query(
         "UPDATE users SET password_hash = $1, reset_token = NULL, reset_expires = NULL, \
+         invite_token = NULL, invite_expires = NULL, \
          email_verified = TRUE, updated_at = NOW() WHERE id = $2",
     )
     .bind(&hash)
