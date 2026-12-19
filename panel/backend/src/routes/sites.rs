@@ -1531,27 +1531,29 @@ pub async fn switch_php(
     Ok(Json(updated))
 }
 
-/// The runtimes this switch will move a site BETWEEN — deliberately only two.
-///
-/// `proxy`, `node` and `python` are excluded, and not for caution's sake: they
-/// are a different shape of change. Each needs a `proxy_port`, node/python
-/// additionally need an `app_command` that `create_site` puts through a
-/// per-runtime prefix whitelist, and — the part that actually bites — the agent's
-/// `document_root_for` (`agent/src/services/nginx.rs:52`) maps those three to the
-/// site directory itself while `static` and `php` BOTH map to `{site_dir}/public`.
-/// So static⇄php is purely a vhost rebuild, whereas anything involving a proxying
-/// runtime is a vhost rebuild PLUS moving the document root out from under files
-/// the operator already put there. Issue #99 asked for html→PHP and was answered
-/// with exactly this half; the other half is a separate feature, not a longer
-/// version of this list.
-const SWITCHABLE_RUNTIMES: &[&str] = &["static", "php"];
+/// Supported site runtimes for in-place runtime switching.
+const SWITCHABLE_RUNTIMES: &[&str] = &["static", "php", "proxy", "node", "python"];
 
-/// PUT /api/sites/{id}/runtime — Switch a site between the static and PHP runtimes.
+fn is_app_runtime(rt: &str) -> bool {
+    matches!(rt, "node" | "python")
+}
+
+fn is_proxying_runtime(rt: &str) -> bool {
+    matches!(rt, "proxy" | "node" | "python")
+}
+
+/// PUT /api/sites/{id}/runtime — Switch a site between any supported runtimes
+/// (`static`, `php`, `proxy`, `node`, `python`).
 #[derive(serde::Deserialize)]
 pub struct SwitchRuntimeRequest {
     pub runtime: String,
-    /// Required when switching TO php. Ignored when switching to static.
+    /// Required when switching TO php. Ignored otherwise.
     pub php_version: Option<String>,
+    /// Required when switching TO proxy. Optional for node/python (reuses the
+    /// site's existing port or auto-allocates a free 5000-5999 port).
+    pub proxy_port: Option<i32>,
+    /// Required when switching TO node or python.
+    pub app_command: Option<String>,
 }
 
 pub async fn switch_runtime(
@@ -1566,9 +1568,9 @@ pub async fn switch_runtime(
         return Err(err(
             StatusCode::BAD_REQUEST,
             &format!(
-                "Runtime can only be switched between {}. Changing to or from a proxying \
-                 runtime moves the document root and is not supported here.",
-                SWITCHABLE_RUNTIMES.join(" and ")
+                "Unsupported runtime '{}'. Allowed: {}",
+                target,
+                SWITCHABLE_RUNTIMES.join(", ")
             ),
         ));
     }
@@ -1580,19 +1582,16 @@ pub async fn switch_runtime(
         .await
         .map_err(|e| internal_error("switch runtime", e))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))?;
-    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    if !SWITCHABLE_RUNTIMES.contains(&site.runtime.as_str()) {
+    if site.status == "creating" {
+        return Err(err(StatusCode::CONFLICT, "The site is still being created"));
+    }
+    if !site.enabled && is_app_runtime(target) {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            &format!(
-                "This site runs the '{}' runtime. Only {} sites can be switched.",
-                site.runtime,
-                SWITCHABLE_RUNTIMES.join(" and ")
-            ),
+            "Enable the site before switching to a Node.js or Python app runtime",
         ));
     }
-
     if site.runtime == target {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -1600,10 +1599,6 @@ pub async fn switch_runtime(
         ));
     }
 
-    // A PHP target needs a version, and it must be stated rather than guessed: a
-    // site that was PHP once still carries its old `php_version`, and silently
-    // reusing it would switch the operator onto a version they never chose on
-    // this trip through the control.
     let php_version = if target == "php" {
         let version = body
             .php_version
@@ -1627,38 +1622,140 @@ pub async fn switch_runtime(
         None
     };
 
-    // Rebuild the FULL vhost with only the runtime (and its PHP version) changed,
-    // for the same reason `switch_php` does: a hand-rolled partial body drops the
-    // site's WAF / CSP / Permissions-Policy / bot-protection.
-    //
-    // The agent side needs no new code. `put_site` already refuses a PHP version
-    // the server does not have (with the message that offers to install it),
-    // writes the per-site FPM pool, reloads PHP-FPM, and only re-points nginx once
-    // the pool socket actually exists — the fail-safe that stops a switch from
-    // 502-ing the site, which is the failure the reporter had already hit by hand.
-    let mut updated_site = site.clone();
-    updated_site.runtime = target.to_string();
-    updated_site.php_version = php_version.clone();
-    let agent_body = build_nginx_body(&updated_site);
+    let app_command = if is_app_runtime(target) {
+        let cmd = body
+            .app_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| {
+                err(
+                    StatusCode::BAD_REQUEST,
+                    "app_command is required when switching to node or python runtime",
+                )
+            })?;
+        validate_app_command(target, cmd)?;
+        Some(cmd.to_string())
+    } else {
+        None
+    };
 
-    let agent_path = format!("/nginx/sites/{}", site.domain);
-    agent
-        .put(&agent_path, agent_body)
-        .await
-        .map_err(|e| agent_error("Nginx update", e))?;
+    if target == "proxy" && body.proxy_port.is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "proxy_port is required when switching to proxy runtime",
+        ));
+    }
 
-    // Only after the vhost is actually live. A failed agent write above leaves the
-    // row describing what is really being served.
+    let requested_port = body.proxy_port.filter(|p| Some(*p) != site.proxy_port);
+    if let Some(port) = requested_port
+        && !is_safe_proxy_port(port)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "proxy_port must be between 1024 and 65535 and not a reserved/system port",
+        ));
+    }
+
+    let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
+
+    let next_proxy_port = if is_proxying_runtime(target) {
+        match body.proxy_port.or(site.proxy_port) {
+            Some(p) => {
+                if Some(p) != site.proxy_port
+                    && let Some(server_id) = site.server_id
+                {
+                    let in_use: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM sites WHERE server_id = $1 AND proxy_port = $2 AND id <> $3)",
+                    )
+                    .bind(server_id)
+                    .bind(p)
+                    .bind(id)
+                    .fetch_one(&state.db)
+                    .await
+                    .map_err(|e| internal_error("switch runtime", e))?;
+                    if in_use {
+                        return Err(err(
+                            StatusCode::CONFLICT,
+                            "That port is already in use by another site on this server",
+                        ));
+                    }
+                }
+                Some(p)
+            }
+            None => {
+                let server_id = site.server_id.ok_or_else(|| {
+                    err(StatusCode::CONFLICT, "This site is not associated with a server")
+                })?;
+                let mut conn = state
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| internal_error("switch runtime", e))?;
+                Some(
+                    first_free_app_port(&mut conn, server_id)
+                        .await?
+                        .ok_or_else(|| {
+                            err(StatusCode::CONFLICT, "No free app port left on this server")
+                        })?,
+                )
+            }
+        }
+    } else {
+        None
+    };
+
+    // Write the nginx vhost (and manage app service) BEFORE updating the row,
+    // so a refused agent write leaves the database describing what nginx serves.
+    let mut preview = site.clone();
+    preview.runtime = target.to_string();
+    preview.php_version = php_version.clone();
+    preview.proxy_port = next_proxy_port;
+    preview.app_command = app_command.clone();
+
+    let was_app = is_app_runtime(&site.runtime);
+    let mut agent_body = build_nginx_body(&preview);
+    if let Some(ref cmd) = app_command {
+        agent_body["app_command"] = serde_json::json!(cmd);
+    }
+
+    let agent_path = if was_app && !is_app_runtime(target) {
+        format!("/nginx/sites/{}?remove_app_service=true", site.domain)
+    } else {
+        format!("/nginx/sites/{}", site.domain)
+    };
+    if let Err(e) = agent.put(&agent_path, agent_body).await {
+        return Err(agent_error("Nginx update", e));
+    }
+
     let updated: Site = sqlx::query_as(
-        "UPDATE sites SET runtime = $1, php_version = $2, updated_at = NOW() \
-         WHERE id = $3 RETURNING *",
+        "UPDATE sites SET runtime = $1, php_version = $2, proxy_port = $3, app_command = $4, \
+         updated_at = NOW() WHERE id = $5 RETURNING *",
     )
     .bind(target)
     .bind(php_version.as_deref())
+    .bind(next_proxy_port)
+    .bind(app_command.as_deref())
     .bind(id)
     .fetch_one(&state.db)
     .await
-    .map_err(|e| internal_error("switch runtime", e))?;
+    .map_err(|e| {
+        if e.to_string().contains("idx_sites_proxy_port_server") {
+            err(StatusCode::CONFLICT, "That port is already in use by another site on this server")
+        } else {
+            internal_error("switch runtime", e)
+        }
+    })?;
+
+    // Sync auto-firewall rules for proxy_port changes.
+    if site.proxy_port != updated.proxy_port {
+        if let Some(old_port) = site.proxy_port {
+            unblock_app_port(&agent, old_port).await;
+        }
+        if let Some(new_port) = updated.proxy_port {
+            block_app_port(&agent, new_port, &site.domain).await;
+        }
+    }
 
     tracing::info!(
         "Runtime switched {} -> {} for {}",
@@ -1666,6 +1763,11 @@ pub async fn switch_runtime(
         target,
         site.domain
     );
+    let detail = match (php_version.as_deref(), updated.proxy_port) {
+        (Some(v), _) => format!("{} -> {} {}", site.runtime, target, v),
+        (None, Some(p)) => format!("{} -> {} (port {})", site.runtime, target, p),
+        (None, None) => format!("{} -> {}", site.runtime, target),
+    };
     activity::log_activity(
         &state.db,
         claims.sub,
@@ -1673,10 +1775,7 @@ pub async fn switch_runtime(
         "site.runtime_switch",
         Some("site"),
         Some(&site.domain),
-        Some(&match php_version.as_deref() {
-            Some(v) => format!("{} -> {} {}", site.runtime, target, v),
-            None => format!("{} -> {}", site.runtime, target),
-        }),
+        Some(&detail),
         None,
         claims.key_id,
     )

@@ -92,8 +92,10 @@ export default function SiteDetail() {
   // row is just displaying. Held separately from `phpChoice` so an abandoned
   // runtime switch cannot leave the PHP Version picker on a version the site is
   // not running.
-  const [runtimeTarget, setRuntimeTarget] = useState<"static" | "php" | null>(null);
+  const [runtimeTarget, setRuntimeTarget] = useState<"static" | "php" | "proxy" | "node" | "python" | null>(null);
   const [runtimePhpChoice, setRuntimePhpChoice] = useState("8.3");
+  const [runtimeProxyPort, setRuntimeProxyPort] = useState("");
+  const [runtimeAppCommand, setRuntimeAppCommand] = useState("");
   // The picker reports whether the chosen version is actually installed AND its
   // FPM socket is running. Holding the switch back on `false` mirrors what the
   // PHP Version control already does for an existing PHP site; without it the
@@ -902,21 +904,20 @@ export default function SiteDetail() {
               <div className="space-y-2">
                 <div className="flex items-center gap-3 flex-wrap">
                   <span>{runtimeLabels[site.runtime] || site.runtime}</span>
-                  {/* #99: the reporter's workaround was deleting the site and
-                      recreating it, because there was no control here at all.
-                      Offered only between static and PHP — the proxying runtimes
-                      move the document root, which is a different change. */}
-                  {(site.runtime === "static" || site.runtime === "php") && !runtimeTarget && (
+                  {!runtimeTarget && (
                     <button
                       type="button"
                       onClick={() => {
                         setRuntimeMessage("");
                         setRuntimePhpChoice(site.php_version || "8.3");
-                        setRuntimeTarget(site.runtime === "static" ? "php" : "static");
+                        setRuntimeProxyPort(site.proxy_port ? String(site.proxy_port) : "");
+                        setRuntimeAppCommand(site.app_command || "");
+                        const fallback = (["php", "static", "proxy", "node", "python"] as const).find((r) => r !== site.runtime) || "static";
+                        setRuntimeTarget(fallback);
                       }}
                       className="text-xs px-2 py-1 rounded-lg border border-dark-600 text-dark-100 hover:text-dark-50 hover:border-dark-500"
                     >
-                      {site.runtime === "static" ? "Switch to PHP" : "Switch to static"}
+                      Switch Runtime
                     </button>
                   )}
                   {switchingRuntime && <span className="text-xs text-dark-200">Switching...</span>}
@@ -927,36 +928,125 @@ export default function SiteDetail() {
                   )}
                 </div>
 
-                {runtimeTarget === "php" && (
+                {runtimeTarget && (
                   <div className="rounded-lg border border-dark-600 p-3 space-y-3">
-                    <p className="text-xs text-dark-200">
-                      The document root does not move — <span className="font-mono">public/</span> keeps
-                      serving the files that are already there. Existing <span className="font-mono">.html</span>{" "}
-                      files keep working; <span className="font-mono">.php</span> files start executing.
-                    </p>
-                    <PhpVersionPicker
-                      className="max-w-xs"
-                      value={runtimePhpChoice}
-                      canInstall={user?.role === "admin"}
-                      disabled={switchingRuntime}
-                      onChange={(v, ready) => { setRuntimePhpChoice(v); setRuntimePhpReady(ready); }}
-                    />
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["static", "php", "proxy", "node", "python"] as const)
+                        .filter((r) => r !== site.runtime)
+                        .map((r) => (
+                          <button
+                            key={r}
+                            type="button"
+                            disabled={switchingRuntime}
+                            onClick={() => setRuntimeTarget(r)}
+                            className={`text-xs px-2.5 py-1 rounded-lg border transition-colors ${
+                              runtimeTarget === r
+                                ? "border-rust-500 bg-rust-500/15 text-rust-300"
+                                : "border-dark-600 text-dark-200 hover:text-dark-50"
+                            }`}
+                          >
+                            {runtimeLabels[r] || r}
+                          </button>
+                        ))}
+                    </div>
+
+                    {((site.runtime === "static" || site.runtime === "php") !== (runtimeTarget === "static" || runtimeTarget === "php")) && (
+                      <p className="text-xs text-warn-400">
+                        Document root changes between <span className="font-mono">/var/www/{site.domain}/public</span> (Static/PHP) and <span className="font-mono">/var/www/{site.domain}</span> (Proxy/Node/Python). Existing files are never deleted.
+                      </p>
+                    )}
+                    {(site.runtime === "node" || site.runtime === "python") && runtimeTarget !== "node" && runtimeTarget !== "python" && (
+                      <p className="text-xs text-warn-400">
+                        Leaving {runtimeLabels[site.runtime] || site.runtime} stops and removes its managed systemd app service.
+                      </p>
+                    )}
+                    {runtimeTarget === "static" && (
+                      <p className="text-xs text-dark-200">
+                        Static hosting serves files directly from <span className="font-mono">public/</span> and refuses <span className="font-mono">.php</span> source and dotfiles (<span className="font-mono">.env</span>, <span className="font-mono">.git/</span>). Move any non-public files out of <span className="font-mono">public/</span> before switching.
+                      </p>
+                    )}
+
+                    {runtimeTarget === "php" && (
+                      <PhpVersionPicker
+                        className="max-w-xs"
+                        value={runtimePhpChoice}
+                        canInstall={user?.role === "admin"}
+                        disabled={switchingRuntime}
+                        onChange={(v, ready) => { setRuntimePhpChoice(v); setRuntimePhpReady(ready); }}
+                      />
+                    )}
+
+                    {runtimeTarget === "proxy" && (
+                      <div className="max-w-xs">
+                        <label className="block text-xs text-dark-200 mb-1">Upstream Local Port (1024-65535)</label>
+                        <input
+                          type="number"
+                          min={1024}
+                          max={65535}
+                          value={runtimeProxyPort}
+                          onChange={(e) => setRuntimeProxyPort(e.target.value)}
+                          placeholder="3000"
+                          className="w-full px-3 py-1.5 bg-dark-900 border border-dark-600 rounded-lg text-xs text-dark-50 font-mono"
+                        />
+                      </div>
+                    )}
+
+                    {(runtimeTarget === "node" || runtimeTarget === "python") && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs text-dark-200 mb-1">Start Command</label>
+                          <input
+                            type="text"
+                            value={runtimeAppCommand}
+                            onChange={(e) => setRuntimeAppCommand(e.target.value)}
+                            placeholder={runtimeTarget === "node" ? "node server.js" : "gunicorn app:app"}
+                            className="w-full px-3 py-1.5 bg-dark-900 border border-dark-600 rounded-lg text-xs text-dark-50 font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-dark-200 mb-1">Port (blank = auto 5000-5999)</label>
+                          <input
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            value={runtimeProxyPort}
+                            onChange={(e) => setRuntimeProxyPort(e.target.value)}
+                            placeholder="Auto"
+                            className="w-full px-3 py-1.5 bg-dark-900 border border-dark-600 rounded-lg text-xs text-dark-50 font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={switchingRuntime || !runtimePhpReady}
-                        title={runtimePhpReady ? undefined : `PHP ${runtimePhpChoice} is not installed on this server yet — install it above first.`}
+                        disabled={
+                          switchingRuntime ||
+                          (runtimeTarget === "php" && !runtimePhpReady) ||
+                          (runtimeTarget === "proxy" && !runtimeProxyPort.trim()) ||
+                          ((runtimeTarget === "node" || runtimeTarget === "python") && !runtimeAppCommand.trim())
+                        }
                         onClick={async () => {
                           setSwitchingRuntime(true);
                           setRuntimeMessage("");
                           try {
-                            const updated = await api.put<Site>(`/sites/${id}/runtime`, {
-                              runtime: "php",
-                              php_version: runtimePhpChoice,
-                            });
+                            const payload: Record<string, unknown> = { runtime: runtimeTarget };
+                            if (runtimeTarget === "php") payload.php_version = runtimePhpChoice;
+                            if (runtimeTarget === "proxy" || ((runtimeTarget === "node" || runtimeTarget === "python") && runtimeProxyPort.trim())) {
+                              payload.proxy_port = parseInt(runtimeProxyPort, 10);
+                            }
+                            if (runtimeTarget === "node" || runtimeTarget === "python") {
+                              payload.app_command = runtimeAppCommand.trim();
+                            }
+                            const updated = await api.put<Site>(`/sites/${id}/runtime`, payload);
                             setSite(updated);
                             setRuntimeTarget(null);
-                            setRuntimeMessage(`Switched to PHP ${runtimePhpChoice}`);
+                            setRuntimeMessage(
+                              runtimeTarget === "php"
+                                ? `Switched to PHP ${runtimePhpChoice}`
+                                : `Switched to ${runtimeLabels[runtimeTarget] || runtimeTarget}`
+                            );
                           } catch (err) {
                             setRuntimeMessage(err instanceof Error ? err.message : "Switch failed");
                           } finally {
@@ -965,53 +1055,7 @@ export default function SiteDetail() {
                         }}
                         className="text-xs px-3 py-1.5 rounded-lg bg-rust-600 text-white hover:bg-rust-500 disabled:opacity-50"
                       >
-                        Switch to PHP {runtimePhpChoice}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={switchingRuntime}
-                        onClick={() => { setRuntimeTarget(null); setRuntimeMessage(""); }}
-                        className="text-xs px-3 py-1.5 rounded-lg border border-dark-600 text-dark-100 hover:text-dark-50"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {runtimeTarget === "static" && (
-                  <div className="rounded-lg border border-dark-600 p-3 space-y-3">
-                    <p className="text-xs text-dark-200">
-                      PHP stops executing on this site. Your files are not touched, and switching back
-                      restores execution — but anything the PHP vhost was hiding is a static file from
-                      now on, so the static vhost refuses <span className="font-mono">.php</span> source
-                      and dotfiles (<span className="font-mono">.env</span>,{" "}
-                      <span className="font-mono">.git/</span>) outright rather than serving them.
-                      Anything else in <span className="font-mono">public/</span> — database dumps,
-                      backups, <span className="font-mono">composer.json</span> — becomes publicly
-                      downloadable. Move it out before switching.
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={switchingRuntime}
-                        onClick={async () => {
-                          setSwitchingRuntime(true);
-                          setRuntimeMessage("");
-                          try {
-                            const updated = await api.put<Site>(`/sites/${id}/runtime`, { runtime: "static" });
-                            setSite(updated);
-                            setRuntimeTarget(null);
-                            setRuntimeMessage("Switched to static");
-                          } catch (err) {
-                            setRuntimeMessage(err instanceof Error ? err.message : "Switch failed");
-                          } finally {
-                            setSwitchingRuntime(false);
-                          }
-                        }}
-                        className="text-xs px-3 py-1.5 rounded-lg bg-danger-600 text-white hover:bg-danger-500 disabled:opacity-50"
-                      >
-                        Switch to static
+                        Switch to {runtimeTarget === "php" ? `PHP ${runtimePhpChoice}` : (runtimeLabels[runtimeTarget] || runtimeTarget)}
                       </button>
                       <button
                         type="button"
