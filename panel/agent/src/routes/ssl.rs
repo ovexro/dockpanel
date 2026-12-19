@@ -609,9 +609,21 @@ async fn revoke(
 #[derive(Deserialize)]
 struct Dns01ProvisionRequest {
     email: String,
-    cf_zone_id: String,
-    cf_api_token: String,
+    /// "cloudflare" (default for backwards compatibility) or "powerdns".
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    cf_zone_id: Option<String>,
+    #[serde(default)]
+    cf_api_token: Option<String>,
+    #[serde(default)]
     cf_api_email: Option<String>,
+    #[serde(default)]
+    pdns_api_url: Option<String>,
+    #[serde(default)]
+    pdns_api_key: Option<String>,
+    #[serde(default)]
+    pdns_zone: Option<String>,
     wildcard: bool,
     #[serde(default)]
     profile: Option<String>,
@@ -624,7 +636,7 @@ struct Dns01ProvisionRequest {
     force: bool,
 }
 
-/// POST /ssl/provision-dns01/{domain} — Provision cert via DNS-01 (Cloudflare).
+/// POST /ssl/provision-dns01/{domain} — Provision cert via DNS-01 (Cloudflare or PowerDNS).
 async fn provision_dns01(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -637,6 +649,43 @@ async fn provision_dns01(
         ));
     }
 
+    let provider_kind = body.provider.as_deref().unwrap_or("cloudflare");
+    let dns_provider = match provider_kind {
+        "cloudflare" => {
+            let zone_id = body.cf_zone_id.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "cf_zone_id is required for Cloudflare DNS-01" })))
+            })?;
+            let api_token = body.cf_api_token.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "cf_api_token is required for Cloudflare DNS-01" })))
+            })?;
+            ssl::Dns01Provider::Cloudflare {
+                zone_id,
+                api_token,
+                api_email: body.cf_api_email.as_deref(),
+            }
+        }
+        "powerdns" => {
+            let api_url = body.pdns_api_url.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "pdns_api_url is required for PowerDNS DNS-01" })))
+            })?;
+            let api_key = body.pdns_api_key.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "pdns_api_key is required for PowerDNS DNS-01" })))
+            })?;
+            let zone = body.pdns_zone.as_deref().filter(|s| !s.is_empty()).unwrap_or(&domain);
+            ssl::Dns01Provider::PowerDns {
+                api_url,
+                api_key,
+                zone,
+            }
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Unsupported DNS-01 provider: {other}") })),
+            ));
+        }
+    };
+
     let account = ssl::load_or_create_account(&body.email).await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e })))
     })?;
@@ -646,12 +695,10 @@ async fn provision_dns01(
         replaces_pem: body.replaces_pem.as_deref(),
         replace_foreign: body.force,
     };
-    let cert_info = ssl::provision_cert_dns01(
+    let cert_info = ssl::provision_cert_dns01_with_provider(
         &account,
         &domain,
-        &body.cf_zone_id,
-        &body.cf_api_token,
-        body.cf_api_email.as_deref(),
+        &dns_provider,
         body.wildcard,
         Some(&opts),
     )
@@ -896,5 +943,25 @@ mod renew_request_tests {
         assert!(vhost_has_ssl_certificate(
             "    ssl_certificate /etc/dockpanel/ssl/a/fullchain.pem;"
         ));
+    }
+
+    #[test]
+    fn dns01_request_accepts_legacy_cloudflare_and_powerdns_payloads() {
+        let cf: Dns01ProvisionRequest = serde_json::from_str(
+            r#"{"email":"ops@example.com","cf_zone_id":"z1","cf_api_token":"tok","wildcard":true}"#,
+        )
+        .expect("legacy cloudflare payload parses");
+        assert_eq!(cf.provider.as_deref(), None);
+        assert_eq!(cf.cf_zone_id.as_deref(), Some("z1"));
+        assert!(cf.wildcard);
+
+        let pdns: Dns01ProvisionRequest = serde_json::from_str(
+            r#"{"provider":"powerdns","email":"ops@example.com","pdns_api_url":"http://127.0.0.1:8081","pdns_api_key":"secret","pdns_zone":"example.com","wildcard":true}"#,
+        )
+        .expect("powerdns payload parses");
+        assert_eq!(pdns.provider.as_deref(), Some("powerdns"));
+        assert_eq!(pdns.pdns_zone.as_deref(), Some("example.com"));
+        assert_eq!(ssl::pdns_fqdn("_acme-challenge.example.com"), "_acme-challenge.example.com.");
+        assert_eq!(ssl::pdns_quote_txt("abc123"), "\"abc123\"");
     }
 }

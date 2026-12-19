@@ -2788,6 +2788,102 @@ pub async fn remove_password_protect(
 }
 
 // ──────────────────────────────────────────────────────────────
+// Custom Error Pages (proxy to agent)
+// ──────────────────────────────────────────────────────────────
+
+const ALLOWED_ERROR_PAGE_CODES: &[u16] = &[400, 401, 403, 404, 410, 429, 500, 502, 503, 504];
+
+/// GET /api/sites/{id}/error-pages — List custom error pages for a site.
+pub async fn list_error_pages(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .get(&format!("/nginx/error-pages/{domain}"))
+        .await
+        .map_err(|e| agent_error("Error pages", e))?;
+    Ok(Json(result))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SetErrorPageBody {
+    pub code: u16,
+    pub path: String,
+}
+
+/// POST /api/sites/{id}/error-pages — Set or update a custom error page.
+pub async fn set_error_page(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SetErrorPageBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !ALLOWED_ERROR_PAGE_CODES.contains(&body.code) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Unsupported HTTP error code (allowed: 400, 401, 403, 404, 410, 429, 500, 502, 503, 504)",
+        ));
+    }
+    let path = body.path.trim();
+    if !path.starts_with('/')
+        || path.len() > 256
+        || path.contains("..")
+        || path.contains(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ';' | '{' | '}' | '"' | '\'' | '\\' | '$' | '`')
+        })
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Error page path must start with '/' and contain no spaces, '..', or nginx control characters",
+        ));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            "/nginx/error-pages/set",
+            Some(serde_json::json!({
+                "domain": domain,
+                "code": body.code,
+                "path": path,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("Error pages", e))?;
+    activity::log_activity(
+        &state.db,
+        claims.sub,
+        &claims.email,
+        "site.error_page.set",
+        Some("site"),
+        Some(&domain),
+        Some(&format!("{} -> {}", body.code, path)),
+        None,
+        claims.key_id,
+    )
+    .await;
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/error-pages/remove — Remove a custom error page.
+pub async fn remove_error_page(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(&format!("/nginx/error-pages/{domain}/remove"), Some(body))
+        .await
+        .map_err(|e| agent_error("Error pages", e))?;
+    Ok(Json(result))
+}
+
+// ──────────────────────────────────────────────────────────────
 // Domain Aliases (proxy to agent)
 // ──────────────────────────────────────────────────────────────
 
