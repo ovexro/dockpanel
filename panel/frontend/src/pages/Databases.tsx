@@ -19,6 +19,14 @@ interface Stack {
   server_id?: string | null;
 }
 
+interface LocalDbServer {
+  id: string;
+  server_id: string;
+  name: string;
+  engine: string;
+  server_version?: string | null;
+}
+
 interface Database {
   id: string;
   site_id: string | null;
@@ -921,8 +929,9 @@ export default function Databases() {
   const [engine, setEngine] = useState("postgres");
   const [submitting, setSubmitting] = useState(false);
 
-  // GH #225: where the database lives. "" = a DockPanel container.
+  // GH #225: where the database lives. "" = a DockPanel container (or host Local MySQL).
   const [externalServers, setExternalServers] = useState<ExternalDbServer[]>([]);
+  const [localServers, setLocalServers] = useState<LocalDbServer[]>([]);
   const [showExternal, setShowExternal] = useState(false);
   const [location, setLocation] = useState("");
   const [externalMode, setExternalMode] = useState<"provisioned" | "linked">("provisioned");
@@ -961,16 +970,18 @@ export default function Databases() {
 
   const fetchData = async () => {
     try {
-      const [dbs, sitesData, stacksData] = await Promise.all([
+      const [dbs, sitesData, stacksData, localDbData] = await Promise.all([
         api.get<Database[]>("/databases"),
         api.get<Site[]>("/sites"),
         // Stacks are admin-only server-side (require_admin) — skip the call
         // entirely for non-admins rather than surfacing its 403 as a page error.
         isAdmin ? api.get<Stack[]>("/stacks") : Promise.resolve([] as Stack[]),
+        api.get<LocalDbServer[]>("/databases/local-servers").catch(() => [] as LocalDbServer[]),
       ]);
       setDatabases(dbs);
       setSites(sitesData);
       setStacks(stacksData);
+      setLocalServers(localDbData);
       if (isAdmin) {
         setExternalServers(
           await api.get<ExternalDbServer[]>("/external-db-servers").catch(() => [] as ExternalDbServer[]),
@@ -982,6 +993,27 @@ export default function Databases() {
       setLoading(false);
     }
   };
+
+  const selectedOwnerServerId =
+    ownerType === "site"
+      ? sites.find((x) => x.id === siteId)?.server_id ?? null
+      : stacks.find((x) => x.id === stackId)?.server_id ?? null;
+  const availableLocalMysql =
+    localServers.find(
+      (s) => s.engine === "mysql" && (!selectedOwnerServerId || s.server_id === selectedOwnerServerId),
+    ) ?? null;
+  const localMysqlLabel = availableLocalMysql
+    ? (() => {
+        const ver = availableLocalMysql.server_version?.match(/^(\d+\.\d+)/)?.[1];
+        return ver ? `MySQL ${ver} (Native)` : "MySQL (Native)";
+      })()
+    : null;
+
+  useEffect(() => {
+    if (engine === "local-mysql" && !availableLocalMysql) {
+      setEngine("postgres");
+    }
+  }, [engine, availableLocalMysql]);
 
   useEffect(() => {
     fetchData();
@@ -995,13 +1027,14 @@ export default function Databases() {
     setSubmitting(true);
     try {
       const ext = externalServers.find((x) => x.id === location);
+      const useLocalMysql = !ext && engine === "local-mysql" && availableLocalMysql;
       await api.post("/databases", {
         site_id: ownerType === "site" ? siteId : undefined,
         stack_id: ownerType === "stack" ? stackId : undefined,
         name: dbName,
-        engine: ext ? ext.engine : engine,
-        external_server_id: ext ? ext.id : undefined,
-        external_mode: ext ? externalMode : undefined,
+        engine: ext ? ext.engine : useLocalMysql ? "mysql" : engine,
+        external_server_id: ext ? ext.id : useLocalMysql ? availableLocalMysql.id : undefined,
+        external_mode: ext ? externalMode : useLocalMysql ? "provisioned" : undefined,
         db_user: ext && externalMode === "linked" ? linkUser : undefined,
         password: ext && externalMode === "linked" ? linkPassword : undefined,
       });
@@ -1009,7 +1042,9 @@ export default function Databases() {
       setSuccessMsg(
         ext
           ? `Database "${dbName}" ${externalMode === "linked" ? "linked" : "created"} on ${ext.name}`
-          : `Database "${dbName}" created`,
+          : useLocalMysql
+            ? `Database "${dbName}" created on ${availableLocalMysql.name}`
+            : `Database "${dbName}" created`,
       );
       setDbName("");
       setLinkPassword("");
@@ -1208,9 +1243,10 @@ export default function Databases() {
 
       {isAdmin && showExternal && (
         <ExternalDbServers
-          onChanged={() =>
-            api.get<ExternalDbServer[]>("/external-db-servers").then(setExternalServers).catch(() => {})
-          }
+          onChanged={() => {
+            api.get<ExternalDbServer[]>("/external-db-servers").then(setExternalServers).catch(() => {});
+            api.get<LocalDbServer[]>("/databases/local-servers").then(setLocalServers).catch(() => {});
+          }}
         />
       )}
 
@@ -1445,8 +1481,15 @@ export default function Databases() {
               >
                 <option value="postgres">PostgreSQL 16</option>
                 <option value="mariadb">MariaDB 11</option>
+                {availableLocalMysql && (
+                  <option value="local-mysql">{localMysqlLabel}</option>
+                )}
               </select>
-              <p className="text-xs text-dark-300 mt-1">MySQL, MariaDB, or PostgreSQL</p>
+              <p className="text-xs text-dark-300 mt-1">
+                {availableLocalMysql
+                  ? "Native MySQL on this server, or Docker MariaDB / PostgreSQL"
+                  : "MariaDB or PostgreSQL container"}
+              </p>
             </div>
             )}
           </div>

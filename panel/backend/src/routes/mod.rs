@@ -1208,6 +1208,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/external-db-servers/{id}/test", post(external_db_servers::test_connection))
         // Databases
         .route("/api/databases", get(databases::list).post(databases::create))
+        .route("/api/databases/local-servers", get(databases::list_local_servers))
         .route("/api/databases/{id}", delete(databases::remove))
         .route("/api/databases/{id}/credentials", get(databases::credentials))
         .route("/api/databases/{id}/tables", get(databases::tables))
@@ -1406,8 +1407,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/cdn/zones/{id}/test", post(cdn::test_credentials))
         .route("/api/cdn/zones/{id}/pull-zones", get(cdn::list_pull_zones))
         // DNS Management
+        .route("/api/admin/dns/zones", get(dns::list_zones_for_admin))
+        .route("/api/dns/providers", get(dns::list_providers))
         .route("/api/dns/zones", get(dns::list_zones).post(dns::create_zone))
         .route("/api/dns/zones/{id}", delete(dns::delete_zone))
+        .route("/api/dns/zones/{id}/credentials", put(dns::update_zone_credentials))
+        .route("/api/dns/zones/{id}/transfer", post(dns::transfer_zone))
         .route("/api/dns/zones/{id}/records", get(dns::list_records).post(dns::create_record))
         .route("/api/dns/zones/{id}/records/{record_id}", put(dns::update_record).delete(dns::delete_record))
         .route("/api/dns/propagation", post(dns::check_propagation))

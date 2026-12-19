@@ -227,6 +227,7 @@ Execute SQL query.
 
 | Method | Path | Purpose |
 |--------|------|---------|
+| GET | `/api/databases/local-servers` | List tracked native host database servers (e.g., Local MySQL) usable by the caller's sites |
 | DELETE | `/api/databases/{id}` | Delete database + container (external: unlink, or `?drop_remote=true` to drop it on its server) |
 | GET | `/api/databases/{id}/credentials` | Connection string |
 | GET | `/api/databases/{id}/tables` | List tables |
@@ -504,8 +505,12 @@ Add a DNS record.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/dns/zones` | List zones |
+| GET | `/api/dns/providers` | Report which DNS providers (`cloudflare`, `powerdns`) are available on this server |
+| GET | `/api/dns/zones` | List caller-owned zones (every role: `admin`, `reseller`, `user`, `client`) |
+| GET | `/api/admin/dns/zones` | **Admin only.** List caller's own zones plus non-admin users' zone ownership metadata |
 | DELETE | `/api/dns/zones/{id}` | Delete zone |
+| PUT | `/api/dns/zones/{id}/credentials` | Rotate Cloudflare API token/email on a caller-owned zone |
+| POST | `/api/dns/zones/{id}/transfer` | **Admin only.** Transfer a Cloudflare or PowerDNS zone to another account (optional replacement CF token) |
 | GET | `/api/dns/zones/{id}/records` | List records |
 | PUT | `/api/dns/zones/{id}/records/{record_id}` | Update record |
 | DELETE | `/api/dns/zones/{id}/records/{record_id}` | Delete record |

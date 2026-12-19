@@ -102,7 +102,11 @@ export const navGroups: NavGroup[] = [
     key: "operations",
     label: "Operations",
     items: [
-      { to: "/dns", label: "DNS", iconName: "dns", adminOnly: true },
+      // Unrestricted: every account manages its own Cloudflare DNS zones
+      // (owner-scoped by `dns_zones.user_id`). PowerDNS remains admin-only in
+      // both the backend and Dns.tsx, and `client` accounts manage transferred
+      // zones without adding new ones.
+      { to: "/dns", label: "DNS", iconName: "dns" },
       { to: "/cdn", label: "CDN", iconName: "dns", adminOnly: true },
       // Unrestricted since v2.103.0, and the flag's absence is the whole point.
       // The backend admits a mail domain to whoever owns the site of the same

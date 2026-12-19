@@ -103,6 +103,58 @@ pub struct Database {
     pub external_host: Option<String>,
 }
 
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct LocalDbServer {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub name: String,
+    pub engine: String,
+    pub server_version: Option<String>,
+}
+
+/// Whether a non-admin site owner may provision a database on an external server.
+///
+/// Non-admins can only provision new databases (`provisioned`) on the host's
+/// tracked native Local MySQL server (`servers.local_mysql_server_id`), never
+/// link existing databases or touch manually registered external DB servers.
+fn can_non_admin_use_external_server(
+    is_tracked_local_mysql: bool,
+    mode: &str,
+    requested_engine: Option<&str>,
+) -> bool {
+    is_tracked_local_mysql
+        && mode == "provisioned"
+        && requested_engine.map_or(true, |e| e == "mysql")
+}
+
+/// GET /api/databases/local-servers — List native host MySQL servers available
+/// for self-service database provisioning on servers where the caller owns a site
+/// (or servers managed by an admin). Returns minimal non-sensitive metadata only.
+pub async fn list_local_servers(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> Result<Json<Vec<LocalDbServer>>, ApiError> {
+    let rows: Vec<LocalDbServer> = sqlx::query_as(
+        "SELECT eds.id, s.id AS server_id, eds.name, eds.engine, eds.server_version \
+         FROM servers s \
+         JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+         WHERE eds.engine = 'mysql' \
+           AND eds.admin_password_enc IS NOT NULL \
+           AND COALESCE(eds.can_provision, true) \
+           AND ( \
+             EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.role = 'admin' AND (s.is_local OR s.user_id = u.id)) \
+             OR EXISTS (SELECT 1 FROM sites st WHERE st.server_id = s.id AND st.user_id = $1) \
+           ) \
+         ORDER BY eds.name",
+    )
+    .bind(claims.sub)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list local db servers", e))?;
+
+    Ok(Json(rows))
+}
+
 /// GET /api/databases — List all databases for the current user.
 pub async fn list(
     State(state): State<AppState>,
@@ -454,21 +506,56 @@ async fn create_external(
 ) -> Result<(StatusCode, Json<Database>), ApiError> {
     use crate::routes::external_db_servers::{admin_payload, agent_target, EXTERNAL_SERVER_CALLER_PREDICATE};
 
-    require_admin(&claims.role)?;
     let eds_id = body.external_server_id.ok_or_else(|| err(StatusCode::BAD_REQUEST, "external_server_id is required"))?;
+    let mode = body.external_mode.as_deref().unwrap_or("provisioned");
+    let is_admin = claims.role == "admin";
+
+    let is_tracked_local_mysql = if let Some(sid) = owner_server_id {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM servers s \
+             JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+             WHERE s.id = $1 AND s.local_mysql_server_id = $2 AND eds.engine = 'mysql')",
+        )
+        .bind(sid)
+        .bind(eds_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| internal_error("check local mysql server", e))?
+    } else {
+        false
+    };
+
+    if !is_admin && !can_non_admin_use_external_server(is_tracked_local_mysql, mode, body.engine.as_deref()) {
+        require_admin(&claims.role)?;
+    }
 
     let eds: Option<(Option<Uuid>, Option<String>, String, String, String, i32, String, bool, Option<String>)> =
-        sqlx::query_as(&format!(
-            "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
-             (eds.admin_password_enc IS NOT NULL), eds.server_version \
-             FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id \
-             WHERE eds.id = $2 AND {EXTERNAL_SERVER_CALLER_PREDICATE}"
-        ))
-        .bind(claims.sub)
-        .bind(eds_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| internal_error("resolve external server", e))?;
+        if is_admin {
+            sqlx::query_as(&format!(
+                "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
+                 (eds.admin_password_enc IS NOT NULL), eds.server_version \
+                 FROM external_db_servers eds LEFT JOIN servers s ON eds.server_id = s.id \
+                 WHERE eds.id = $2 AND {EXTERNAL_SERVER_CALLER_PREDICATE}"
+            ))
+            .bind(claims.sub)
+            .bind(eds_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("resolve external server", e))?
+        } else {
+            sqlx::query_as(
+                "SELECT eds.server_id, s.name, eds.name, eds.engine, eds.host, eds.port, eds.tls_mode, \
+                 (eds.admin_password_enc IS NOT NULL), eds.server_version \
+                 FROM servers s \
+                 JOIN external_db_servers eds ON eds.id = s.local_mysql_server_id \
+                 WHERE s.id = $1 AND eds.id = $2 AND eds.engine = 'mysql'",
+            )
+            .bind(owner_server_id)
+            .bind(eds_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("resolve local mysql server", e))?
+        };
     let (pinned_to, pinned_name, server_name, engine, host, port, tls_mode, has_admin, version) =
         eds.ok_or_else(|| err(StatusCode::NOT_FOUND, "External database server not found"))?;
 
@@ -497,7 +584,6 @@ async fn create_external(
         }
     }
 
-    let mode = body.external_mode.as_deref().unwrap_or("provisioned");
     let target = agent_target(&engine, &host, port, &tls_mode, version.as_deref());
 
     let (db_user, password, agent_path, agent_body) = match mode {
@@ -2013,5 +2099,14 @@ mod tests {
         for n in ["blog", "app_db", "wordpress", "shop", "my_data"] {
             assert!(!is_reserved_db_name(n), "{n} should be allowed");
         }
+    }
+
+    #[test]
+    fn non_admin_external_db_is_restricted_to_tracked_local_mysql_provisioned() {
+        assert!(super::can_non_admin_use_external_server(true, "provisioned", Some("mysql")));
+        assert!(super::can_non_admin_use_external_server(true, "provisioned", None));
+        assert!(!super::can_non_admin_use_external_server(true, "linked", Some("mysql")));
+        assert!(!super::can_non_admin_use_external_server(true, "provisioned", Some("postgres")));
+        assert!(!super::can_non_admin_use_external_server(false, "provisioned", Some("mysql")));
     }
 }
