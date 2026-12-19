@@ -1318,7 +1318,23 @@ pub async fn get_queue(
         return Ok(Json(result));
     }
 
-    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, requested_domain.as_deref()).await?;
+    let owned_all: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
+         md.user_id = $1 \
+         OR (md.user_id IS NULL AND EXISTS (\
+         SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
+         AND lower(s.domain) = md.domain AND s.user_id = $1) \
+         AND NOT EXISTS (\
+         SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
+         ORDER BY md.domain",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list caller mail domains", e))?;
+    let owned = filter_requested_mail_domains(owned_all, requested_domain.as_deref())?;
     if owned.is_empty() {
         return Ok(Json(serde_json::json!({ "queue": [], "count": 0, "scoped": true })));
     }
@@ -2308,7 +2324,23 @@ pub async fn mail_logs(
         return Ok(Json(result));
     }
 
-    let owned = caller_owned_mail_domains(&state.db, &claims, server_id, requested_domain.as_deref()).await?;
+    let owned_all: Vec<String> = sqlx::query_scalar(
+        "SELECT md.domain FROM mail_domains md WHERE md.server_id = $2 AND (\
+         md.user_id = $1 \
+         OR (md.user_id IS NULL AND EXISTS (\
+         SELECT 1 FROM sites s WHERE s.server_id = md.server_id \
+         AND lower(s.domain) = md.domain AND s.user_id = $1) \
+         AND NOT EXISTS (\
+         SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
+         AND lower(s2.domain) = md.domain AND s2.user_id <> $1))) \
+         ORDER BY md.domain",
+    )
+    .bind(claims.sub)
+    .bind(server_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list caller mail domains", e))?;
+    let owned = filter_requested_mail_domains(owned_all, requested_domain.as_deref())?;
     if owned.is_empty() {
         return Ok(Json(serde_json::json!({
             "stats": { "sent": 0, "received": 0, "bounced": 0, "rejected": 0 },
@@ -2769,6 +2801,24 @@ const MAIL_DOMAIN_CALLER_PREDICATE: &str = "md.id = $1 AND (EXISTS (\
     SELECT 1 FROM sites s2 WHERE s2.server_id = md.server_id \
     AND lower(s2.domain) = md.domain AND s2.user_id <> $2)))";
 
+/// Filter a caller's owned mail domains by an optional requested domain (404 if not owned).
+fn filter_requested_mail_domains(
+    rows: Vec<String>,
+    requested_domain: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    if let Some(target) = requested_domain {
+        let filtered: Vec<String> = rows
+            .into_iter()
+            .filter(|d| d.eq_ignore_ascii_case(target))
+            .collect();
+        if filtered.is_empty() {
+            return Err(err(StatusCode::NOT_FOUND, "Domain not found"));
+        }
+        return Ok(filtered);
+    }
+    Ok(rows)
+}
+
 /// List domain names for all mail domains owned by a non-admin caller on `server_id`.
 /// If `requested_domain` is Some, verifies ownership of that specific domain (404 otherwise).
 async fn caller_owned_mail_domains(
@@ -2794,18 +2844,7 @@ async fn caller_owned_mail_domains(
     .await
     .map_err(|e| internal_error("list caller mail domains", e))?;
 
-    if let Some(target) = requested_domain {
-        let filtered: Vec<String> = rows
-            .into_iter()
-            .filter(|d| d.eq_ignore_ascii_case(target))
-            .collect();
-        if filtered.is_empty() {
-            return Err(err(StatusCode::NOT_FOUND, "Domain not found"));
-        }
-        return Ok(filtered);
-    }
-
-    Ok(rows)
+    filter_requested_mail_domains(rows, requested_domain)
 }
 
 /// Whether an email address belongs to one of the exact lowercase domains in `domains`.
