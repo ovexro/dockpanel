@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1020" viewBox="0 0 1200 1020" role="img" aria-labelledby="title desc">
+  <title id="title">User management &amp; packages in DockPanel</title>
+  <desc id="desc">Track per-account and IP login lockouts with admin unlock, run time-limited audited admin impersonation, define reusable hosting packages and per-user quotas, inspect and revoke active sessions, send one-time invite links, and enforce IP allowlists and lockdown checks.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#142e40}
+      .label{font-size:20px;font-weight:700;letter-spacing:2px;fill:#02695f}
+      .heading{font-size:31px;font-weight:700;letter-spacing:-.6px}
+      .body{font-size:22px;fill:#354e60}
+      .note{font-size:22px;fill:#dce7ed}
+      .icon{stroke:#153447;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .pipe{stroke:#04786c;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="1020" rx="20" fill="#f7f8f4"/>
+  <path fill="#132f40" d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V154H0Z"/>
+  <text x="52" y="72" style="font-size:48px;font-weight:730;letter-spacing:-1.4px;fill:#fff">User management &amp; packages</text>
+  <text x="54" y="118" style="font-size:23px;fill:#bcdcd8">Account lockouts, audited impersonation, active sessions, invites &amp; hosting quotas.</text>
+  <g transform="translate(1022 30)" class="icon" style="stroke:#e6f4f0">
+    <circle cx="40" cy="26" r="16"/>
+    <path d="M12 76c0-16 12-26 28-26s28 10 28 26"/>
+    <rect x="76" y="36" width="42" height="36" rx="6"/>
+    <path d="M86 36V26a11 11 0 0 1 22 0v10"/>
+    <circle cx="97" cy="54" r="3" style="stroke:#fa985f;fill:#fa985f"/>
+  </g>
+  <path d="M600 186v712M54 422h1092M54 662h1092" stroke="#c6d3d4" stroke-width="2"/>
+  <g transform="translate(54 186)">
+    <g class="icon" transform="translate(4 2)">
+      <rect x="8" y="30" width="52" height="40" rx="8" fill="#ffdec4"/>
+      <path d="M20 30V20a14 14 0 0 1 28 0v10"/>
+      <circle cx="34" cy="48" r="5" fill="#fff"/>
+      <path d="M34 53v7"/>
+    </g>
+    <text class="label" x="96" y="25">01 / LOCKOUTS</text>
+    <text class="heading" x="95" y="67">Account + IP lockouts</text>
+    <text class="body" y="116">Locks (email, IP) after 5 failed tries</text>
+    <text class="body" y="150">for 15 min, plus a 25-try IP-spray cap.</text>
+    <text class="body" y="184">Live Locked badge &amp; admin unlock view.</text>
+  </g>
+  <g transform="translate(648 186)">
+    <g class="icon" transform="translate(2 4)">
+      <circle cx="24" cy="22" r="13" fill="#d0eee6"/>
+      <path d="M4 62c0-13 9-21 20-21s20 8 20 21" fill="#fff"/>
+      <circle cx="56" cy="26" r="11" fill="#ffdec4"/>
+      <path class="pipe" d="M41 44h28m-8-8 8 8-8 8"/>
+    </g>
+    <text class="label" x="96" y="25">02 / IMPERSONATE</text>
+    <text class="heading" x="95" y="67">Audited impersonation</text>
+    <text class="body" y="116">30-min Login as user with a persistent</text>
+    <text class="body" y="150">return-to-admin banner. Blocks admin</text>
+    <text class="body" y="184">impersonation &amp; security mutations.</text>
+  </g>
+  <g transform="translate(54 452)">
+    <g class="icon" transform="translate(2 2)">
+      <rect x="4" y="10" width="64" height="56" rx="8" fill="#fff"/>
+      <path d="M4 28h64" fill="none"/>
+      <rect x="14" y="38" width="18" height="18" rx="4" fill="#d0eee6"/>
+      <rect x="40" y="38" width="18" height="18" rx="4" fill="#ffdec4"/>
+      <path d="M16 19h16M44 19h12"/>
+    </g>
+    <text class="label" x="96" y="25">03 / PACKAGES</text>
+    <text class="heading" x="95" y="67">Hosting packages</text>
+    <text class="body" y="116">Define reusable caps for sites, DBs,</text>
+    <text class="body" y="150">mailboxes, disk &amp; default CPU/RAM.</text>
+    <text class="body" y="184">Assign or override quotas per user.</text>
+  </g>
+  <g transform="translate(648 452)">
+    <g class="icon" transform="translate(4 2)">
+      <rect x="6" y="8" width="58" height="42" rx="7" fill="#d0eee6"/>
+      <path d="M20 62h30M35 50v12"/>
+      <path class="pipe" d="M18 29h14M18 21h26M45 35l10-10m0 10-10-10"/>
+    </g>
+    <text class="label" x="96" y="25">04 / SESSIONS</text>
+    <text class="heading" x="95" y="67">Active session control</text>
+    <text class="body" y="116">Records last login timestamp and IP.</text>
+    <text class="body" y="150">Admins inspect live user sessions and</text>
+    <text class="body" y="184">revoke one or all sessions on demand.</text>
+  </g>
+  <g transform="translate(54 692)">
+    <g class="icon" transform="translate(2 4)">
+      <rect x="4" y="12" width="64" height="46" rx="7" fill="#ffdec4"/>
+      <path d="M6 16l30 22 30-22" fill="#fff"/>
+      <circle cx="56" cy="54" r="13" fill="#d0eee6"/>
+      <path class="pipe" d="M50 54h12m-4-5 5 5-5 5"/>
+    </g>
+    <text class="label" x="96" y="25">05 / INVITES</text>
+    <text class="heading" x="95" y="67">One-time invite links</text>
+    <text class="body" y="116">Email a password-setup link stored in</text>
+    <text class="body" y="150">dedicated invite_token columns, kept</text>
+    <text class="body" y="184">separate from password reset tokens.</text>
+  </g>
+  <g transform="translate(648 692)">
+    <g class="icon" transform="translate(6 2)">
+      <path d="M30 4L58 15v20c0 18-12 31-28 38C14 66 2 53 2 35V15Z" fill="#d0eee6"/>
+      <path class="pipe" d="M19 37l8 8 16-18"/>
+    </g>
+    <text class="label" x="96" y="25">06 / GUARDRAILS</text>
+    <text class="heading" x="95" y="67">Fail-closed audit trail</text>
+    <text class="body" y="116">Enforces IP allowlist and lockdown on</text>
+    <text class="body" y="150">stop-impersonating. Unlocks, sessions,</text>
+    <text class="body" y="184">invites &amp; packages are audit-logged.</text>
+  </g>
+  <path fill="#132f40" d="M0 932H1200V1000Q1200 1020 1180 1020H20Q0 1020 0 1000Z"/>
+  <circle cx="61" cy="976" r="7" fill="#f5a46f"/>
+  <text class="note" x="85" y="984">One additive PostgreSQL migration (IF NOT EXISTS). Admin accounts stay exempt from tenant quotas.</text>
+</svg>
