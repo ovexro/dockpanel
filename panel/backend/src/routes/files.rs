@@ -118,6 +118,50 @@ pub struct RenameBody {
     pub to: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct ChmodBody {
+    pub path: String,
+    pub mode: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct CopyBody {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct CompressBody {
+    pub paths: Vec<String>,
+    pub destination: String,
+    pub format: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ExtractBody {
+    pub path: String,
+    #[serde(default)]
+    pub destination: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct BulkBody {
+    pub action: String,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub destination: Option<String>,
+}
+
+pub fn is_valid_octal_mode(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && t.len() <= 4
+        && t.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && u32::from_str_radix(t, 8).is_ok_and(|v| v <= 0o777)
+}
+
 
 /// GET /api/sites/{id}/files?path=
 pub async fn list_dir(
@@ -411,6 +455,161 @@ pub async fn upload_file(
     Ok(Json(result))
 }
 
+/// POST /api/sites/{id}/files/chmod — Change permissions on a file or directory.
+pub async fn chmod_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ChmodBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.path.is_empty() || !is_safe_relative_path(&body.path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    if !is_valid_octal_mode(&body.mode) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Mode must be a 3- or 4-digit octal value up to 0777 (e.g. 0644, 0755)",
+        ));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            &format!("/files/{domain}/chmod"),
+            Some(serde_json::json!({
+                "path": body.path,
+                "mode": body.mode.trim(),
+                "recursive": body.recursive,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/copy — Copy a file or directory within the site.
+pub async fn copy_entry(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CopyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.from.is_empty() || body.to.is_empty() || !is_safe_relative_path(&body.from) || !is_safe_relative_path(&body.to) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid path"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            &format!("/files/{domain}/copy"),
+            Some(serde_json::json!({ "from": body.from, "to": body.to })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/compress — Compress selected files/dirs into .zip or .tar.gz.
+pub async fn compress_entries(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CompressBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.paths.is_empty() || body.paths.len() > 200 {
+        return Err(err(StatusCode::BAD_REQUEST, "Select between 1 and 200 items"));
+    }
+    for p in &body.paths {
+        if p.is_empty() || !is_safe_relative_path(p) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid path in selection"));
+        }
+    }
+    if body.destination.is_empty() || !is_safe_relative_path(&body.destination) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid destination archive path"));
+    }
+    if !matches!(body.format.as_str(), "zip" | "tar.gz" | "tgz") {
+        return Err(err(StatusCode::BAD_REQUEST, "Format must be 'zip' or 'tar.gz'"));
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            &format!("/files/{domain}/compress"),
+            Some(serde_json::json!({
+                "paths": body.paths,
+                "destination": body.destination,
+                "format": body.format,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/extract — Extract a .zip, .tar.gz, .tgz, or .tar archive.
+pub async fn extract_archive(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExtractBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.path.is_empty() || !is_safe_relative_path(&body.path) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid archive path"));
+    }
+    if let Some(ref dest) = body.destination {
+        if dest != "." && !dest.is_empty() && !is_safe_relative_path(dest) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid destination path"));
+        }
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            &format!("/files/{domain}/extract"),
+            Some(serde_json::json!({
+                "path": body.path,
+                "destination": body.destination,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+    Ok(Json(result))
+}
+
+/// POST /api/sites/{id}/files/bulk — Bulk delete, move, or copy selected files/dirs.
+pub async fn bulk_action(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !matches!(body.action.as_str(), "delete" | "move" | "copy") {
+        return Err(err(StatusCode::BAD_REQUEST, "Action must be delete, move, or copy"));
+    }
+    if body.paths.is_empty() || body.paths.len() > 200 {
+        return Err(err(StatusCode::BAD_REQUEST, "Select between 1 and 200 items"));
+    }
+    for p in &body.paths {
+        if p.is_empty() || !is_safe_relative_path(p) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid path in selection"));
+        }
+    }
+    if let Some(ref dest) = body.destination {
+        if dest != "." && !dest.is_empty() && !is_safe_relative_path(dest) {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid destination directory"));
+        }
+    }
+    let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
+    let result = agent
+        .post(
+            &format!("/files/{domain}/bulk"),
+            Some(serde_json::json!({
+                "action": body.action,
+                "paths": body.paths,
+                "destination": body.destination,
+            })),
+        )
+        .await
+        .map_err(|e| agent_error("File manager", e))?;
+    Ok(Json(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +634,19 @@ mod tests {
     #[test]
     fn an_empty_payload_is_not_too_large() {
         assert!(!exceeds_upload_limit(""));
+    }
+
+    #[test]
+    fn octal_mode_validator_caps_at_0777_and_rejects_special_bits() {
+        assert!(is_valid_octal_mode("644"));
+        assert!(is_valid_octal_mode("0755"));
+        assert!(is_valid_octal_mode("0600"));
+        assert!(is_valid_octal_mode("0777"));
+        assert!(!is_valid_octal_mode("4755"));
+        assert!(!is_valid_octal_mode("2755"));
+        assert!(!is_valid_octal_mode("1777"));
+        assert!(!is_valid_octal_mode("888"));
+        assert!(!is_valid_octal_mode(""));
     }
 
     /// The guard that matters most, and the one the old code failed.

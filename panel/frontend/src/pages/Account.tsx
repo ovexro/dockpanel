@@ -7,6 +7,7 @@ import {
   ApiKeysCard,
   ExportMyDataCard,
 } from "../components/AccountSecurity";
+import { AccountSshKeysCard } from "../components/AccountSshKeysCard";
 
 /**
  * A person's own account, reachable by every role.
@@ -46,6 +47,7 @@ export default function Account() {
           <PasskeysCard />
           <ChangePasswordCard />
           <SessionsCard />
+          <AccountSshKeysCard />
           <ApiKeysCard />
           <ExportMyDataCard />
         </div>

@@ -8,6 +8,17 @@ interface FileEntry {
   is_dir: boolean;
   size: number;
   modified: string;
+  mode?: string;
+}
+
+function isArchiveName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tgz") ||
+    lower.endsWith(".tar")
+  );
 }
 
 interface Site {
@@ -56,6 +67,19 @@ export default function Files() {
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
+  // Multi-select & bulk actions
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMode, setBulkMode] = useState<"copy" | "move" | "compress" | "delete" | null>(null);
+  const [bulkDest, setBulkDest] = useState("");
+  const [compressFormat, setCompressFormat] = useState<"zip" | "tar.gz">("tar.gz");
+  // Chmod modal
+  const [chmodTarget, setChmodTarget] = useState<FileEntry | null>(null);
+  const [chmodMode, setChmodMode] = useState("0644");
+  const [chmodRecursive, setChmodRecursive] = useState(false);
+  // Extract modal
+  const [extractTarget, setExtractTarget] = useState<string | null>(null);
+  const [extractDest, setExtractDest] = useState(".");
 
   useEffect(() => {
     api.get<Site>(`/sites/${id}`).then(setSite).catch(() => {});
@@ -71,6 +95,7 @@ export default function Files() {
         );
         setEntries(data);
         setCurrentPath(path);
+        setSelected(new Set());
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to load directory");
       } finally {
@@ -179,6 +204,111 @@ export default function Files() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to delete");
     }
+  };
+
+  const relFor = (name: string) => (currentPath === "." ? name : `${currentPath}/${name}`);
+
+  const toggleSelect = (name: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (selected.size === entries.length && entries.length > 0) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(entries.map((e) => e.name)));
+    }
+  };
+
+  const handleChmod = async () => {
+    if (!chmodTarget) return;
+    setBulkBusy(true);
+    setError("");
+    try {
+      await api.post(`/sites/${id}/files/chmod`, {
+        path: relFor(chmodTarget.name),
+        mode: chmodMode.trim(),
+        recursive: chmodTarget.is_dir && chmodRecursive,
+      });
+      setChmodTarget(null);
+      setChmodRecursive(false);
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to change permissions");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleExtract = async () => {
+    if (!extractTarget) return;
+    setBulkBusy(true);
+    setError("");
+    try {
+      const dest = extractDest.trim() || (currentPath === "." ? "." : currentPath);
+      await api.post(`/sites/${id}/files/extract`, {
+        path: relFor(extractTarget),
+        destination: dest,
+      });
+      setExtractTarget(null);
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to extract archive");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkSubmit = async () => {
+    if (!bulkMode || selected.size === 0) return;
+    const paths = Array.from(selected).map(relFor);
+    setBulkBusy(true);
+    setError("");
+    try {
+      if (bulkMode === "compress") {
+        const destName = bulkDest.trim() || `archive.${compressFormat}`;
+        const destPath = destName.includes("/") ? destName : relFor(destName);
+        await api.post(`/sites/${id}/files/compress`, {
+          paths,
+          destination: destPath,
+          format: compressFormat,
+        });
+      } else {
+        const res = await api.post<{ failed?: number; errors?: { path: string; error: string }[] }>(
+          `/sites/${id}/files/bulk`,
+          {
+            action: bulkMode,
+            paths,
+            destination: bulkMode === "delete" ? undefined : (bulkDest.trim() || "."),
+          }
+        );
+        if (res.failed && res.errors?.length) {
+          setError(
+            `Some items failed: ${res.errors.map((e) => `${e.path}: ${e.error}`).join("; ")}`
+          );
+        }
+      }
+      setBulkMode(null);
+      setBulkDest("");
+      setSelected(new Set());
+      loadDir(currentPath);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Bulk action failed");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const toggleChmodBit = (bit: number) => {
+    const cur = parseInt(chmodMode || "0644", 8);
+    const safe = Number.isNaN(cur) ? 0o644 : cur & 0o777;
+    const next = safe ^ bit;
+    setChmodMode(next.toString(8).padStart(4, "0"));
   };
 
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
@@ -323,6 +453,56 @@ export default function Files() {
         </div>
       )}
 
+      {selected.size > 0 && (
+        <div className="mb-4 px-4 py-2.5 bg-dark-800 border border-accent-500/40 rounded-lg flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-mono text-dark-100">
+            {selected.size} item{selected.size === 1 ? "" : "s"} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => {
+                setBulkMode("copy");
+                setBulkDest(currentPath === "." ? "" : currentPath);
+              }}
+              className="px-2.5 py-1 bg-dark-700 hover:bg-dark-600 text-dark-100 rounded text-xs"
+            >
+              Copy to...
+            </button>
+            <button
+              onClick={() => {
+                setBulkMode("move");
+                setBulkDest(currentPath === "." ? "" : currentPath);
+              }}
+              className="px-2.5 py-1 bg-dark-700 hover:bg-dark-600 text-dark-100 rounded text-xs"
+            >
+              Move to...
+            </button>
+            <button
+              onClick={() => {
+                setBulkMode("compress");
+                setCompressFormat("tar.gz");
+                setBulkDest("archive.tar.gz");
+              }}
+              className="px-2.5 py-1 bg-accent-500/20 hover:bg-accent-500/30 text-accent-300 rounded text-xs"
+            >
+              Compress
+            </button>
+            <button
+              onClick={() => setBulkMode("delete")}
+              className="px-2.5 py-1 bg-danger-500/20 hover:bg-danger-500/30 text-danger-400 rounded text-xs"
+            >
+              Delete Selected
+            </button>
+            <button
+              onClick={() => setSelected(new Set())}
+              className="px-2 py-1 text-dark-400 hover:text-dark-100 text-xs"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex gap-6">
         {/* File listing */}
         <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
@@ -334,16 +514,28 @@ export default function Files() {
             <table className="w-full">
               <thead>
                 <tr className="bg-dark-900 border-b border-dark-500">
+                  <th scope="col" className="px-3 py-3 w-8">
+                    <input
+                      type="checkbox"
+                      checked={entries.length > 0 && selected.size === entries.length}
+                      onChange={toggleSelectAll}
+                      aria-label="Select all"
+                      className="rounded border-dark-500 bg-dark-900"
+                    />
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3">
                     Name
                   </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-24">
                     Size
                   </th>
+                  <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-20">
+                    Perms
+                  </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Modified
                   </th>
-                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
+                  <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
                     Actions
                   </th>
                 </tr>
@@ -354,7 +546,7 @@ export default function Files() {
                     className="hover:bg-dark-700/30 transition-colors cursor-pointer"
                     onClick={goUp}
                   >
-                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={4}>
+                    <td className="px-4 py-3 text-sm text-dark-100 flex items-center gap-2" colSpan={6}>
                       <svg className="w-4 h-4 text-dark-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                       </svg>
@@ -364,7 +556,7 @@ export default function Files() {
                 )}
                 {entries.length === 0 && currentPath === "." && (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
+                    <td colSpan={6} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
@@ -379,6 +571,15 @@ export default function Files() {
                       key={entry.name}
                       className="hover:bg-dark-700/30 transition-colors group"
                     >
+                      <td className="px-3 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selected.has(entry.name)}
+                          onChange={() => toggleSelect(entry.name)}
+                          aria-label={`Select ${entry.name}`}
+                          className="rounded border-dark-500 bg-dark-900"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <button
                           onClick={() =>
@@ -403,11 +604,36 @@ export default function Files() {
                       <td className="px-4 py-3 text-sm text-dark-200 font-mono">
                         {entry.is_dir ? "—" : formatSize(entry.size)}
                       </td>
+                      <td className="px-4 py-3 text-xs font-mono">
+                        <button
+                          onClick={() => {
+                            setChmodTarget(entry);
+                            setChmodMode(entry.mode || (entry.is_dir ? "0755" : "0644"));
+                            setChmodRecursive(false);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-dark-900 border border-dark-600 text-dark-200 hover:border-accent-500 hover:text-accent-300 transition-colors"
+                          title="Change permissions"
+                        >
+                          {entry.mode || "—"}
+                        </button>
+                      </td>
                       <td className="px-4 py-3 text-sm text-dark-200 font-mono">
                         {formatDate(entry.modified)}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {!entry.is_dir && isArchiveName(entry.name) && (
+                            <button
+                              onClick={() => {
+                                setExtractTarget(entry.name);
+                                setExtractDest(currentPath === "." ? "." : currentPath);
+                              }}
+                              className="px-1.5 py-0.5 text-[11px] font-mono bg-accent-500/15 text-accent-300 hover:bg-accent-500/25 rounded"
+                              title="Extract archive"
+                            >
+                              Extract
+                            </button>
+                          )}
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -584,6 +810,180 @@ export default function Files() {
                 className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Rename
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permissions (chmod) modal */}
+      {chmodTarget && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-96 dp-modal space-y-4">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+              Permissions — {chmodTarget.name}
+            </h3>
+            <div className="grid grid-cols-4 gap-2 text-xs font-mono text-dark-200 items-center">
+              <div />
+              <div className="text-center text-dark-400">Read</div>
+              <div className="text-center text-dark-400">Write</div>
+              <div className="text-center text-dark-400">Exec</div>
+              {([
+                ["Owner", 0o400, 0o200, 0o100],
+                ["Group", 0o040, 0o020, 0o010],
+                ["Public", 0o004, 0o002, 0o001],
+              ] as [string, number, number, number][]).map(([who, r, w, x]) => {
+                const cur = parseInt(chmodMode || "0", 8) || 0;
+                return (
+                  <div key={who} className="contents">
+                    <div>{who}</div>
+                    <div className="text-center">
+                      <input type="checkbox" checked={(cur & r) !== 0} onChange={() => toggleChmodBit(r)} />
+                    </div>
+                    <div className="text-center">
+                      <input type="checkbox" checked={(cur & w) !== 0} onChange={() => toggleChmodBit(w)} />
+                    </div>
+                    <div className="text-center">
+                      <input type="checkbox" checked={(cur & x) !== 0} onChange={() => toggleChmodBit(x)} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div>
+              <label className="block text-xs text-dark-300 mb-1">Octal Mode (max 0777)</label>
+              <input
+                type="text"
+                value={chmodMode}
+                onChange={(e) => setChmodMode(e.target.value)}
+                className="w-full px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm font-mono text-dark-100"
+              />
+            </div>
+            {chmodTarget.is_dir && (
+              <label className="flex items-center gap-2 text-xs text-dark-200">
+                <input
+                  type="checkbox"
+                  checked={chmodRecursive}
+                  onChange={(e) => setChmodRecursive(e.target.checked)}
+                />
+                Apply recursively to files and subfolders
+              </label>
+            )}
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setChmodTarget(null)} className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50">
+                Cancel
+              </button>
+              <button
+                onClick={handleChmod}
+                disabled={bulkBusy}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {bulkBusy ? "Saving..." : "Apply"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Extract archive modal */}
+      {extractTarget && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-96 dp-modal space-y-4">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+              Extract "{extractTarget}"
+            </h3>
+            <div>
+              <label className="block text-xs text-dark-300 mb-1">Destination Directory (relative to site root)</label>
+              <input
+                type="text"
+                value={extractDest}
+                onChange={(e) => setExtractDest(e.target.value)}
+                placeholder="."
+                className="w-full px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm font-mono text-dark-100"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setExtractTarget(null)} className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50">
+                Cancel
+              </button>
+              <button
+                onClick={handleExtract}
+                disabled={bulkBusy}
+                className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {bulkBusy ? "Extracting..." : "Extract"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Copy / Move / Compress / Delete modal */}
+      {bulkMode && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-96 dp-modal space-y-4">
+            <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+              {bulkMode === "delete"
+                ? `Delete ${selected.size} selected item${selected.size === 1 ? "" : "s"}?`
+                : bulkMode === "compress"
+                ? `Compress ${selected.size} item${selected.size === 1 ? "" : "s"}`
+                : `${bulkMode === "copy" ? "Copy" : "Move"} ${selected.size} item${selected.size === 1 ? "" : "s"}`}
+            </h3>
+            {bulkMode === "delete" ? (
+              <p className="text-sm text-dark-200">This action cannot be undone.</p>
+            ) : (
+              <div className="space-y-3">
+                {bulkMode === "compress" && (
+                  <div className="flex gap-2">
+                    {(["tar.gz", "zip"] as const).map((fmt) => (
+                      <button
+                        key={fmt}
+                        onClick={() => {
+                          setCompressFormat(fmt);
+                          setBulkDest((prev) =>
+                            prev.replace(/\.(tar\.gz|zip)$/i, "") + `.${fmt}`
+                          );
+                        }}
+                        className={`flex-1 py-1.5 rounded text-xs font-mono ${
+                          compressFormat === fmt
+                            ? "bg-rust-500 text-white"
+                            : "bg-dark-700 text-dark-200"
+                        }`}
+                      >
+                        .{fmt}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs text-dark-300 mb-1">
+                    {bulkMode === "compress" ? "Archive Filename / Path" : "Destination Directory"}
+                  </label>
+                  <input
+                    type="text"
+                    value={bulkDest}
+                    onChange={(e) => setBulkDest(e.target.value)}
+                    placeholder={bulkMode === "compress" ? "archive.tar.gz" : "subfolder"}
+                    className="w-full px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm font-mono text-dark-100"
+                    autoFocus
+                  />
+                </div>
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setBulkMode(null)} className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50">
+                Cancel
+              </button>
+              <button
+                onClick={handleBulkSubmit}
+                disabled={bulkBusy}
+                className={`px-4 py-2 text-white rounded-lg text-sm font-medium disabled:opacity-50 ${
+                  bulkMode === "delete"
+                    ? "bg-danger-500 hover:bg-danger-600"
+                    : "bg-rust-500 hover:bg-rust-600"
+                }`}
+              >
+                {bulkBusy ? "Working..." : bulkMode === "delete" ? "Delete" : "Confirm"}
               </button>
             </div>
           </div>

@@ -247,6 +247,170 @@ async fn download_file(
     ))
 }
 
+#[derive(Deserialize)]
+struct ChmodBody {
+    path: String,
+    mode: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize)]
+struct CopyBody {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct CompressBody {
+    paths: Vec<String>,
+    destination: String,
+    format: String,
+}
+
+#[derive(Deserialize)]
+struct ExtractBody {
+    path: String,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BulkBody {
+    action: String, // "delete" | "move" | "copy"
+    paths: Vec<String>,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+/// POST /files/{domain}/chmod
+async fn chmod_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<ChmodBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let mode = files::parse_octal_mode(&body.mode).map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let safe = files::resolve_safe_child(&domain, &body.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let updated = files::chmod_entry(&safe, mode, body.recursive)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(serde_json::json!({ "success": true, "updated": updated, "mode": format!("{:04o}", mode) })))
+}
+
+/// POST /files/{domain}/copy
+async fn copy_entry(
+    Path(domain): Path<String>,
+    Json(body): Json<CopyBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let from = files::resolve_safe_child(&domain, &body.from)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let to = files::resolve_safe_path(&domain, &body.to)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    files::copy_entry(&from, &to).await.map_err(file_status)?;
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// POST /files/{domain}/compress
+async fn compress_entries(
+    Path(domain): Path<String>,
+    Json(body): Json<CompressBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let result = files::compress_entries(&domain, &body.paths, &body.destination, &body.format)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(result))
+}
+
+/// POST /files/{domain}/extract
+async fn extract_archive(
+    Path(domain): Path<String>,
+    Json(body): Json<ExtractBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let archive = files::resolve_safe_child(&domain, &body.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let dest_rel = body.destination.as_deref().unwrap_or("/");
+    let dest = files::resolve_safe_path(&domain, dest_rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let result = files::extract_archive(&domain, &archive, &dest)
+        .await
+        .map_err(file_status)?;
+    Ok(Json(result))
+}
+
+/// POST /files/{domain}/bulk
+async fn bulk_action(
+    Path(domain): Path<String>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    if body.paths.is_empty() || body.paths.len() > 200 {
+        return Err(err(StatusCode::BAD_REQUEST, "Select between 1 and 200 paths"));
+    }
+    let mut succeeded = 0usize;
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+
+    for p in &body.paths {
+        let res: Result<(), String> = match body.action.as_str() {
+            "delete" => match files::resolve_safe_child(&domain, p) {
+                Ok(safe) => files::delete_entry(&safe).await,
+                Err(e) => Err(e),
+            },
+            "move" | "copy" => {
+                let dest_dir = body.destination.as_deref().unwrap_or(".").trim_matches('/');
+                let base_name = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if base_name.is_empty() {
+                    Err("Invalid source filename".into())
+                } else {
+                    let target_rel = if dest_dir.is_empty() || dest_dir == "." {
+                        base_name.to_string()
+                    } else {
+                        format!("{dest_dir}/{base_name}")
+                    };
+                    match (files::resolve_safe_child(&domain, p), files::resolve_safe_path(&domain, &target_rel)) {
+                        (Ok(from), Ok(to)) => {
+                            if body.action == "move" {
+                                files::rename_entry(&from, &to).await
+                            } else {
+                                files::copy_entry(&from, &to).await
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                }
+            }
+            _ => return Err(err(StatusCode::BAD_REQUEST, "Action must be delete, move, or copy")),
+        };
+        match res {
+            Ok(()) => succeeded += 1,
+            Err(e) => errors.push(serde_json::json!({ "path": p, "error": e })),
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "success": errors.is_empty(),
+        "succeeded": succeeded,
+        "failed": errors.len(),
+        "errors": errors,
+    })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/files/{domain}/list", get(list_dir))
@@ -256,4 +420,9 @@ pub fn router() -> Router<AppState> {
         .route("/files/{domain}/create", post(create_entry))
         .route("/files/{domain}/rename", post(rename_entry))
         .route("/files/{domain}/delete", delete(delete_entry))
+        .route("/files/{domain}/chmod", post(chmod_entry))
+        .route("/files/{domain}/copy", post(copy_entry))
+        .route("/files/{domain}/compress", post(compress_entries))
+        .route("/files/{domain}/extract", post(extract_archive))
+        .route("/files/{domain}/bulk", post(bulk_action))
 }

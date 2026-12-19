@@ -101,6 +101,9 @@ pub async fn run(pool: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sy
         let _ = sqlx::query("DELETE FROM gpu_metrics_history WHERE created_at < NOW() - INTERVAL '7 days'")
             .execute(&pool)
             .await;
+        let _ = sqlx::query("DELETE FROM site_resource_metrics WHERE created_at < NOW() - INTERVAL '7 days'")
+            .execute(&pool)
+            .await;
     }
 }
 
@@ -207,6 +210,55 @@ async fn collect_one(pool: &PgPool, member: &FleetMember) -> bool {
                     .await
                     {
                         tracing::error!("Failed to store GPU metrics for {}: {e}", member.name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect per-site/worker systemd CPU & RAM metrics for active sites on this server.
+    if let Ok(active_sites) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+        "SELECT id, domain FROM sites WHERE server_id = $1 AND status = 'active' AND enabled = TRUE",
+    )
+    .bind(member.id)
+    .fetch_all(pool)
+    .await
+    {
+        if !active_sites.is_empty() {
+            let domains: Vec<String> = active_sites.iter().map(|(_, d)| d.clone()).collect();
+            let domain_to_id: std::collections::HashMap<String, uuid::Uuid> =
+                active_sites.into_iter().map(|(id, d)| (d, id)).collect();
+            if let Ok(resp) = member
+                .agent
+                .post(
+                    "/usage/site-metrics",
+                    Some(serde_json::json!({ "domains": domains })),
+                )
+                .await
+            {
+                if let Some(units) = resp.get("units").and_then(|v| v.as_array()) {
+                    for u in units {
+                        let Some(dom) = u.get("domain").and_then(|v| v.as_str()) else { continue };
+                        let Some(&site_id) = domain_to_id.get(dom) else { continue };
+                        let unit_name = u.get("unit_name").and_then(|v| v.as_str()).unwrap_or("app");
+                        let unit_kind = u.get("unit_kind").and_then(|v| v.as_str()).unwrap_or("app");
+                        let cpu_pct = u.get("cpu_pct").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let mem_bytes = u.get("mem_bytes").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let tasks = u.get("tasks").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let _ = sqlx::query(
+                            "INSERT INTO site_resource_metrics \
+                             (site_id, server_id, unit_name, unit_kind, cpu_pct, mem_bytes, tasks) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                        )
+                        .bind(site_id)
+                        .bind(member.id)
+                        .bind(unit_name)
+                        .bind(unit_kind)
+                        .bind(cpu_pct)
+                        .bind(mem_bytes)
+                        .bind(tasks)
+                        .execute(pool)
+                        .await;
                     }
                 }
             }

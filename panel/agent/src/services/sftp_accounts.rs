@@ -24,6 +24,15 @@ use sha_crypt::{PasswordHasher, ShaCrypt};
 /// created once, by name (no fixed gid needed; useradd/sshd both accept names).
 pub const SFTP_GROUP: &str = "sftp_sites";
 
+/// Optional secondary group for SFTP sites whose owner opted into restricted
+/// SSH shell access (no TCP/X11/agent forwarding; key-authenticated via
+/// `SFTP_KEYS_DIR`).
+pub const SSH_SHELL_GROUP: &str = "dockpanel_ssh_sites";
+
+/// Root-owned directory holding per-SFTP-user `authorized_keys` files outside
+/// the writable webroot so site code cannot tamper with SSH keys.
+pub const SFTP_KEYS_DIR: &str = "/etc/dockpanel/sftp-keys";
+
 const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/99-dockpanel-sftp.conf";
 
 /// Where the panel records which domain owns an allocated uid — read by
@@ -768,6 +777,7 @@ async fn teardown(domain: &str, uid: i32, gid: i32, last_sftp_site: bool, revert
         .map_err(|e| format!("groupdel {groupname} failed to run: {e}"))?;
     account_removal_verdict("groupdel", &groupname, &out)?;
     let _ = std::fs::remove_file(owner_marker_path(uid));
+    let _ = std::fs::remove_file(format!("{SFTP_KEYS_DIR}/{username}"));
     fpm_pools::remove_state_dirs(&username).await;
 
     if last_sftp_site {
@@ -819,29 +829,163 @@ pub async fn set_password(uid: i32, plaintext: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Write the sshd `Match Group` drop-in if it is not already present, then
-/// validate and reload — never the bare `restart_sshd`/no-validation path
-/// `services::security`'s existing SSH-hardening functions use today, since
-/// that path has no `sshd -t` gate anywhere and a malformed Match block would
-/// otherwise lock out SSH access on reload with no warning.
-async fn ensure_sshd_dropin() -> Result<(), String> {
-    if std::path::Path::new(SSHD_DROPIN).exists() {
-        return Ok(());
+/// Validate an OpenSSH public key line for per-account SFTP/SSH access.
+/// Rejects newlines, control characters, and embedded key options.
+pub fn sanitize_ssh_public_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("SSH public key is empty or too long".into());
     }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("SSH public key contains control characters".into());
+    }
+    let mut parts = trimmed.split_whitespace();
+    let key_type = parts.next().unwrap_or("");
+    let key_blob = parts.next().unwrap_or("");
+    const ALLOWED_TYPES: &[&str] = &[
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    ];
+    if !ALLOWED_TYPES.contains(&key_type) {
+        return Err(format!("Unsupported SSH key type: {key_type}"));
+    }
+    if key_blob.len() < 32
+        || !key_blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("Invalid base64 key material in SSH public key".into());
+    }
+    let comment = parts.next().unwrap_or("");
+    if comment.is_empty() {
+        Ok(format!("{key_type} {key_blob}"))
+    } else {
+        Ok(format!("{key_type} {key_blob} {comment}"))
+    }
+}
+
+/// Sync an account's authorized SSH public keys onto an SFTP site's root-owned
+/// `authorized_keys` file under `/etc/dockpanel/sftp-keys/sftp{uid}`.
+pub async fn sync_authorized_keys(uid: i32, keys: &[String]) -> Result<usize, String> {
+    let username = sftp_username(uid);
+    let mut clean_lines = Vec::with_capacity(keys.len());
+    for k in keys {
+        let clean = sanitize_ssh_public_key(k)?;
+        clean_lines.push(format!(
+            "no-port-forwarding,no-X11-forwarding,no-agent-forwarding {clean}"
+        ));
+    }
+    std::fs::create_dir_all(SFTP_KEYS_DIR)
+        .map_err(|e| format!("Failed to create {SFTP_KEYS_DIR}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(SFTP_KEYS_DIR, std::fs::Permissions::from_mode(0o755));
+    }
+    let target = format!("{SFTP_KEYS_DIR}/{username}");
+    let body = if clean_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", clean_lines.join("\n"))
+    };
+    std::fs::write(&target, body).map_err(|e| format!("Failed to write {target}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644));
+    }
+    ensure_sshd_dropin().await?;
+    Ok(clean_lines.len())
+}
+
+/// Toggle restricted SSH shell access for an SFTP-enabled site.
+/// When enabled, moves the user from `sftp_sites` (SFTP-only chroot) to
+/// `dockpanel_ssh_sites` (no port/X11/agent forwarding, restricted shell).
+/// When disabled, restores `sftp_sites` + `/usr/sbin/nologin`.
+pub async fn set_shell_access(domain: &str, uid: i32, enabled: bool) -> Result<(), String> {
+    if !crate::services::ownership::sftp_user(uid, domain).may_delete() {
+        return Err(format!("uid {uid} does not belong to {domain}"));
+    }
+    let username = sftp_username(uid);
+    if enabled {
+        let _ = safe_command_unsandboxed("groupadd", &[])
+            .args([SSH_SHELL_GROUP])
+            .output()
+            .await;
+        let shell = if std::path::Path::new("/bin/rbash").exists() {
+            "/bin/rbash"
+        } else {
+            "/bin/bash"
+        };
+        let out = safe_command_unsandboxed("usermod", &[])
+            .args(["-G", SSH_SHELL_GROUP, "-s", shell, &username])
+            .output()
+            .await
+            .map_err(|e| format!("usermod failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Failed to enable SSH shell for {username}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    } else {
+        let out = safe_command_unsandboxed("usermod", &[])
+            .args(["-G", SFTP_GROUP, "-s", "/usr/sbin/nologin", &username])
+            .output()
+            .await
+            .map_err(|e| format!("usermod failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Failed to disable SSH shell for {username}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    ensure_sshd_dropin().await?;
+    Ok(())
+}
+
+/// Write the sshd `Match Group` drop-in if it is not already present (or if it
+/// is an older drop-in without `AuthorizedKeysFile`), then validate and reload —
+/// never the bare `restart_sshd`/no-validation path `services::security`'s
+/// existing SSH-hardening functions use today, since that path has no `sshd -t`
+/// gate anywhere and a malformed Match block would otherwise lock out SSH access.
+async fn ensure_sshd_dropin() -> Result<(), String> {
     let block = format!(
-        "# Managed by DockPanel — per-site SFTP jails (GH #108). Do not edit by hand;\n\
-         # regenerated the next time a site's SFTP account is enabled/disabled.\n\
+        "# Managed by DockPanel — per-site SFTP/SSH jails (GH #108). Do not edit by hand;\n\
+         # regenerated the next time a site's SFTP/SSH account or keys are updated.\n\
          Match Group {SFTP_GROUP}\n\
          \tChrootDirectory %h\n\
+         \tAuthorizedKeysFile {SFTP_KEYS_DIR}/%u\n\
          \tForceCommand internal-sftp\n\
          \tAllowTcpForwarding no\n\
-         \tX11Forwarding no\n"
+         \tX11Forwarding no\n\
+         \tAllowAgentForwarding no\n\
+         \n\
+         Match Group {SSH_SHELL_GROUP}\n\
+         \tAuthorizedKeysFile {SFTP_KEYS_DIR}/%u\n\
+         \tAllowTcpForwarding no\n\
+         \tX11Forwarding no\n\
+         \tAllowAgentForwarding no\n\
+         \tPermitTunnel no\n"
     );
+    if std::fs::read_to_string(SSHD_DROPIN).ok().as_deref() == Some(block.as_str()) {
+        return Ok(());
+    }
+    let prev = std::fs::read_to_string(SSHD_DROPIN).ok();
     if let Err(e) = std::fs::write(SSHD_DROPIN, &block) {
         return Err(format!("Failed to write {SSHD_DROPIN}: {e}"));
     }
     if let Err(e) = reload_sshd_validated().await {
-        let _ = std::fs::remove_file(SSHD_DROPIN);
+        match prev {
+            Some(old) => { let _ = std::fs::write(SSHD_DROPIN, old); }
+            None => { let _ = std::fs::remove_file(SSHD_DROPIN); }
+        }
         return Err(e);
     }
     Ok(())

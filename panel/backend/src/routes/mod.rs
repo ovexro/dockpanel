@@ -1,3 +1,4 @@
+pub mod account_ssh_keys;
 pub mod activity;
 pub mod agent_checkin;
 pub mod alerts;
@@ -56,6 +57,7 @@ pub mod prometheus;
 pub mod webhook_gateway;
 pub mod telemetry;
 pub mod update;
+pub mod usage;
 pub mod whmcs;
 pub mod wordpress;
 pub mod ws_metrics;
@@ -1138,6 +1140,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/sftp/enable", post(sites::enable_sftp))
         .route("/api/sites/{id}/sftp/disable", post(sites::disable_sftp))
         .route("/api/sites/{id}/sftp/reset-password", post(sites::reset_sftp_password))
+        .route("/api/sites/{id}/sftp/sync-keys", post(account_ssh_keys::sync_site_keys))
+        .route("/api/sites/{id}/ssh-shell", post(account_ssh_keys::toggle_site_ssh_shell))
+        .route("/api/sites/{id}/resource-history", get(usage::site_resource_history))
         .route("/api/sites/{id}/waf", get(sites::waf_status).put(sites::toggle_waf))
         .route("/api/sites/{id}/waf/logs", get(sites::waf_logs))
         .route("/api/sites/{id}/optimize-images", post(sites::optimize_images))
@@ -1168,6 +1173,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/sites/{id}/files/upload", post(files::upload_file))
         .route("/api/sites/{id}/files/create", post(files::create_entry))
         .route("/api/sites/{id}/files/rename", post(files::rename_entry))
+        .route("/api/sites/{id}/files/chmod", post(files::chmod_entry))
+        .route("/api/sites/{id}/files/copy", post(files::copy_entry))
+        .route("/api/sites/{id}/files/compress", post(files::compress_entries))
+        .route("/api/sites/{id}/files/extract", post(files::extract_archive))
+        .route("/api/sites/{id}/files/bulk", post(files::bulk_action))
+        .route("/api/account/ssh-keys", get(account_ssh_keys::list_keys).post(account_ssh_keys::add_key))
+        .route("/api/account/ssh-keys/{id}", delete(account_ssh_keys::delete_key))
+        .route("/api/usage/account", get(usage::account_usage))
         // Backups
         .route("/api/sites/{id}/backups", get(backups::list).post(backups::create))
         .route("/api/sites/{id}/backups/{backup_id}/restore", post(backups::restore))

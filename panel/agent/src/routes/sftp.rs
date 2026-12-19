@@ -6,7 +6,7 @@
 use axum::{
     extract::Path,
     http::StatusCode,
-    routing::post,
+    routing::{post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -95,9 +95,51 @@ async fn set_password(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct SyncKeysRequest {
+    uid: i32,
+    keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ToggleShellRequest {
+    uid: i32,
+    enabled: bool,
+}
+
+/// PUT /sftp/sites/{domain}/keys — Sync the site owner's authorized SSH public keys.
+async fn sync_keys(
+    Path(domain): Path<String>,
+    Json(body): Json<SyncKeysRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
+    }
+    let count = sftp_accounts::sync_authorized_keys(body.uid, &body.keys)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "synced": count })))
+}
+
+/// POST /sftp/sites/{domain}/shell — Toggle restricted SSH shell access on an SFTP site.
+async fn toggle_shell(
+    Path(domain): Path<String>,
+    Json(body): Json<ToggleShellRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
+    }
+    sftp_accounts::set_shell_access(&domain, body.uid, body.enabled)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "ssh_shell_enabled": body.enabled })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/sftp/sites/{domain}/enable", post(enable))
         .route("/sftp/sites/{domain}/disable", post(disable))
         .route("/sftp/sites/{domain}/password", post(set_password))
+        .route("/sftp/sites/{domain}/keys", put(sync_keys))
+        .route("/sftp/sites/{domain}/shell", post(toggle_shell))
 }
