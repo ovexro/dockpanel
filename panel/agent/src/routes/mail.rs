@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -77,8 +77,25 @@ struct MailboxBackupRequest {
     email: String,
 }
 
+#[derive(Deserialize)]
+struct MailLogsQuery {
+    domains: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WebmailSsoRequest {
+    email: String,
+}
+
 const VMAIL_DIR: &str = "/var/vmail";
 const ROUNDCUBE_CONTAINER_DB_DIR: &str = "/var/roundcube/db";
+const ROUNDCUBE_CONTAINER_CONFIG_DIR: &str = "/var/roundcube/config";
+const ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR: &str = "/var/roundcube/sso-tokens";
+const ROUNDCUBE_CONTAINER_SSO_PLUGIN_DIR: &str = "/var/www/html/plugins/dockpanel_sso";
+const DOVECOT_MASTER_USER: &str = "dockpanel_sso";
+const DOVECOT_MASTER_USERS_FILE: &str = "/etc/dovecot/master-users";
+const DOVECOT_MASTER_KEY_FILE: &str = "/etc/dockpanel/mail/dovecot-master.key";
+const DOVECOT_MASTER_CONF: &str = "/etc/dovecot/conf.d/99-dockpanel-master.conf";
 const POSTFIX_VIRTUAL_DOMAINS: &str = "/etc/postfix/virtual_domains";
 const POSTFIX_VIRTUAL_MAILBOX: &str = "/etc/postfix/virtual_mailbox_maps";
 const POSTFIX_VIRTUAL_ALIAS: &str = "/etc/postfix/virtual_alias_maps";
@@ -136,6 +153,7 @@ pub fn router() -> Router<AppState> {
         .route("/mail/webmail/install", post(webmail_install))
         .route("/mail/webmail/status", get(webmail_status))
         .route("/mail/webmail/remove", post(webmail_remove))
+        .route("/mail/webmail/sso", post(webmail_sso))
         // SMTP Relay
         .route("/mail/relay/configure", post(relay_configure))
         .route("/mail/relay/status", get(relay_status))
@@ -1811,12 +1829,20 @@ async fn webmail_install(Json(body): Json<serde_json::Value>) -> Result<Json<ser
     let automatic = panel_tls_paths().and(panel_host.clone());
     let saved = saved_webmail_mail_host();
     let mail_host = webmail_mail_host(requested, saved.as_deref(), automatic.as_deref(), domain);
+    let (sso_plugin_dir, sso_config_dir, sso_tokens_dir) = ensure_roundcube_sso_assets().await?;
+    if let Err(e) = ensure_dovecot_master_user().await {
+        tracing::warn!("Could not configure Dovecot master user during webmail install: {:?}", e.1);
+    }
+
     let mut args: Vec<String> = vec![
         "run".into(), "-d".into(),
         "--name".into(), "dockpanel-roundcube".into(),
         "--restart".into(), "unless-stopped".into(),
         "-p".into(), format!("127.0.0.1:{port}:80"),
         "-v".into(), crate::services::host_env::format_docker_bind(&webmail_db, ROUNDCUBE_CONTAINER_DB_DIR),
+        "-v".into(), crate::services::host_env::format_docker_bind(&sso_plugin_dir, &format!("{ROUNDCUBE_CONTAINER_SSO_PLUGIN_DIR}:ro")),
+        "-v".into(), crate::services::host_env::format_docker_bind(&sso_config_dir, &format!("{ROUNDCUBE_CONTAINER_CONFIG_DIR}:ro")),
+        "-v".into(), crate::services::host_env::format_docker_bind(&sso_tokens_dir, ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR),
         "-e".into(), format!("ROUNDCUBEMAIL_DEFAULT_HOST=ssl://{mail_host}"),
         "-e".into(), "ROUNDCUBEMAIL_DEFAULT_PORT=993".into(),
         "-e".into(), format!("ROUNDCUBEMAIL_SMTP_SERVER=tls://{mail_host}"),
@@ -1953,9 +1979,257 @@ fn parse_webmail_inspect(info: &bollard::models::ContainerInspectResponse) -> (b
     (true, running, port)
 }
 
+/// Whether a Roundcube container inspect response includes the DockPanel SSO token mount.
+fn container_has_sso_mount(info: &bollard::models::ContainerInspectResponse) -> bool {
+    if let Some(mounts) = info.mounts.as_ref() {
+        if mounts.iter().any(|m| m.destination.as_deref() == Some(ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR)) {
+            return true;
+        }
+    }
+    if let Some(binds) = info.host_config.as_ref().and_then(|hc| hc.binds.as_ref()) {
+        if binds.iter().any(|b| b.contains(ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute a Dovecot `{SSHA256}` password hash (`base64(SHA256(secret || salt) || salt)`).
+fn dovecot_ssha256_hash(secret: &str, salt: &[u8; 8]) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    hasher.update(salt);
+    let digest = hasher.finalize();
+    let mut combined = Vec::with_capacity(digest.len() + salt.len());
+    combined.extend_from_slice(&digest);
+    combined.extend_from_slice(salt);
+    format!("{{SSHA256}}{}", base64::engine::general_purpose::STANDARD.encode(combined))
+}
+
+/// Ensure Dovecot has a master user (`dockpanel_sso`) configured for passwordless
+/// panel-brokered Webmail SSO, and return the local master secret.
+async fn ensure_dovecot_master_user() -> Result<String, ApiErr> {
+    if let Some(parent) = Path::new(DOVECOT_MASTER_KEY_FILE).parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let secret = match tokio::fs::read_to_string(DOVECOT_MASTER_KEY_FILE).await {
+        Ok(s) if s.trim().len() >= 32 => s.trim().to_string(),
+        _ => {
+            let mut bytes = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
+            let generated = hex::encode(bytes);
+            write_secret_file_atomic(DOVECOT_MASTER_KEY_FILE, &format!("{generated}\n")).await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Dovecot master key: {e}")))?;
+            generated
+        }
+    };
+
+    let mut needs_reload = false;
+    if !Path::new(DOVECOT_MASTER_USERS_FILE).exists() {
+        let mut salt = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+        let hash = dovecot_ssha256_hash(&secret, &salt);
+        let line = format!("{DOVECOT_MASTER_USER}:{hash}\n");
+        write_secret_file_atomic(DOVECOT_MASTER_USERS_FILE, &line).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Dovecot master-users: {e}")))?;
+        let _ = safe_command("chgrp").args(["dovecot", DOVECOT_MASTER_USERS_FILE]).output().await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(DOVECOT_MASTER_USERS_FILE, std::fs::Permissions::from_mode(0o640)).await;
+        }
+        needs_reload = true;
+    }
+
+    let v24 = dovecot_needs_v24_syntax().await;
+    let desired_conf = if v24 {
+        format!(
+            "# DockPanel Webmail SSO master user\n\
+             auth_master_user_separator = *\n\
+             passdb passwd-file {{\n\
+               passwd_file_path = {DOVECOT_MASTER_USERS_FILE}\n\
+               master = yes\n\
+               result_success = continue\n\
+             }}\n"
+        )
+    } else {
+        format!(
+            "# DockPanel Webmail SSO master user\n\
+             auth_master_user_separator = *\n\
+             passdb {{\n\
+               driver = passwd-file\n\
+               args = {DOVECOT_MASTER_USERS_FILE}\n\
+               master = yes\n\
+               pass = yes\n\
+             }}\n"
+        )
+    };
+
+    let existing_conf = tokio::fs::read_to_string(DOVECOT_MASTER_CONF).await.unwrap_or_default();
+    if existing_conf != desired_conf {
+        write_file_atomic(DOVECOT_MASTER_CONF, &desired_conf).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Dovecot master config: {e}")))?;
+        needs_reload = true;
+    }
+
+    if needs_reload {
+        restore_mail_selinux_labels().await;
+        let _ = safe_command("systemctl").args(["reload", "dovecot"]).output().await;
+    }
+
+    Ok(secret)
+}
+
+/// Write the Roundcube `dockpanel_sso` plugin, config drop-in, and token dir.
+/// Returns `(plugin_dir, config_dir, tokens_dir)` host paths.
+async fn ensure_roundcube_sso_assets() -> Result<(String, String, String), ApiErr> {
+    let base = format!("{}/roundcube", crate::services::docker_apps::APP_DATA_DIR);
+    let plugin_dir = format!("{base}/plugins/dockpanel_sso");
+    let config_dir = format!("{base}/config");
+    let tokens_dir = format!("{base}/sso-tokens");
+
+    for dir in [&plugin_dir, &config_dir, &tokens_dir] {
+        tokio::fs::create_dir_all(dir).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to create {dir}: {e}")))?;
+    }
+
+    let plugin_php = format!(
+        r#"<?php
+/**
+ * DockPanel one-click single-use Webmail SSO plugin.
+ * Consumes a 60-second single-use token written by the DockPanel agent and
+ * authenticates via Dovecot master-user separation without altering the user's
+ * Roundcube identity or storing plaintext mailbox passwords.
+ */
+class dockpanel_sso extends rcube_plugin
+{{
+    public $task = '.*';
+    private $sso_data = null;
+
+    public function init()
+    {{
+        $this->add_hook('startup', [$this, 'startup']);
+        $this->add_hook('authenticate', [$this, 'authenticate']);
+        $this->add_hook('login_after', [$this, 'login_after']);
+        $this->add_hook('storage_connect', [$this, 'storage_connect']);
+        $this->add_hook('smtp_connect', [$this, 'smtp_connect']);
+    }}
+
+    private function read_token()
+    {{
+        if ($this->sso_data !== null) {{
+            return $this->sso_data;
+        }}
+        $token = $_GET['_dockpanel_sso'] ?? '';
+        if (!is_string($token) || strlen($token) !== 64 || !ctype_xdigit($token)) {{
+            return null;
+        }}
+        $path = '{tokens_dir}/' . $token . '.json';
+        if (!is_file($path)) {{
+            return null;
+        }}
+        $raw = @file_get_contents($path);
+        @unlink($path);
+        if ($raw === false) {{
+            return null;
+        }}
+        $data = json_decode($raw, true);
+        if (!is_array($data) || empty($data['email']) || empty($data['pass']) || empty($data['expires_at'])) {{
+            return null;
+        }}
+        if (time() > (int)$data['expires_at']) {{
+            return null;
+        }}
+        $this->sso_data = $data;
+        return $this->sso_data;
+    }}
+
+    public function startup($args)
+    {{
+        $token = $_GET['_dockpanel_sso'] ?? '';
+        if (is_string($token) && strlen($token) === 64 && ctype_xdigit($token)) {{
+            $rcmail = rcmail::get_instance();
+            if (!empty($_SESSION['user_id'])) {{
+                $rcmail->kill_session();
+            }}
+            $args['task'] = 'login';
+            $args['action'] = 'login';
+        }}
+        return $args;
+    }}
+
+    public function authenticate($args)
+    {{
+        $data = $this->read_token();
+        if ($data !== null) {{
+            $args['user'] = $data['email'];
+            $args['pass'] = $data['pass'];
+            $args['cookiecheck'] = false;
+            $args['valid'] = true;
+            $_SESSION['dockpanel_sso_master'] = true;
+        }}
+        return $args;
+    }}
+
+    public function login_after($args)
+    {{
+        if (!empty($_SESSION['dockpanel_sso_master'])) {{
+            $args['_task'] = 'mail';
+            unset($args['_dockpanel_sso']);
+        }}
+        return $args;
+    }}
+
+    public function storage_connect($args)
+    {{
+        if (!empty($_SESSION['dockpanel_sso_master']) && !empty($args['user']) && strpos($args['user'], '*{master}') === false) {{
+            $args['user'] = $args['user'] . '*{master}';
+        }}
+        return $args;
+    }}
+
+    public function smtp_connect($args)
+    {{
+        if (!empty($_SESSION['dockpanel_sso_master'])) {{
+            $rcmail = rcmail::get_instance();
+            $email = $rcmail->get_user_name();
+            if (!empty($email) && strpos($email, '*{master}') === false) {{
+                $args['smtp_user'] = $email . '*{master}';
+            }}
+        }}
+        return $args;
+    }}
+}}
+"#,
+        tokens_dir = ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR,
+        master = DOVECOT_MASTER_USER,
+    );
+
+    let config_php = "<?php\n$config['plugins'] = array_values(array_unique(array_merge($config['plugins'] ?? [], ['dockpanel_sso'])));\n";
+
+    write_file_atomic(&format!("{plugin_dir}/dockpanel_sso.php"), &plugin_php).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Roundcube SSO plugin: {e}")))?;
+    write_file_atomic(&format!("{config_dir}/dockpanel_sso.inc.php"), config_php).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write Roundcube SSO config: {e}")))?;
+
+    let _ = safe_command("chown").args(["-R", "33:33", &tokens_dir]).output().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tokens_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    for dir in [&plugin_dir, &config_dir, &tokens_dir] {
+        crate::services::host_env::selinux_label_path(dir, "container_file_t").await;
+    }
+
+    Ok((plugin_dir, config_dir, tokens_dir))
+}
+
 /// GET /mail/webmail/status — Check if Roundcube is running.
 async fn webmail_status(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let (installed, running, port) = match tokio::time::timeout(
+    let (installed, running, port, sso_ready) = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         state
             .docker
@@ -1963,19 +2237,107 @@ async fn webmail_status(State(state): State<AppState>) -> Json<serde_json::Value
     )
     .await
     {
-        Ok(Ok(info)) => parse_webmail_inspect(&info),
-        _ => (false, false, 0),
+        Ok(Ok(info)) => {
+            let (inst, run, p) = parse_webmail_inspect(&info);
+            (inst, run, p, container_has_sso_mount(&info))
+        }
+        _ => (false, false, 0, false),
     };
 
     Json(serde_json::json!({
         "installed": installed,
         "running": running,
         "port": port,
+        "sso_ready": sso_ready,
         // What an install would use with no name given; null leaves the caller
         // to offer the mail domain.
         "mail_host": saved_webmail_mail_host()
             .or_else(|| panel_tls_paths().and(panel_server_name())),
     }))
+}
+
+/// POST /mail/webmail/sso — Mint a 60-second single-use Roundcube SSO token for a mailbox.
+async fn webmail_sso(
+    State(state): State<AppState>,
+    Json(body): Json<WebmailSsoRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let email = body.email.trim().to_ascii_lowercase();
+    if email.is_empty()
+        || email.matches('@').count() != 1
+        || email.contains('/')
+        || email.contains('\\')
+        || email.contains("..")
+        || email.contains('*')
+        || email.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid mailbox address"));
+    }
+
+    let inspect = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.docker.inspect_container("dockpanel-roundcube", None),
+    )
+    .await
+    .map_err(|_| err(StatusCode::GATEWAY_TIMEOUT, "Timed out inspecting Roundcube"))?
+    .map_err(|_| err(StatusCode::CONFLICT, "Webmail (Roundcube) is not installed on this server"))?;
+
+    let (_, running, _) = parse_webmail_inspect(&inspect);
+    if !running {
+        return Err(err(StatusCode::CONFLICT, "Webmail (Roundcube) is not running"));
+    }
+    if !container_has_sso_mount(&inspect) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Webmail container predates one-click SSO. Reinstall Roundcube from the Webmail card to enable SSO (existing contacts and settings are preserved).",
+        ));
+    }
+
+    let master_secret = ensure_dovecot_master_user().await?;
+    let (_, _, tokens_dir) = ensure_roundcube_sso_assets().await?;
+
+    // Opportunistically prune expired token files.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Ok(mut rd) = tokio::fs::read_dir(&tokens_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let Ok(meta) = entry.metadata().await {
+                let age = meta.modified().ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| now.saturating_sub(d.as_secs()))
+                    .unwrap_or(999);
+                if age > 120 {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+            }
+        }
+    }
+
+    let mut token_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut token_bytes);
+    let token = hex::encode(token_bytes);
+    let expires_in = 60u64;
+    let payload = serde_json::json!({
+        "email": email,
+        "pass": master_secret,
+        "expires_at": now + expires_in,
+    });
+    let token_path = format!("{tokens_dir}/{token}.json");
+    write_secret_file_atomic(&token_path, &payload.to_string()).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write SSO token: {e}")))?;
+    let _ = safe_command("chown").args(["33:33", &token_path]).output().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "url": format!("/webmail/?_dockpanel_sso={token}"),
+        "expires_in": expires_in,
+    })))
 }
 
 /// POST /mail/webmail/remove — Remove Roundcube container + panel-vhost fragment.
@@ -2093,8 +2455,49 @@ async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 
 // ── Mail Logs ───────────────────────────────────────────────────────────
 
+/// Parse a comma-separated domain allow-list query parameter into a lowercase set.
+fn parse_domain_filter(raw: Option<&str>) -> Option<std::collections::HashSet<String>> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let set: std::collections::HashSet<String> = raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && super::is_valid_domain(s))
+        .collect();
+    if set.is_empty() { None } else { Some(set) }
+}
+
+/// Check whether a mail log line references an email address whose exact domain
+/// is in `domains` (e.g. `from=<a@example.com>`, `to=<b@example.com>`, `lmtp(a@example.com)`).
+/// Exact domain boundary matching prevents `example.com` from matching `evil-example.com`
+/// or `example.com.attacker.tld`.
+fn log_line_matches_domains(line: &str, domains: &std::collections::HashSet<String>) -> bool {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'@' {
+            continue;
+        }
+        // Extract the hostname immediately after '@'.
+        let rest = &line[idx + 1..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            continue;
+        }
+        let candidate = rest[..end].trim_end_matches('.').to_ascii_lowercase();
+        if domains.contains(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
 /// GET /mail/logs — Parse the mail log for recent activity and stats.
-async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
+/// Optional `?domains=a.com,b.com` scopes stats and recent entries to those domains.
+async fn mail_logs(Query(query): Query<MailLogsQuery>) -> Result<Json<serde_json::Value>, ApiErr> {
     // `mail.log`, `maillog` on the RHEL family, or the journal when no syslog
     // daemon writes either. A log that cannot be read is an error: zeros would
     // tell an operator looking for lost mail that none was handled.
@@ -2104,6 +2507,8 @@ async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
 
+    let domain_filter = parse_domain_filter(query.domains.as_deref());
+
     let mut sent = 0u32;
     let mut received = 0u32;
     let mut bounced = 0u32;
@@ -2111,6 +2516,11 @@ async fn mail_logs() -> Result<Json<serde_json::Value>, ApiErr> {
     let mut recent: Vec<serde_json::Value> = Vec::new();
 
     for line in content.lines().rev() {
+        if let Some(ref domains) = domain_filter {
+            if !log_line_matches_domains(line, domains) {
+                continue;
+            }
+        }
         if line.contains("status=sent") { sent += 1; }
         if line.contains("status=bounced") { bounced += 1; }
         if line.contains("NOQUEUE: reject") || line.contains("status=rejected") { rejected += 1; }
@@ -3258,5 +3668,69 @@ mod webmail_status_tests {
     fn container_without_ports_reports_zero_port() {
         let info = ContainerInspectResponse::default();
         assert_eq!(parse_webmail_inspect(&info), (true, false, 0));
+    }
+
+    #[test]
+    fn container_sso_mount_detection_checks_mounts_and_binds() {
+        use super::{container_has_sso_mount, ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR};
+        use bollard::models::MountPoint;
+
+        assert!(!container_has_sso_mount(&ContainerInspectResponse::default()));
+
+        let with_mount = ContainerInspectResponse {
+            mounts: Some(vec![MountPoint {
+                destination: Some(ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR.to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert!(container_has_sso_mount(&with_mount));
+
+        let with_bind = ContainerInspectResponse {
+            host_config: Some(HostConfig {
+                binds: Some(vec![format!("/srv/sso:{ROUNDCUBE_CONTAINER_SSO_TOKENS_DIR}")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(container_has_sso_mount(&with_bind));
+    }
+
+    #[test]
+    fn dovecot_ssha256_hash_matches_prefix_and_is_deterministic_for_salt() {
+        use super::dovecot_ssha256_hash;
+        let salt = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let h1 = dovecot_ssha256_hash("secret-master-key", &salt);
+        let h2 = dovecot_ssha256_hash("secret-master-key", &salt);
+        let h3 = dovecot_ssha256_hash("other-key", &salt);
+        assert!(h1.starts_with("{SSHA256}"));
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn mail_log_domain_filter_enforces_exact_domain_boundaries() {
+        use super::{log_line_matches_domains, parse_domain_filter};
+        let filter = parse_domain_filter(Some("Example.COM, sub.test.org")).unwrap();
+        assert!(log_line_matches_domains(
+            "Dec 19 02:00:00 host postfix/smtp[12]: to=<alice@example.com>, status=sent",
+            &filter,
+        ));
+        assert!(log_line_matches_domains(
+            "Dec 19 02:00:00 host dovecot: lmtp(bob@SUB.TEST.ORG): delivered to maildir",
+            &filter,
+        ));
+        assert!(!log_line_matches_domains(
+            "Dec 19 02:00:00 host postfix/smtp[12]: to=<alice@evil-example.com>, status=sent",
+            &filter,
+        ));
+        assert!(!log_line_matches_domains(
+            "Dec 19 02:00:00 host postfix/smtp[12]: to=<alice@example.com.attacker.net>, status=sent",
+            &filter,
+        ));
+        assert!(!log_line_matches_domains(
+            "Dec 19 02:00:00 host postfix/smtp[12]: to=<alice@other.com>, status=sent",
+            &filter,
+        ));
     }
 }

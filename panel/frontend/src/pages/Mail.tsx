@@ -35,6 +35,8 @@ interface MailDomain {
   dkim_public_key: string | null;
   catch_all: string | null;
   enabled: boolean;
+  user_id?: string | null;
+  owner_email?: string | null;
   created_at: string;
 }
 
@@ -154,6 +156,7 @@ export default function Mail() {
    * mailboxes, aliases and DNS records under them.
    */
   const isAdmin = user?.role === "admin";
+  const canManageDomains = isAdmin || user?.role === "user" || user?.role === "reseller";
   const [domains, setDomains] = useState<MailDomain[]>([]);
   const [selectedDomain, setSelectedDomain] = useState<MailDomain | null>(null);
   const [tab, setTab] = useState<"accounts" | "aliases" | "dns" | "queue" | "logs">("accounts");
@@ -167,7 +170,18 @@ export default function Mail() {
   // Forms
   const [showAddDomain, setShowAddDomain] = useState(false);
   const [newDomain, setNewDomain] = useState("");
+  const [newDomainOwner, setNewDomainOwner] = useState("");
   const [savingDomain, setSavingDomain] = useState(false);
+
+  // Domain settings (catch-all, enabled, transfer) & Webmail SSO
+  const [editingCatchAll, setEditingCatchAll] = useState(false);
+  const [catchAllInput, setCatchAllInput] = useState("");
+  const [savingDomainSettings, setSavingDomainSettings] = useState(false);
+  const [showTransferModal, setShowTransferModal] = useState(false);
+  const [transferEmail, setTransferEmail] = useState("");
+  const [transferringDomain, setTransferringDomain] = useState(false);
+  const [launchingSso, setLaunchingSso] = useState<string | null>(null);
+  const [scopeLogsToDomain, setScopeLogsToDomain] = useState(true);
 
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [accEmail, setAccEmail] = useState("");
@@ -201,7 +215,7 @@ export default function Mail() {
 
   // Mail services
   const [rspamd, setRspamd] = useState<{ installed: boolean; running: boolean } | null>(null);
-  const [webmail, setWebmail] = useState<{ installed: boolean; running: boolean; port: number; mail_host?: string | null } | null>(null);
+  const [webmail, setWebmail] = useState<{ installed: boolean; running: boolean; port?: number; sso_ready?: boolean; mail_host?: string | null } | null>(null);
   // null until typed in, so an untouched field leaves the choice to the server.
   const [webmailHost, setWebmailHost] = useState<string | null>(null);
   const [relay, setRelay] = useState<{ configured: boolean; relayhost: string } | null>(null);
@@ -269,13 +283,23 @@ export default function Mail() {
     try {
       const data = await api.get<MailDomain[]>("/mail/domains");
       setDomains(data);
-      if (data.length > 0 && !selectedDomain) selectDomain(data[0]);
+      if (selectedDomain) {
+        const updated = data.find((d) => d.id === selectedDomain.id);
+        if (updated) setSelectedDomain(updated);
+        else if (data.length > 0) selectDomain(data[0]);
+        else setSelectedDomain(null);
+      } else if (data.length > 0) {
+        selectDomain(data[0]);
+      }
     } catch { /* no domains yet */ }
     finally { setLoading(false); }
   };
 
   const selectDomain = async (domain: MailDomain) => {
     setSelectedDomain(domain);
+    setEditingCatchAll(false);
+    setCatchAllInput(domain.catch_all || "");
+    setDnsCheck(null);
     loadDomainData(domain.id);
   };
 
@@ -285,16 +309,26 @@ export default function Mail() {
     api.get<{ records: DnsRecord[] }>(`/mail/domains/${domainId}/dns`).then(d => setDnsRecords(d.records || [])).catch(() => setDnsRecords([]));
   };
 
+  const domainQueryParam = () => {
+    if (!selectedDomain) return "";
+    if (!isAdmin || scopeLogsToDomain) {
+      return `?domain=${encodeURIComponent(selectedDomain.domain)}`;
+    }
+    return "";
+  };
+
   const loadQueue = async () => {
     try {
-      const data = await api.get<{ queue: QueueItem[] }>("/mail/queue");
+      const data = await api.get<{ queue: QueueItem[] }>(`/mail/queue${domainQueryParam()}`);
       setQueue(data.queue || []);
     } catch { setQueue([]); }
   };
 
   const loadMailLogs = async () => {
-    try { const data = await api.get<MailLogs>("/mail/logs"); setMailLogs(data); }
-    catch { setMailLogs(null); }
+    try {
+      const data = await api.get<MailLogs>(`/mail/logs${domainQueryParam()}`);
+      setMailLogs(data);
+    } catch { setMailLogs(null); }
   };
 
   const loadStorage = () => {
@@ -310,43 +344,35 @@ export default function Mail() {
     catch { setBackups([]); }
   };
 
-  // GET /api/mail/domains is the only call on this page that is not AdminUser.
-  // It answers 200 with [] for a caller who owns no matching site, so it is safe
-  // to fire unconditionally and it is what decides whether there is anything
-  // here at all.
-  useEffect(() => { loadDomains(); }, []);
+  useEffect(() => {
+    loadDomains();
+    loadStorage();
+    api.get<{ installed: boolean; running: boolean; port?: number; sso_ready?: boolean; mail_host?: string | null }>("/mail/webmail/status").then(setWebmail).catch(() => {});
+  }, []);
 
-  // The HOST-level console. Every call below is AdminUser in the backend, so for
-  // any other role this block is eight guaranteed 403s — and they would not even
-  // read as failures: each `.catch` swallows into an empty state, which is how a
-  // client would have been shown "Mail Server Not Installed" for a mail server
-  // that is running perfectly well. Not firing them is the fix; hiding the
-  // panels they populate is not enough.
+  // Host-level mail services console (admin only).
   useEffect(() => {
     if (!isAdmin) return;
     loadMailStatus();
-    loadStorage();
     api.get<{ installed: boolean; running: boolean }>("/mail/rspamd/status").then(setRspamd).catch(() => {});
-    api.get<{ installed: boolean; running: boolean; port: number; mail_host?: string | null }>("/mail/webmail/status").then(setWebmail).catch(() => {});
     api.get<{ configured: boolean; relayhost: string }>("/mail/relay/status").then(setRelay).catch(() => {});
     api.get<{ configured: boolean; rate: string }>("/mail/rate-limit/status").then(setRateLimit).catch(() => {});
     api.get<TlsStatus>("/mail/tls/status").then(setTls).catch(() => {});
     loadBackups();
   }, [isAdmin]);
 
-  // Both tabs are admin-only and are not offered below, so these are already
-  // unreachable for anyone else. The role test is here anyway: a tab strip is a
-  // render decision, and a render decision must never be the only thing standing
-  // between a caller and a request they cannot make.
-  useEffect(() => { if (isAdmin && tab === "queue") loadQueue(); }, [tab, isAdmin]);
-  useEffect(() => { if (isAdmin && tab === "logs") loadMailLogs(); }, [tab, isAdmin]);
+  useEffect(() => { if (tab === "queue") loadQueue(); }, [tab, selectedDomain?.id, scopeLogsToDomain, isAdmin]);
+  useEffect(() => { if (tab === "logs") loadMailLogs(); }, [tab, selectedDomain?.id, scopeLogsToDomain, isAdmin]);
 
   const handleAddDomain = async () => {
     setSavingDomain(true);
     setMessage({ text: "", type: "" });
     try {
-      const domain = await api.post<MailDomain>("/mail/domains", { domain: newDomain });
+      const payload: Record<string, unknown> = { domain: newDomain };
+      if (isAdmin && newDomainOwner.trim()) payload.owner_email = newDomainOwner.trim();
+      const domain = await api.post<MailDomain>("/mail/domains", payload);
       setNewDomain("");
+      setNewDomainOwner("");
       setShowAddDomain(false);
       await loadDomains();
       selectDomain(domain);
@@ -354,6 +380,74 @@ export default function Mail() {
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" });
     } finally { setSavingDomain(false); }
+  };
+
+  const handleToggleDomainEnabled = async () => {
+    if (!selectedDomain) return;
+    setSavingDomainSettings(true);
+    try {
+      const next = !selectedDomain.enabled;
+      await api.put(`/mail/domains/${selectedDomain.id}`, { enabled: next });
+      const updated = { ...selectedDomain, enabled: next };
+      setSelectedDomain(updated);
+      setDomains((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setMessage({ text: next ? "Mail domain enabled" : "Mail domain disabled", type: "success" });
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Failed to update domain", type: "error" });
+    } finally {
+      setSavingDomainSettings(false);
+    }
+  };
+
+  const handleSaveCatchAll = async () => {
+    if (!selectedDomain) return;
+    setSavingDomainSettings(true);
+    try {
+      const val = catchAllInput.trim();
+      await api.put(`/mail/domains/${selectedDomain.id}`, { catch_all: val });
+      const updated = { ...selectedDomain, catch_all: val || null };
+      setSelectedDomain(updated);
+      setDomains((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setEditingCatchAll(false);
+      setMessage({ text: val ? `Catch-all set to ${val}` : "Catch-all cleared", type: "success" });
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Failed to update catch-all", type: "error" });
+    } finally {
+      setSavingDomainSettings(false);
+    }
+  };
+
+  const handleTransferDomain = async () => {
+    if (!selectedDomain || !transferEmail.trim()) return;
+    setTransferringDomain(true);
+    try {
+      const res = await api.post<{ user_id: string; owner_email: string }>(`/mail/domains/${selectedDomain.id}/transfer`, {
+        email: transferEmail.trim(),
+      });
+      const updated = { ...selectedDomain, user_id: res.user_id, owner_email: res.owner_email };
+      setSelectedDomain(updated);
+      setDomains((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setShowTransferModal(false);
+      setTransferEmail("");
+      setMessage({ text: `Transferred ${selectedDomain.domain} to ${res.owner_email}`, type: "success" });
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Transfer failed", type: "error" });
+    } finally {
+      setTransferringDomain(false);
+    }
+  };
+
+  const handleWebmailSso = async (acc: MailAccount) => {
+    if (!selectedDomain) return;
+    setLaunchingSso(acc.email);
+    try {
+      const res = await api.post<{ url: string }>(`/mail/domains/${selectedDomain.id}/accounts/${acc.id}/webmail-sso`, {});
+      window.open(res.url, "_blank", "noopener,noreferrer");
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Webmail SSO failed", type: "error" });
+    } finally {
+      setLaunchingSso(null);
+    }
   };
 
   const handleDeleteDomain = (domain: MailDomain) => {
@@ -522,19 +616,16 @@ export default function Mail() {
           <p className="page-header-subtitle">Manage email domains, mailboxes, and aliases</p>
         </div>
         <div className="flex items-center gap-2">
-          {/* Creating a mail domain is `create_domain`, which stays AdminUser.
-              Offering the button to someone the backend will refuse is the same
-              broken promise Sites.tsx names in its own empty state. */}
-          {!isAdmin ? null : showAddDomain ? (
+          {!canManageDomains ? null : showAddDomain ? (
             <button onClick={() => setShowAddDomain(false)} className="px-4 py-2 text-dark-300 border border-dark-600 rounded-lg text-sm font-medium hover:text-dark-100 hover:border-dark-400 transition-colors">
               Cancel
             </button>
           ) : (
             <button
               onClick={() => setShowAddDomain(true)}
-              disabled={!mailStatus?.installed}
-              title={!mailStatus?.installed ? "Install Mail Server in Settings → Services first" : ""}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${mailStatus?.installed ? "bg-rust-500 text-white hover:bg-rust-600" : "bg-dark-700 text-dark-400 cursor-not-allowed"}`}
+              disabled={isAdmin && mailStatus !== null && !mailStatus.installed}
+              title={isAdmin && mailStatus && !mailStatus.installed ? "Install Mail Server in Settings → Services first" : ""}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${(!isAdmin || !mailStatus || mailStatus.installed) ? "bg-rust-500 text-white hover:bg-rust-600" : "bg-dark-700 text-dark-400 cursor-not-allowed"}`}
             >
               Add Domain
             </button>
@@ -670,7 +761,9 @@ export default function Mail() {
                 <div className={`w-2.5 h-2.5 rounded-full ${webmail.running ? "bg-rust-500" : webmail.installed ? "bg-warn-500" : "bg-dark-500"}`} />
               </div>
               <p className="text-sm text-dark-100 mb-3">
-                {webmail.running ? `Running (:${webmail.port})` : webmail.installed ? "Stopped" : "Not installed"}
+                {webmail.running
+                  ? `Running (:${webmail.port ?? 8888})${webmail.sso_ready ? " · SSO ready" : ""}`
+                  : webmail.installed ? "Stopped" : "Not installed"}
               </p>
               {!webmail.installed ? (
                 <>
@@ -681,14 +774,22 @@ export default function Mail() {
                 <button onClick={async () => {
                   const domain = selectedDomain?.domain || "localhost";
                   const body = { domain, port: 8888, ...(webmailHost !== null && { mail_host: webmailHost.trim() }) };
-                  try { const r = await api.post<{ port: number }>("/mail/webmail/install", body); setWebmail({ ...webmail, installed: true, running: true, port: r.port || 8888 }); setMessage({ text: "Roundcube deployed", type: "success" }); }
+                  try { const r = await api.post<{ port: number }>("/mail/webmail/install", body); setWebmail({ ...webmail, installed: true, running: true, sso_ready: true, port: r.port || 8888 }); setMessage({ text: "Roundcube deployed with Webmail SSO", type: "success" }); }
                   catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
                 }} className="w-full px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Install Roundcube</button>
                 </>
               ) : (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   {webmail.running && (
                     <a href="/webmail/" target="_blank" rel="noopener noreferrer" className="flex-1 px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600 transition-colors text-center">Open</a>
+                  )}
+                  {!webmail.sso_ready && (
+                    <button onClick={async () => {
+                      const domain = selectedDomain?.domain || "localhost";
+                      const body = { domain, port: webmail.port || 8888 };
+                      try { const r = await api.post<{ port: number }>("/mail/webmail/install", body); setWebmail({ ...webmail, installed: true, running: true, sso_ready: true, port: r.port || 8888 }); setMessage({ text: "Roundcube updated with one-click SSO", type: "success" }); }
+                      catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
+                    }} className="flex-1 px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Enable SSO</button>
                   )}
                   <button onClick={() => setPendingConfirm({ type: "remove_webmail", label: "Remove Roundcube webmail?" })}
                     className="flex-1 px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600 transition-colors">Remove</button>
@@ -868,10 +969,19 @@ export default function Mail() {
       {showAddDomain && (
         <div className="bg-dark-800 border border-dark-500 p-5 mb-6 space-y-4">
           <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Add Mail Domain</h3>
-          <div>
-            <label className="block text-xs font-medium text-dark-100 mb-1">Domain</label>
-            <input type="text" value={newDomain} onChange={(e) => setNewDomain(e.target.value)} placeholder="example.com" className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
-            <p className="text-[11px] text-dark-300 mt-1">Your domain name, e.g., example.com</p>
+          <div className={`grid grid-cols-1 ${isAdmin ? "sm:grid-cols-2" : ""} gap-4`}>
+            <div>
+              <label className="block text-xs font-medium text-dark-100 mb-1">Domain</label>
+              <input type="text" value={newDomain} onChange={(e) => setNewDomain(e.target.value)} placeholder="example.com" className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+              <p className="text-[11px] text-dark-300 mt-1">Your domain name, e.g., example.com</p>
+            </div>
+            {isAdmin && (
+              <div>
+                <label className="block text-xs font-medium text-dark-100 mb-1">Owner Account (optional)</label>
+                <input type="email" value={newDomainOwner} onChange={(e) => setNewDomainOwner(e.target.value)} placeholder="user@example.com" className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+                <p className="text-[11px] text-dark-300 mt-1">Leave blank to assign to matching site owner or yourself</p>
+              </div>
+            )}
           </div>
           <p className="text-xs text-dark-300">DKIM keys and DNS records (MX, SPF, DKIM, DMARC) will be created automatically.</p>
           <div className="flex justify-end">
@@ -891,7 +1001,7 @@ export default function Mail() {
       <div className="flex flex-col md:flex-row gap-6">
         {/* Domain Sidebar */}
         {domains.length > 0 && (
-          <div className="md:w-60 shrink-0">
+          <div className="md:w-64 shrink-0">
             <div className="bg-dark-800 border border-dark-500 overflow-hidden">
               <div className="px-4 py-3 border-b border-dark-600">
                 <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Domains</h3>
@@ -900,14 +1010,17 @@ export default function Mail() {
                 {domains.map((d) => (
                   <div key={d.id} className={`px-4 py-3 cursor-pointer hover:bg-dark-800 flex items-center justify-between transition-colors ${selectedDomain?.id === d.id ? "bg-dark-50/5 border-l-2 border-dark-50" : ""}`} onClick={() => selectDomain(d)}>
                     <div className="min-w-0">
-                      <span className="text-sm font-medium text-dark-50 truncate font-mono block">{d.domain}</span>
-                      <span className="text-[10px] text-dark-300">{d.dkim_public_key ? "DKIM ready" : "No DKIM"}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-medium text-dark-50 truncate font-mono">{d.domain}</span>
+                        {!d.enabled && <span className="px-1.5 py-0.5 text-[9px] bg-dark-600 text-dark-300 uppercase shrink-0">Off</span>}
+                      </div>
+                      <span className="text-[10px] text-dark-300 block truncate">
+                        {d.dkim_public_key ? "DKIM ready" : "No DKIM"}
+                        {isAdmin && d.owner_email ? ` · ${d.owner_email}` : ""}
+                      </span>
                     </div>
-                    {/* `delete_domain` is AdminUser. A site owner manages the
-                        mailboxes under a domain; the domain itself is the
-                        administrator's to grant and to take away. */}
-                    {isAdmin && (
-                    <button onClick={(e) => { e.stopPropagation(); handleDeleteDomain(d); }} className="text-dark-300 hover:text-danger-400 shrink-0 ml-2">
+                    {canManageDomains && (
+                    <button onClick={(e) => { e.stopPropagation(); handleDeleteDomain(d); }} className="text-dark-300 hover:text-danger-400 shrink-0 ml-2" title="Delete domain">
                       <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" /></svg>
                     </button>
                     )}
@@ -924,25 +1037,16 @@ export default function Mail() {
             !showAddDomain && (
               <div className="bg-dark-800 border border-dark-500 p-12 text-center">
                 <svg className="w-12 h-12 text-dark-300 mx-auto mb-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1}><path strokeLinecap="round" strokeLinejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75" /></svg>
-                {/* The empty state has to say something different to the roles
-                    that cannot act on it — the rule Sites.tsx states in its own
-                    empty state, and this is the same screen for the same people.
-                    "Add a mail domain to get started" is advice a non-admin
-                    cannot take: `create_domain` is AdminUser, and mail reaches
-                    them only when an administrator creates a domain matching a
-                    site they already own. Telling them to do it themselves is
-                    the broken promise; telling them who can is the answer. */}
                 {domains.length > 0 ? (
                   <p className="text-dark-300">Select a domain</p>
-                ) : isAdmin ? (
+                ) : canManageDomains ? (
                   <p className="text-dark-300">Add a mail domain to get started</p>
                 ) : (
                   <>
                     <p className="text-dark-200 font-medium">No mail domains yet</p>
                     <p className="text-dark-300 text-sm mt-2 max-w-md mx-auto">
-                      Mail follows your sites. When your administrator adds a mail domain
-                      matching one of your site names, it appears here and you can manage its
-                      mailboxes and aliases yourself.
+                      When your administrator assigns a mail domain to your account, it appears here
+                      and you can manage its mailboxes, aliases, catch-all, and delivery logs.
                     </p>
                   </>
                 )}
@@ -950,21 +1054,88 @@ export default function Mail() {
             )
           ) : (
             <div className="bg-dark-800 border border-dark-500">
-              {/* Domain header + tabs */}
-              <div className="px-5 py-4 border-b border-dark-600">
-                <h2 className="text-lg font-semibold text-dark-50 font-mono">{selectedDomain.domain}</h2>
-                <p className="text-xs text-dark-200">{accounts.length} mailbox{accounts.length !== 1 ? "es" : ""} · {aliases.length} alias{aliases.length !== 1 ? "es" : ""}</p>
+              {/* Domain header + settings + tabs */}
+              <div className="px-5 py-4 border-b border-dark-600 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-lg font-semibold text-dark-50 font-mono">{selectedDomain.domain}</h2>
+                      <span className={`px-2 py-0.5 text-[10px] uppercase font-mono rounded ${selectedDomain.enabled ? "bg-rust-500/15 text-rust-400" : "bg-dark-600 text-dark-300"}`}>
+                        {selectedDomain.enabled ? "Active" : "Disabled"}
+                      </span>
+                      {isAdmin && selectedDomain.owner_email && (
+                        <span className="px-2 py-0.5 text-[10px] bg-dark-700 text-dark-200 rounded font-mono">
+                          Owner: {selectedDomain.owner_email}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-dark-200 mt-0.5">
+                      {accounts.length} mailbox{accounts.length !== 1 ? "es" : ""} · {aliases.length} alias{aliases.length !== 1 ? "es" : ""}
+                      {selectedDomain.catch_all ? ` · Catch-all: ${selectedDomain.catch_all}` : ""}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      disabled={savingDomainSettings}
+                      onClick={() => { setCatchAllInput(selectedDomain.catch_all || ""); setEditingCatchAll(!editingCatchAll); }}
+                      className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600 disabled:opacity-50"
+                    >
+                      {selectedDomain.catch_all ? "Edit Catch-All" : "Set Catch-All"}
+                    </button>
+                    <button
+                      disabled={savingDomainSettings}
+                      onClick={handleToggleDomainEnabled}
+                      className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600 disabled:opacity-50"
+                    >
+                      {selectedDomain.enabled ? "Disable" : "Enable"}
+                    </button>
+                    {isAdmin && (
+                      <button
+                        onClick={() => { setTransferEmail(""); setShowTransferModal(true); }}
+                        className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600"
+                      >
+                        Transfer
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {editingCatchAll && (
+                  <div className="bg-dark-900 border border-dark-500 p-3 flex flex-wrap items-center gap-2">
+                    <input
+                      type="email"
+                      value={catchAllInput}
+                      onChange={(e) => setCatchAllInput(e.target.value)}
+                      placeholder={`catchall@${selectedDomain.domain} (leave blank to disable)`}
+                      className="flex-1 min-w-[220px] px-3 py-1.5 border border-dark-500 rounded-lg text-xs font-mono focus:ring-2 focus:ring-accent-500 outline-none"
+                    />
+                    <button
+                      disabled={savingDomainSettings}
+                      onClick={handleSaveCatchAll}
+                      className="px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 disabled:opacity-50"
+                    >
+                      Save
+                    </button>
+                    {selectedDomain.catch_all && (
+                      <button
+                        disabled={savingDomainSettings}
+                        onClick={() => { setCatchAllInput(""); api.put(`/mail/domains/${selectedDomain.id}`, { catch_all: "" }).then(() => { const u = { ...selectedDomain, catch_all: null }; setSelectedDomain(u); setDomains(prev => prev.map(d => d.id === u.id ? u : d)); setEditingCatchAll(false); setMessage({ text: "Catch-all cleared", type: "success" }); }).catch((e) => setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" })); }}
+                        className="px-3 py-1.5 bg-dark-700 text-danger-400 rounded text-xs font-medium hover:bg-dark-600 disabled:opacity-50"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setEditingCatchAll(false)}
+                      className="px-3 py-1.5 text-dark-300 border border-dark-600 rounded text-xs hover:text-dark-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="flex border-b border-dark-600 px-5">
-                {/* Queue and Logs are the machine's mail queue and the whole
-                    host's mail log — `get_queue` and `mail_logs`, both
-                    AdminUser. They are not a filtered view of this domain, so
-                    there is nothing to scope them down to. */}
-                {(isAdmin
-                  ? (["accounts", "aliases", "dns", "queue", "logs"] as const)
-                  : (["accounts", "aliases", "dns"] as const)
-                ).map((t) => (
-                  <button key={t} onClick={() => setTab(t)} className={`px-4 py-2.5 text-xs font-medium uppercase tracking-wider transition-colors ${tab === t ? "text-dark-50 border-b-2 border-dark-50" : "text-dark-300 hover:text-dark-100"}`}>
+              <div className="flex border-b border-dark-600 px-5 overflow-x-auto">
+                {(["accounts", "aliases", "dns", "queue", "logs"] as const).map((t) => (
+                  <button key={t} onClick={() => setTab(t)} className={`px-4 py-2.5 text-xs font-medium uppercase tracking-wider transition-colors whitespace-nowrap ${tab === t ? "text-dark-50 border-b-2 border-dark-50" : "text-dark-300 hover:text-dark-100"}`}>
                     {t === "dns" ? "DNS Records" : t === "queue" ? "Queue" : t === "logs" ? "Logs" : t.charAt(0).toUpperCase() + t.slice(1)}
                   </button>
                 ))}
@@ -1110,12 +1281,16 @@ export default function Mail() {
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0 ml-2">
-                              {/* `mailbox_backup` is AdminUser and writes to the
-                                  host's backup directory, so it sits in the
-                                  admin half even though the mailbox beside it
-                                  does not. Edit and Delete on the same row are
-                                  `update_account` / `delete_account`, both
-                                  AuthUser — they stay. */}
+                              {acc.enabled && webmail?.running && (
+                                <button
+                                  disabled={launchingSso === acc.email || webmail.sso_ready === false}
+                                  onClick={() => handleWebmailSso(acc)}
+                                  title={webmail.sso_ready === false ? "Reinstall Roundcube from the Webmail card to enable one-click SSO" : "Open Webmail (one-click SSO)"}
+                                  className="px-2 py-1 text-xs font-medium bg-dark-700 text-dark-100 hover:bg-dark-600 rounded disabled:opacity-40"
+                                >
+                                  {launchingSso === acc.email ? "Opening..." : "Webmail"}
+                                </button>
+                              )}
                               {isAdmin && (
                               <button disabled={backingUp === acc.email} onClick={async () => {
                                 setBackingUp(acc.email);
@@ -1297,12 +1472,6 @@ export default function Mail() {
                         Required DNS Records
                         <InfoTip id="mail.domain.records" />
                       </h3>
-                      {/* The RECORDS come from `domain_dns`, which is AuthUser —
-                          a site owner needs to see what to publish, and that is
-                          the whole point of the tab. VERIFYING them is
-                          `dns_check`, which is AdminUser, so the button goes and
-                          the records stay. */}
-                      {isAdmin && (
                       <button disabled={checkingDns} onClick={async () => {
                         if (!selectedDomain) return;
                         setCheckingDns(true);
@@ -1314,7 +1483,6 @@ export default function Mail() {
                       }} className="px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 disabled:opacity-50">
                         {checkingDns ? "Checking..." : "Verify DNS"}
                       </button>
-                      )}
                     </div>
 
                     {dnsCheck && (
@@ -1375,14 +1543,23 @@ export default function Mail() {
                 {/* Queue Tab */}
                 {tab === "queue" && (
                   <div>
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-xs text-dark-300 uppercase tracking-widest">Mail Queue</h3>
-                      <div className="flex gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                      <h3 className="text-xs text-dark-300 uppercase tracking-widest">
+                        Mail Queue{(!isAdmin || scopeLogsToDomain) ? ` · ${selectedDomain.domain}` : " · All Server"}
+                      </h3>
+                      <div className="flex items-center gap-2">
+                        {isAdmin && (
+                          <button onClick={() => setScopeLogsToDomain(!scopeLogsToDomain)} className="px-3 py-1.5 bg-dark-700 text-dark-200 rounded-lg text-xs font-medium hover:bg-dark-600">
+                            {scopeLogsToDomain ? "Show All Server" : `Filter: ${selectedDomain.domain}`}
+                          </button>
+                        )}
                         <button onClick={loadQueue} className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded-lg text-xs font-medium hover:bg-dark-600">Refresh</button>
-                        <button onClick={async () => {
-                          try { await api.post("/mail/queue/flush", {}); loadQueue(); setMessage({ text: "Queue flushed", type: "success" }); }
-                          catch (e) { setMessage({ text: e instanceof Error ? e.message : "Flush failed", type: "error" }); }
-                        }} className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600">Flush All</button>
+                        {isAdmin && (
+                          <button onClick={async () => {
+                            try { await api.post("/mail/queue/flush", {}); loadQueue(); setMessage({ text: "Queue flushed", type: "success" }); }
+                            catch (e) { setMessage({ text: e instanceof Error ? e.message : "Flush failed", type: "error" }); }
+                          }} className="px-3 py-1.5 bg-rust-500 text-white rounded-lg text-xs font-medium hover:bg-rust-600">Flush All</button>
+                        )}
                       </div>
                     </div>
                     {queue.length === 0 ? (
@@ -1414,8 +1591,18 @@ export default function Mail() {
                 {/* Logs Tab */}
                 {tab === "logs" && (
                   <div className="space-y-4">
-                    <div className="flex justify-end">
-                      <button onClick={loadMailLogs} className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600">Refresh</button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs text-dark-300 uppercase tracking-widest">
+                        Delivery Logs{(!isAdmin || scopeLogsToDomain) ? ` · ${selectedDomain.domain}` : " · All Server"}
+                      </h3>
+                      <div className="flex items-center gap-2">
+                        {isAdmin && (
+                          <button onClick={() => setScopeLogsToDomain(!scopeLogsToDomain)} className="px-3 py-1.5 bg-dark-700 text-dark-200 rounded text-xs font-medium hover:bg-dark-600">
+                            {scopeLogsToDomain ? "Show All Server" : `Filter: ${selectedDomain.domain}`}
+                          </button>
+                        )}
+                        <button onClick={loadMailLogs} className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600">Refresh</button>
+                      </div>
                     </div>
                     {!mailLogs && (
                       <div className="space-y-3 animate-pulse">
@@ -1474,6 +1661,40 @@ export default function Mail() {
         </div>
       </div>
       </div>
+
+      {/* Transfer Mail Domain Modal (Admin Only) */}
+      {showTransferModal && selectedDomain && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4 dp-modal-overlay" onClick={() => setShowTransferModal(false)}>
+          <div className="bg-dark-800 border border-dark-500 p-6 w-full max-w-md dp-modal space-y-4" onClick={(e) => e.stopPropagation()}>
+            <div>
+              <h3 className="text-sm font-medium text-dark-50">Transfer Mail Domain</h3>
+              <p className="text-xs text-dark-300 mt-1">
+                Assign <span className="font-mono text-dark-100">{selectedDomain.domain}</span> and all of its mailboxes and aliases to another active DockPanel account.
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs text-dark-200 mb-1">Target Account Email</label>
+              <input
+                type="email"
+                value={transferEmail}
+                onChange={(e) => setTransferEmail(e.target.value)}
+                placeholder="client@example.com"
+                className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setShowTransferModal(false)} className="px-4 py-1.5 text-dark-300 border border-dark-600 rounded-lg text-sm hover:text-dark-100">Cancel</button>
+              <button
+                disabled={transferringDomain || !transferEmail.trim()}
+                onClick={handleTransferDomain}
+                className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50"
+              >
+                {transferringDomain ? "Transferring..." : "Transfer"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
