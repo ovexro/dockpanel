@@ -1382,6 +1382,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/settings/smtp/test", post(settings::test_email))
         .route("/api/settings/test-webhook", post(settings::test_webhook))
         .route("/api/settings/health", get(settings::health))
+        .route("/api/settings/client-ip", get(settings::client_ip_info))
         .route(
             "/api/settings/credentials/reencrypt",
             post(settings::reencrypt_credentials),
