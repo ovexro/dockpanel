@@ -2585,12 +2585,27 @@ pub async fn remove(
     )
     .await;
 
-    // Delete from DB (CASCADE removes databases, backups, crons, etc.)
-    sqlx::query("DELETE FROM sites WHERE id = $1")
+    // Delete child database rows and the site atomically in one transaction so
+    // concurrent site/database deletes cannot double-decrement reseller quotas.
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal_error("remove sites begin tx", e))?;
+    let deleted_dbs = sqlx::query("DELETE FROM databases WHERE site_id = $1")
         .bind(id)
-        .execute(&state.db)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal_error("remove site databases", e))?
+        .rows_affected() as i32;
+    let site_del = sqlx::query("DELETE FROM sites WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| internal_error("remove sites", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("remove sites commit tx", e))?;
 
     // Take each database's dumps with it, now that the cascade has removed the
     // rows that would otherwise answer the "is this name still in use" question
@@ -2607,20 +2622,21 @@ pub async fn remove(
         ).await;
     }
 
-    // Decrement reseller site and cascaded-database counters against the site's owner
-    // (not `claims.sub`, which may be an administrator deleting a tenant's site).
-    let cascaded_dbs = databases.len() as i32;
-    let _ = sqlx::query(
-        "UPDATE reseller_profiles \
-         SET used_sites = GREATEST(used_sites - 1, 0), \
-             used_databases = GREATEST(used_databases - $2, 0), \
-             updated_at = NOW() \
-         WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
-    )
-    .bind(site.user_id)
-    .bind(cascaded_dbs)
-    .execute(&state.db)
-    .await;
+    // Decrement reseller site and actually-deleted database counters once against
+    // the site's owner (not `claims.sub`, which may be an admin deleting a tenant's site).
+    if site_del.rows_affected() > 0 {
+        let _ = sqlx::query(
+            "UPDATE reseller_profiles \
+             SET used_sites = GREATEST(used_sites - 1, 0), \
+                 used_databases = GREATEST(used_databases - $2, 0), \
+                 updated_at = NOW() \
+             WHERE user_id = (SELECT reseller_id FROM users WHERE id = $1 AND reseller_id IS NOT NULL)"
+        )
+        .bind(site.user_id)
+        .bind(deleted_dbs)
+        .execute(&state.db)
+        .await;
+    }
 
     tracing::info!("Site deleted: {}", site.domain);
     let ip = crate::routes::client_ip(&headers);

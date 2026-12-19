@@ -180,7 +180,7 @@ returns, and a certificate that is real and healthy sits behind it.
 
 ---
 
-## Databases (15 endpoints)
+## Databases (16 endpoints)
 
 ### `POST /api/databases`
 Create a managed database in a Docker container, or provision/link one on a native host MySQL or external database server.

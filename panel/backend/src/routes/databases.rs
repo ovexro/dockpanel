@@ -251,11 +251,11 @@ async fn resolve_owner(
     site_id: Option<Uuid>,
     stack_id: Option<Uuid>,
     user_id: Uuid,
-) -> Result<(Option<Uuid>, String), ApiError> {
+) -> Result<(Option<Uuid>, String, Uuid), ApiError> {
     match (site_id, stack_id) {
         (Some(sid), None) => {
-            let row: Option<(Option<Uuid>, String)> = sqlx::query_as(&format!(
-                "SELECT s.server_id, s.domain FROM sites s WHERE {}",
+            let row: Option<(Option<Uuid>, String, Uuid)> = sqlx::query_as(&format!(
+                "SELECT s.server_id, s.domain, s.user_id FROM sites s WHERE {}",
                 crate::helpers::SITE_CALLER_PREDICATE
             ))
             .bind(sid)
@@ -266,8 +266,8 @@ async fn resolve_owner(
             row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Site not found"))
         }
         (None, Some(kid)) => {
-            let row: Option<(Option<Uuid>, String)> = sqlx::query_as(&format!(
-                "SELECT st.server_id, st.name FROM docker_stacks st WHERE {}",
+            let row: Option<(Option<Uuid>, String, Uuid)> = sqlx::query_as(&format!(
+                "SELECT st.server_id, st.name, st.user_id FROM docker_stacks st WHERE {}",
                 crate::helpers::STACK_CALLER_PREDICATE
             ))
             .bind(kid)
@@ -296,7 +296,7 @@ pub async fn create(
     // container that does not exist on the owner's own machine, while the wrong
     // machine keeps the container and the port. The row that decides WHICH OWNER has
     // to decide WHICH HOST too.
-    let (owner_server_id, owner_label) =
+    let (owner_server_id, owner_label, owner_user_id) =
         resolve_owner(&state, body.site_id, body.stack_id, claims.sub).await?;
 
     let agent =
@@ -429,7 +429,7 @@ pub async fn create(
     }
 
     if body.external_server_id.is_some() {
-        return create_external(&state, &claims, &body, owner_server_id, &agent).await;
+        return create_external(&state, &claims, &body, owner_server_id, owner_user_id, &agent).await;
     }
 
     let engine = body.engine.as_deref().unwrap_or("postgres");
@@ -448,11 +448,10 @@ pub async fn create(
     let encrypted_password = crate::services::secrets_crypto::encrypt_credential(&password, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
-    // Atomically reserve one slot against the caller's reseller quota (if any). The old
-    // check-then-increment was TOCTOU-racy — concurrent creates all read the same stale
-    // `used_databases` and each incremented past `max`. A conditional UPDATE ... RETURNING
-    // makes the check and the increment one statement. Released on any failure below.
-    let reserved_quota = reserve_reseller_db_slot(&state, claims.sub).await?;
+    // Atomically reserve one slot against the site/stack owner's reseller quota (if any).
+    // Symmetric with remove() and sites::remove() so admin-assisted provisioning and
+    // deletion always charge and release the same reseller profile.
+    let reserved_quota = reserve_reseller_db_slot(&state, owner_user_id).await?;
 
     // Insert DB record first to atomically claim the port (unique index prevents races).
     // container_id is empty until the agent creates it.
@@ -474,7 +473,7 @@ pub async fn create(
     {
         Ok(r) => r,
         Err(e) => {
-            if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
             if e.to_string().contains("unique") || e.to_string().contains("duplicate") {
                 return Err(err(StatusCode::CONFLICT, "Port or database name conflict, please retry"));
             }
@@ -506,7 +505,7 @@ pub async fn create(
                 .bind(db_record.id)
                 .execute(&state.db)
                 .await;
-            if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
             return Err(agent_error("Database creation", e));
         }
     };
@@ -549,6 +548,7 @@ async fn create_external(
     claims: &crate::auth::Claims,
     body: &CreateDbRequest,
     owner_server_id: Option<Uuid>,
+    owner_user_id: Uuid,
     agent: &crate::services::agent::AgentHandle,
 ) -> Result<(StatusCode, Json<Database>), ApiError> {
     use crate::routes::external_db_servers::{admin_payload, agent_target, EXTERNAL_SERVER_CALLER_PREDICATE};
@@ -688,7 +688,7 @@ async fn create_external(
     let encrypted_password = crate::services::secrets_crypto::encrypt_credential(&password, &state.config.jwt_secret)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Encryption failed: {e}")))?;
 
-    let reserved_quota = reserve_reseller_db_slot(state, claims.sub).await?;
+    let reserved_quota = reserve_reseller_db_slot(state, owner_user_id).await?;
 
     // Row first, like the container path: the partial unique index claims the
     // name on this server before anything is created remotely.
@@ -710,7 +710,7 @@ async fn create_external(
     {
         Ok(r) => r,
         Err(e) => {
-            if reserved_quota { release_reseller_db_slot(state, claims.sub).await; }
+            if reserved_quota { release_reseller_db_slot(state, owner_user_id).await; }
             if e.to_string().contains("idx_databases_external_provisioned_name") {
                 return Err(err(
                     StatusCode::CONFLICT,
@@ -736,7 +736,7 @@ async fn create_external(
                 .await
             {
                 let _ = sqlx::query("DELETE FROM databases WHERE id = $1").bind(row_id).execute(&state.db).await;
-                if reserved_quota { release_reseller_db_slot(&state, claims.sub).await; }
+                if reserved_quota { release_reseller_db_slot(&state, owner_user_id).await; }
                 let what = if mode == "linked" { "Linking the database" } else { "Creating the database" };
                 return Err(sql_or_agent_error(what, e));
             }

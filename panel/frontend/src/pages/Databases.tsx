@@ -1345,7 +1345,9 @@ export default function Databases() {
                     <span className="block text-sm font-medium text-dark-100 mb-1">On {chosen.name}</span>
                     <div className="flex gap-2" role="radiogroup" aria-label="External database mode">
                       {(["provisioned", "linked"] as const).map((m) => {
-                        const blocked = m === "provisioned" && !chosen.has_admin_credentials;
+                        const blocked =
+                          m === "provisioned" &&
+                          (!chosen.has_admin_credentials || chosen.can_provision === false);
                         return (
                           <button
                             key={m}
@@ -1353,7 +1355,13 @@ export default function Databases() {
                             role="radio"
                             aria-checked={externalMode === m}
                             disabled={blocked}
-                            title={blocked ? "This server has no admin login, so DockPanel cannot create databases on it" : undefined}
+                            title={
+                              blocked
+                                ? !chosen.has_admin_credentials
+                                  ? "This server has no admin login, so DockPanel cannot create databases on it"
+                                  : "This server's admin login does not have permission to create databases"
+                                : undefined
+                            }
                             onClick={() => setExternalMode(m)}
                             className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-40 ${
                               externalMode === m

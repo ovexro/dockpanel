@@ -219,15 +219,22 @@ export default function Dns() {
     setCheckingProp(null);
   };
 
-  const loadZones = async (showAll = allUserZones) => {
+  const loadZones = async (showAll = allUserZones, preserveSelection = true) => {
     try {
       const endpoint = isAdmin && showAll ? "/admin/dns/zones" : "/dns/zones";
       const data = await api.get<DnsZone[]>(endpoint);
       setZones(data);
-      if (selectedZone) {
+      if (preserveSelection && selectedZone) {
         const refreshed = data.find((z) => z.id === selectedZone.id) || null;
         if (refreshed) {
-          setSelectedZone(refreshed);
+          if (
+            refreshed.user_id !== selectedZone.user_id ||
+            activeZoneId.current !== refreshed.id
+          ) {
+            selectZone(refreshed);
+          } else {
+            setSelectedZone(refreshed);
+          }
         } else if (data.length > 0) {
           selectZone(data[0]);
         } else {
@@ -238,6 +245,11 @@ export default function Dns() {
         }
       } else if (data.length > 0) {
         selectZone(data[0]);
+      } else {
+        activeZoneId.current = null;
+        clearZoneDrafts();
+        setSelectedZone(null);
+        setRecords([]);
       }
     } catch (e) {
       // Surface the failure instead of silently showing the empty "add a zone" state.
@@ -329,7 +341,7 @@ export default function Dns() {
       activeZoneId.current = null;
       setSelectedZone(null);
       setRecords([]);
-      await loadZones(allUserZones);
+      await loadZones(allUserZones, false);
     } catch (e) {
       setMessage({ text: e instanceof Error ? e.message : "Transfer failed", type: "error" });
     } finally {

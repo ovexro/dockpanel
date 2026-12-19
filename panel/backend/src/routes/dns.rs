@@ -59,7 +59,7 @@ pub struct UpdateRecordRequest {
     pub priority: Option<u16>,
 }
 
-/// Hard per-account cap on Cloudflare DNS zones for non-admin accounts.
+/// Hard per-account cap on DNS zones for non-admin accounts (across all providers).
 const MAX_ZONES_PER_USER: i64 = 100;
 
 #[derive(serde::Deserialize)]
@@ -214,6 +214,23 @@ fn fqdn(domain: &str) -> String {
 /// Strip trailing dot from FQDN for display.
 fn strip_dot(name: &str) -> String {
     name.trim_end_matches('.').to_string()
+}
+
+/// Resolve a user-supplied record name (`@`, relative label, or FQDN with/without
+/// trailing dot) into a PowerDNS FQDN inside `domain` with a proper dot boundary.
+fn pdns_record_fqdn(name: &str, domain: &str) -> String {
+    let d = domain.trim().trim_end_matches('.');
+    let n = name.trim().trim_end_matches('.');
+    if n.is_empty() || n == "@" || n.eq_ignore_ascii_case(d) {
+        fqdn(d)
+    } else if n.len() > d.len()
+        && n[..n.len() - d.len()].ends_with('.')
+        && n[n.len() - d.len()..].eq_ignore_ascii_case(d)
+    {
+        fqdn(n)
+    } else {
+        fqdn(&format!("{n}.{d}"))
+    }
 }
 
 /// A DNS name/domain is safe to pass as a POSITIONAL `dig` argument only if dig cannot
@@ -772,7 +789,7 @@ pub async fn update_zone_credentials(
         cf_api_token, &state.config.jwt_secret,
     ).map_err(|e| internal_error("encrypt cf token", e))?;
 
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE dns_zones SET cf_api_token = $1, cf_api_email = $2, updated_at = NOW() \
          WHERE id = $3 AND user_id = $4",
     )
@@ -783,6 +800,12 @@ pub async fn update_zone_credentials(
     .execute(&state.db)
     .await
     .map_err(|e| internal_error("update zone credentials", e))?;
+    if res.rows_affected() == 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "DNS zone ownership changed while updating credentials; refresh and try again",
+        ));
+    }
 
     let ip = crate::routes::client_ip(&req_headers);
     activity::log_activity(
@@ -823,6 +846,14 @@ pub async fn transfer_zone(
     let (zone_id, previous_owner, domain, provider, cf_zone_id, owner_role) =
         row.ok_or_else(|| err(StatusCode::NOT_FOUND, "DNS zone not found"))?;
 
+    // Check cross-admin ownership BEFORE validating request fields or querying
+    // recipients so foreign-admin zone UUIDs cannot be probed via 400 vs 404.
+    if let Err((status, msg)) =
+        can_admin_transfer_zone(claims.sub, previous_owner, &owner_role)
+    {
+        return Err(err(status, msg));
+    }
+
     let email = body.email.trim().to_ascii_lowercase();
     if email.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Recipient email is required"));
@@ -836,11 +867,6 @@ pub async fn transfer_zone(
     let (new_owner, new_owner_role) =
         recipient.ok_or_else(|| err(StatusCode::NOT_FOUND, "No account with that email"))?;
 
-    if let Err((status, msg)) =
-        can_admin_transfer_zone(claims.sub, previous_owner, &owner_role)
-    {
-        return Err(err(status, msg));
-    }
     if new_owner == previous_owner {
         return Err(err(
             StatusCode::CONFLICT,
@@ -1084,13 +1110,7 @@ pub async fn create_record(
             let ttl = body.ttl.unwrap_or(3600);
 
             // Build the record name as FQDN
-            let rec_name = if body.name == "@" || body.name == zone.domain {
-                zone_fqdn.clone()
-            } else if body.name.ends_with(&zone.domain) {
-                fqdn(&body.name)
-            } else {
-                fqdn(&format!("{}.{}", body.name, zone.domain))
-            };
+            let rec_name = pdns_record_fqdn(&body.name, &zone.domain);
 
             // PowerDNS includes priority in content for MX
             let content = if body.rtype == "MX" {
@@ -1244,13 +1264,7 @@ pub async fn update_record(
             let ttl = body.ttl.unwrap_or(3600);
 
             // Build new record name
-            let new_name = if body.name == "@" || body.name == zone.domain {
-                zone_fqdn.clone()
-            } else if body.name.ends_with(&zone.domain) {
-                fqdn(&body.name)
-            } else {
-                fqdn(&format!("{}.{}", body.name, zone.domain))
-            };
+            let new_name = pdns_record_fqdn(&body.name, &zone.domain);
 
             let new_content = if body.rtype == "MX" {
                 format!("{} {}", body.priority.unwrap_or(10), fqdn(&body.content))
@@ -3076,5 +3090,15 @@ mod tests {
         assert!(super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": null})).is_err());
         let ok = super::parse_pdns_zone_rrsets(&serde_json::json!({"rrsets": [{"name": "example.com.", "type": "A"}]})).unwrap();
         assert_eq!(ok.len(), 1);
+    }
+
+    #[test]
+    fn pdns_record_fqdn_enforces_dot_boundary_and_trailing_dot() {
+        assert_eq!(super::pdns_record_fqdn("@", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("example.com", "example.com"), "example.com.");
+        assert_eq!(super::pdns_record_fqdn("www", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("www.example.com", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("www.example.com.", "example.com"), "www.example.com.");
+        assert_eq!(super::pdns_record_fqdn("myexample.com", "example.com"), "myexample.com.example.com.");
     }
 }

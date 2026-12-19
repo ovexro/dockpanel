@@ -102,9 +102,9 @@ export const navGroups: NavGroup[] = [
     key: "operations",
     label: "Operations",
     items: [
-      // Unrestricted: every account manages its own Cloudflare DNS zones
-      // (owner-scoped by `dns_zones.user_id`). PowerDNS remains admin-only in
-      // both the backend and Dns.tsx, and `client` accounts manage transferred
+      // Unrestricted: every account manages its own DNS zones across Cloudflare
+      // and PowerDNS (owner-scoped by `dns_zones.user_id`). PowerDNS AXFR/NOTIFY
+      // replication stays admin-only, and `client` accounts manage transferred
       // zones without adding new ones.
       { to: "/dns", label: "DNS", iconName: "dns" },
       { to: "/cdn", label: "CDN", iconName: "dns", adminOnly: true },

@@ -110,14 +110,16 @@ else
   bad "PowerDNS record mutations missing checked pdns_fetch_zone_rrsets read-before-write"
 fi
 
+F_CRED=$(fnbody "$C_DNS" 'pub async fn update_zone_credentials(')
 if hasF "$F_CREATE" 'SELECT id FROM dns_zones WHERE lower(domain) = lower($1) LIMIT 1' \
    && hasF "$F_CREATE" 'server_id' \
    && hasF "$F_XFER" 'AND user_id = $5' \
    && hasF "$F_XFER" 'AND user_id = $3' \
-   && hasF "$F_XFER" 'res.rows_affected() == 0'; then
-  ok "DNS zone creation blocks duplicates (including NULL server_id) and zone transfer uses atomic CAS"
+   && hasF "$F_XFER" 'res.rows_affected() == 0' \
+   && hasF "$F_CRED" 'res.rows_affected() == 0'; then
+  ok "DNS zone creation blocks duplicates (including NULL server_id) and zone transfer/credential updates use atomic CAS"
 else
-  bad "DNS zone creation missing duplicate guard or transfer_zone missing atomic CAS"
+  bad "DNS zone creation missing duplicate guard or transfer/credential update missing atomic CAS"
 fi
 
 DNS_ROW=$(grep -F -- '{ to: "/dns",' <<<"$C_NAV" | head -1)
@@ -184,11 +186,13 @@ fi
 if hasF "$F_REM" 'COALESCE(s.user_id, st.user_id)' \
    && hasF "$F_REM" 'let quota_user_id = owner_user_id.unwrap_or(claims.sub);' \
    && hasF "$F_REM" 'if deleted_row {' \
+   && hasF "$F_SITE_REM" 'if site_del.rows_affected() > 0 {' \
+   && hasF "$F_SITE_REM" 'DELETE FROM databases WHERE site_id = $1' \
    && hasF "$F_SITE_REM" 'used_databases = GREATEST(used_databases - $2, 0)' \
    && hasF "$F_SITE_REM" '.bind(site.user_id)'; then
-  ok "admin DB deletion and site cascade release reseller DB quota against the charged owner once"
+  ok "admin DB deletion and site cascade release reseller DB quota atomically against the charged owner once"
 else
-  bad "reseller DB quota release missing owner_user_id targeting or site cascade decrement"
+  bad "reseller DB quota release missing owner_user_id targeting or atomic site cascade decrement"
 fi
 
 if hasF "$C_DBS_UI" '/databases/local-servers' \
