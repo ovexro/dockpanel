@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1020" viewBox="0 0 1200 1020" role="img" aria-labelledby="title desc">
+  <title id="title">Trusted reverse proxy &amp; real client IP</title>
+  <desc id="desc">Restore real visitor IPs behind Cloudflare Proxy, Cloudflare Tunnel, or custom reverse proxies across the DockPanel API and every agent-managed nginx host, with spoof-safe header resolution and live Detected IP verification.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fill:#142e40}
+      .label{font-size:20px;font-weight:700;letter-spacing:2px;fill:#02695f}
+      .heading{font-size:31px;font-weight:700;letter-spacing:-.6px}
+      .body{font-size:22px;fill:#354e60}
+      .note{font-size:22px;fill:#dce7ed}
+      .icon{stroke:#153447;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .pipe{stroke:#04786c;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="1020" rx="20" fill="#f7f8f4"/>
+  <path fill="#132f40" d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V154H0Z"/>
+  <text x="52" y="72" style="font-size:44px;font-weight:730;letter-spacing:-1.3px;fill:#fff">Trusted proxy &amp; real client IP</text>
+  <text x="54" y="118" style="font-size:23px;fill:#bcdcd8">Restore visitor IPs behind Cloudflare Proxy, Cloudflare Tunnel &amp; custom reverse proxies.</text>
+  <g transform="translate(1018 28)" class="icon" style="stroke:#e6f4f0">
+    <circle cx="26" cy="50" r="16"/>
+    <circle cx="92" cy="50" r="16"/>
+    <path d="M42 50h34" style="stroke:#fa985f;stroke-width:4.5"/>
+    <path d="M66 40l10 10-10 10" style="stroke:#fa985f;stroke-width:4.5"/>
+    <path d="M58 14v14M58 72v14" style="stroke:#8ec9c2;stroke-width:3"/>
+  </g>
+  <path d="M600 186v712M54 422h1092M54 662h1092" stroke="#c6d3d4" stroke-width="2"/>
+  <g transform="translate(54 186)">
+    <g class="icon" transform="translate(4 4)">
+      <path d="M18 46h36a13 13 0 0 0 2-26 17 17 0 0 0-32-4 13 13 0 0 0-6 30Z" fill="#d0eee6"/>
+      <path class="pipe" d="M24 58h24M36 46v12"/>
+      <circle cx="36" cy="58" r="5" fill="#ffdec4"/>
+    </g>
+    <text class="label" x="96" y="25">01 / PROXY MODES</text>
+    <text class="heading" x="95" y="67">Four proxy presets</text>
+    <text class="body" y="116">Off (direct), Cloudflare Proxy,</text>
+    <text class="body" y="150">Cloudflare Tunnel + Proxy, or Custom</text>
+    <text class="body" y="184">CIDRs with selectable IP headers.</text>
+  </g>
+  <g transform="translate(648 186)">
+    <g class="icon" transform="translate(6 2)">
+      <path d="M30 4L58 15v20c0 18-12 31-28 38C14 66 2 53 2 35V15Z" fill="#ffdec4"/>
+      <path class="pipe" d="M19 37l8 8 16-18"/>
+    </g>
+    <text class="label" x="96" y="25">02 / API MIDDLEWARE</text>
+    <text class="heading" x="95" y="67">Spoof-safe IP resolver</text>
+    <text class="body" y="116">Trusts forwarded headers only from</text>
+    <text class="body" y="150">configured proxies; walks XFF right-</text>
+    <text class="body" y="184">to-left to ignore forged client IPs.</text>
+  </g>
+  <g transform="translate(54 452)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="4" y="6" width="62" height="22" rx="6" fill="#d0eee6"/>
+      <rect x="4" y="38" width="62" height="22" rx="6" fill="#fff"/>
+      <circle cx="18" cy="17" r="3.5" fill="#153447" stroke="none"/>
+      <circle cx="18" cy="49" r="3.5" fill="#f5a46f" stroke="none"/>
+      <path class="pipe" d="M30 17h24M30 49h24"/>
+    </g>
+    <text class="label" x="96" y="25">03 / FLEET NGINX</text>
+    <text class="heading" x="95" y="67">Synced real_ip config</text>
+    <text class="body" y="116">Pushes 01-dockpanel-realip.conf to</text>
+    <text class="body" y="150">online agents via PUT /nginx/real-ip</text>
+    <text class="body" y="184">with nginx -t validation &amp; rollback.</text>
+  </g>
+  <g transform="translate(648 452)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="10" y="28" width="48" height="32" rx="7" fill="#ffdec4"/>
+      <path d="M20 28v-8a14 14 0 0 1 28 0v8"/>
+      <circle cx="34" cy="44" r="5" fill="#153447" stroke="none"/>
+    </g>
+    <text class="label" x="96" y="25">04 / SECURITY GATES</text>
+    <text class="heading" x="95" y="67">Real IPs across gates</text>
+    <text class="body" y="116">Feeds real IPs into login lockouts,</text>
+    <text class="body" y="150">sessions, last-login IP, audit logs,</text>
+    <text class="body" y="184">panel IP allowlist, and Fail2ban.</text>
+  </g>
+  <g transform="translate(54 692)">
+    <g class="icon" transform="translate(4 4)">
+      <rect x="4" y="10" width="62" height="46" rx="8" fill="#fff"/>
+      <circle cx="35" cy="33" r="11" fill="#d0eee6"/>
+      <circle cx="35" cy="33" r="4" fill="#04786c" stroke="none"/>
+      <path class="pipe" d="M14 33h10M46 33h10"/>
+    </g>
+    <text class="label" x="96" y="25">05 / LIVE DIAGNOSTICS</text>
+    <text class="heading" x="95" y="67">Detected IP preview</text>
+    <text class="body" y="116">Settings → Security Hardening shows</text>
+    <text class="body" y="150">the live Detected IP badge via</text>
+    <text class="body" y="184">GET /api/settings/client-ip.</text>
+  </g>
+  <g transform="translate(648 692)">
+    <g class="icon" transform="translate(4 4)">
+      <path class="pipe" d="M56 26A24 24 0 1 0 58 44"/>
+      <path class="pipe" d="M46 26h12V14"/>
+      <rect x="24" y="26" width="20" height="18" rx="4" fill="#ffdec4"/>
+      <path d="M28 26v-5a6 6 0 0 1 12 0v5"/>
+    </g>
+    <text class="label" x="96" y="25">06 / RECONCILIATION</text>
+    <text class="heading" x="95" y="67">Boot &amp; restart sync</text>
+    <text class="body" y="116">Re-applies trusted-proxy rules on</text>
+    <text class="body" y="150">API boot and validates every CIDR</text>
+    <text class="body" y="184">strictly before saving or reloading.</text>
+  </g>
+  <path fill="#132f40" d="M0 932H1200V1000Q1200 1020 1180 1020H20Q0 1020 0 1000Z"/>
+  <circle cx="61" cy="976" r="7" fill="#f5a46f"/>
+  <text class="note" x="85" y="984">Zero database migrations required. Defaults to Off so direct deployments stay unaffected.</text>
+</svg>
