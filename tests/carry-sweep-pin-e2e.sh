@@ -151,7 +151,7 @@ eq "A11 and marks the seventeen arms where the CA actually spoke" "$(occ "$F_ASS
 eq "A6b the panel declares the provider label once" "$(occ "$F_ERR" 'constDNS_PROVIDER_FAILED_CODE:&str="dns_provider_failed";')" 1
 eq "A7b the agent labels a provider refusal in one place" "$(occ "$F_ASSLR" '"dns_provider_failed"')" 1
 eq "A10b the provider marker is declared once" "$(occ "$F_ASSL" 'pubconstDNS_PROVIDER_DECLINED:&str="[dns]";')" 1
-eq "A11b and marks the six arms where the provider refused" "$(occ "$F_ASSL" '{DNS_PROVIDER_DECLINED}')" 6
+eq "A11b and marks the nine arms where the provider refused" "$(occ "$F_ASSL" '{DNS_PROVIDER_DECLINED}')" 9
 # ⚠ The wrapper every agent ever shipped. A panel newer than its agent recognises
 # a renewal by it alone, so removing it would silently strip the compatibility path.
 # ⛔ THE PAIRING IN THE SERVICE. A11/A11b count the two markers, and a COUNT cannot

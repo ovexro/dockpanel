@@ -1213,8 +1213,8 @@ async fn rename_site(
         }
     }
 
-    // 9. Rename redirect/auth/htpasswd configs
-    for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd"] {
+    // 9. Rename redirect/auth/htpasswd/error-pages configs
+    for dir in &["/etc/nginx/redirects", "/etc/nginx/auth", "/etc/nginx/htpasswd", "/etc/nginx/error-pages"] {
         let old_file = format!("{dir}/{old_domain}.conf");
         let new_file = format!("{dir}/{new_domain}.conf");
         if std::path::Path::new(&old_file).exists() {
@@ -1552,6 +1552,164 @@ async fn list_redirects(Path(domain): Path<String>) -> Result<Json<serde_json::V
         .collect();
 
     Ok(Json(serde_json::json!({ "redirects": rules })))
+}
+
+const ALLOWED_ERROR_PAGE_CODES: &[u16] = &[400, 401, 403, 404, 410, 429, 500, 502, 503, 504];
+
+fn is_valid_error_page_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 256
+        && !path.contains("..")
+        && !path.contains(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ';' | '{' | '}' | '"' | '\'' | '\\' | '$' | '`')
+        })
+}
+
+#[derive(Deserialize)]
+struct ErrorPageRequest {
+    domain: String,
+    code: u16,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct RemoveErrorPageRequest {
+    code: u16,
+}
+
+/// GET /nginx/error-pages/{domain} — List configured custom error pages.
+async fn list_error_pages(Path(domain): Path<String>) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !super::is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let conf_file = format!("/etc/nginx/error-pages/{domain}.conf");
+    let content = std::fs::read_to_string(&conf_file).unwrap_or_default();
+    let pages: Vec<serde_json::Value> = content
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches(';');
+            let rest = trimmed.strip_prefix("error_page ")?;
+            let mut parts = rest.split_whitespace();
+            let code: u16 = parts.next()?.parse().ok()?;
+            let path = parts.next()?;
+            Some(serde_json::json!({ "code": code, "path": path }))
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "error_pages": pages })))
+}
+
+/// POST /nginx/error-pages/set — Set or update a custom error page for an HTTP status code.
+async fn set_error_page(
+    Json(body): Json<ErrorPageRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !super::is_valid_domain(&body.domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    if !ALLOWED_ERROR_PAGE_CODES.contains(&body.code) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Unsupported HTTP error code (allowed: 400, 401, 403, 404, 410, 429, 500, 502, 503, 504)",
+        ));
+    }
+    let path = body.path.trim();
+    if !is_valid_error_page_path(path) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Error page path must start with '/' and contain no spaces, '..', or nginx control characters",
+        ));
+    }
+
+    let conf_file = format!("/etc/nginx/error-pages/{}.conf", body.domain);
+    std::fs::create_dir_all("/etc/nginx/error-pages").ok();
+    let existing = std::fs::read_to_string(&conf_file).unwrap_or_default();
+    let prefix = format!("error_page {} ", body.code);
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.trim().starts_with(&prefix))
+        .map(String::from)
+        .collect();
+    lines.push(format!("error_page {} {};", body.code, path));
+    let next_body = format!("{}\n", lines.join("\n"));
+    std::fs::write(&conf_file, &next_body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
+
+    let site_conf = format!("{}/{}.conf", services::nginx::sites_dir(), body.domain);
+    let site_content = std::fs::read_to_string(&site_conf).unwrap_or_default();
+    let include_needle = format!("include /etc/nginx/error-pages/{}.conf", body.domain);
+    if !site_content.is_empty() && !site_content.contains(&include_needle) {
+        let include_line = format!("    include /etc/nginx/error-pages/{}.conf;\n", body.domain);
+        if let Some(pos) = site_content.rfind('}') {
+            let updated = format!("{}{}{}", &site_content[..pos], include_line, &site_content[pos..]);
+            if let Err(e) = std::fs::write(&site_conf, updated) {
+                std::fs::write(&conf_file, &existing).ok();
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not include custom error pages in site config: {e}"),
+                ));
+            }
+        }
+    }
+
+    match services::nginx::test_config().await {
+        Ok(output) if output.success => {
+            if let Err(e) = services::nginx::reload().await {
+                return Err(api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Error page saved but nginx reload failed: {e}"),
+                ));
+            }
+        }
+        _ => {
+            std::fs::write(&conf_file, &existing).ok();
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Nginx config test failed — custom error page reverted",
+            ));
+        }
+    }
+
+    tracing::info!("Custom error page set for {}: {} -> {}", body.domain, body.code, path);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /nginx/error-pages/{domain}/remove — Remove a custom error page.
+async fn remove_error_page(
+    Path(domain): Path<String>,
+    Json(body): Json<RemoveErrorPageRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !super::is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    let conf_file = format!("/etc/nginx/error-pages/{domain}.conf");
+    let existing = std::fs::read_to_string(&conf_file).unwrap_or_default();
+    let prefix = format!("error_page {} ", body.code);
+    let remaining: Vec<&str> = existing
+        .lines()
+        .filter(|l| !l.trim().starts_with(&prefix))
+        .collect();
+    let next_body = if remaining.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", remaining.join("\n"))
+    };
+    std::fs::write(&conf_file, &next_body)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
+
+    match services::nginx::test_config().await {
+        Ok(output) if output.success => {
+            let _ = services::nginx::reload().await;
+        }
+        _ => {
+            std::fs::write(&conf_file, &existing).ok();
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Nginx config test failed — removal reverted",
+            ));
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// POST /nginx/redirects/{domain}/remove — Remove a specific redirect.
@@ -3201,6 +3359,12 @@ pub fn router() -> Router<AppState> {
         .route(
             "/nginx/redirects/{domain}/remove",
             post(remove_redirect),
+        )
+        .route("/nginx/error-pages/set", post(set_error_page))
+        .route("/nginx/error-pages/{domain}", get(list_error_pages))
+        .route(
+            "/nginx/error-pages/{domain}/remove",
+            post(remove_error_page),
         )
         // Password Protection
         .route("/nginx/password-protect", post(password_protect))

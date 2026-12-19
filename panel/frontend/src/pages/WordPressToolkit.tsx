@@ -105,7 +105,7 @@ interface HardenResult {
 
 export default function WordPressToolkit() {
   const { user } = useAuth();
-  if (!user || user.role !== "admin") return <Navigate to="/" replace />;
+  if (!user) return <Navigate to="/login" replace />;
   const [tab, setTab] = useState<"overview" | "security">("overview");
   const [sites, setSites] = useState<WPSite[]>([]);
   const [loading, setLoading] = useState(true);

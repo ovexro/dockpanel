@@ -258,16 +258,17 @@ pub fn vhost_paths(domain: &str) -> (String, String) {
 
 /// The files a site keeps outside its vhost that are found again by domain name
 /// alone: the parked body of a disabled site, its redirect rules, its password
-/// rule and its htpasswd file. Left behind, the parked body keeps a recreated
-/// site offline, and the password file gives the new site the old one's users as
-/// soon as protection is switched on.
-pub fn domain_leftovers(domain: &str) -> [String; 4] {
+/// rule, its htpasswd file and its custom error-pages config. Left behind, the
+/// parked body keeps a recreated site offline, and the password file gives the
+/// new site the old one's users as soon as protection is switched on.
+pub fn domain_leftovers(domain: &str) -> [String; 5] {
     let (_, parked) = vhost_paths(domain);
     [
         parked,
         format!("/etc/nginx/redirects/{domain}.conf"),
         format!("/etc/nginx/auth/{domain}.conf"),
         format!("/etc/nginx/htpasswd/{domain}"),
+        format!("/etc/nginx/error-pages/{domain}.conf"),
     ]
 }
 
@@ -1682,6 +1683,7 @@ mod tests {
         assert_eq!(listed[1], "/etc/nginx/redirects/a.example.conf");
         assert_eq!(listed[2], "/etc/nginx/auth/a.example.conf");
         assert_eq!(listed[3], "/etc/nginx/htpasswd/a.example");
+        assert_eq!(listed[4], "/etc/nginx/error-pages/a.example.conf");
     }
 
     #[test]

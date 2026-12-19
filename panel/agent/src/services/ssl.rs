@@ -724,14 +724,62 @@ pub async fn provision_cert(
     })
 }
 
+/// DNS provider configuration for DNS-01 ACME challenges.
+pub enum Dns01Provider<'a> {
+    Cloudflare {
+        zone_id: &'a str,
+        api_token: &'a str,
+        api_email: Option<&'a str>,
+    },
+    PowerDns {
+        api_url: &'a str,
+        api_key: &'a str,
+        zone: &'a str,
+    },
+}
+
+pub(crate) fn pdns_fqdn(name: &str) -> String {
+    let trimmed = name.trim_end_matches('.');
+    format!("{trimmed}.")
+}
+
+pub(crate) fn pdns_quote_txt(val: &str) -> String {
+    let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
 /// Provision a Let's Encrypt certificate using DNS-01 challenge via Cloudflare.
-/// Supports wildcard certificates (*.domain + domain).
+/// Backwards-compatible wrapper around [`provision_cert_dns01_with_provider`].
+#[allow(dead_code)]
 pub async fn provision_cert_dns01(
     account: &Account,
     domain: &str,
     cf_zone_id: &str,
     cf_api_token: &str,
     cf_api_email: Option<&str>,
+    wildcard: bool,
+    opts: Option<&ProvisionOpts<'_>>,
+) -> Result<CertInfo, String> {
+    provision_cert_dns01_with_provider(
+        account,
+        domain,
+        &Dns01Provider::Cloudflare {
+            zone_id: cf_zone_id,
+            api_token: cf_api_token,
+            api_email: cf_api_email,
+        },
+        wildcard,
+        opts,
+    )
+    .await
+}
+
+/// Provision a Let's Encrypt certificate using DNS-01 challenge via Cloudflare or PowerDNS.
+/// Supports wildcard certificates (`*.domain` + `domain`).
+pub async fn provision_cert_dns01_with_provider(
+    account: &Account,
+    domain: &str,
+    provider: &Dns01Provider<'_>,
     wildcard: bool,
     opts: Option<&ProvisionOpts<'_>>,
 ) -> Result<CertInfo, String> {
@@ -783,36 +831,52 @@ pub async fn provision_cert_dns01(
         return Err(format!("{CA_DECLINED}The CA returned an unexpected order status: {:?}", state.status));
     }
 
-    // Build Cloudflare client
+    // Build provider HTTP client & headers
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client: {e}"))?;
     let cf_api = "https://api.cloudflare.com/client/v4";
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(email) = cf_api_email {
-        headers.insert(
-            "X-Auth-Email",
-            email.parse().map_err(|_| {
-                format!("{DNS_PROVIDER_DECLINED}The Cloudflare account email for this zone is not a usable header value")
-            })?,
-        );
-        headers.insert(
-            "X-Auth-Key",
-            cf_api_token.parse().map_err(|_| {
-                format!("{DNS_PROVIDER_DECLINED}The Cloudflare API key for this zone is not a usable header value")
-            })?,
-        );
-    } else {
-        headers.insert(
-            "Authorization",
-            format!("Bearer {cf_api_token}").parse().map_err(|_| {
-                format!("{DNS_PROVIDER_DECLINED}The Cloudflare API token for this zone is not a usable header value")
-            })?,
-        );
+    match provider {
+        Dns01Provider::Cloudflare { api_token, api_email, .. } => {
+            if let Some(email) = api_email {
+                headers.insert(
+                    "X-Auth-Email",
+                    email.parse().map_err(|_| {
+                        format!("{DNS_PROVIDER_DECLINED}The Cloudflare account email for this zone is not a usable header value")
+                    })?,
+                );
+                headers.insert(
+                    "X-Auth-Key",
+                    api_token.parse().map_err(|_| {
+                        format!("{DNS_PROVIDER_DECLINED}The Cloudflare API key for this zone is not a usable header value")
+                    })?,
+                );
+            } else {
+                headers.insert(
+                    "Authorization",
+                    format!("Bearer {api_token}").parse().map_err(|_| {
+                        format!("{DNS_PROVIDER_DECLINED}The Cloudflare API token for this zone is not a usable header value")
+                    })?,
+                );
+            }
+        }
+        Dns01Provider::PowerDns { api_key, .. } => {
+            headers.insert(
+                "X-API-Key",
+                api_key.parse().map_err(|_| {
+                    format!("{DNS_PROVIDER_DECLINED}The PowerDNS API key is not a usable header value")
+                })?,
+            );
+        }
     }
 
-    let mut created_records: Vec<String> = Vec::new();
+    // Cloudflare tracks created record IDs; PowerDNS tracks active TXT values per RRset name
+    // because wildcard orders create two TXT values under the same `_acme-challenge.{domain}.` name.
+    let mut cf_created_records: Vec<String> = Vec::new();
+    let mut pdns_created_rrsets: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
 
     if matches!(state.status, OrderStatus::Pending) {
         let mut authorizations = order.authorizations();
@@ -820,7 +884,7 @@ pub async fn provision_cert_dns01(
             let mut authz = match result {
                 Ok(a) => a,
                 Err(e) => {
-                    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
+                    cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
                     return Err(format!("{CA_DECLINED}The CA would not return an authorization: {e}"));
                 }
             };
@@ -829,7 +893,7 @@ pub async fn provision_cert_dns01(
                 AuthorizationStatus::Valid => continue,
                 AuthorizationStatus::Pending => {}
                 status => {
-                    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
+                    cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
                     return Err(format!("{CA_DECLINED}The CA returned an unexpected authorization status: {status:?}"));
                 }
             }
@@ -837,7 +901,7 @@ pub async fn provision_cert_dns01(
             let mut challenge = match authz.challenge(ChallengeType::Dns01) {
                 Some(c) => c,
                 None => {
-                    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
+                    cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
                     return Err(format!(
                         "{CA_DECLINED}The CA offered no DNS-01 challenge for this domain"
                     ));
@@ -846,53 +910,64 @@ pub async fn provision_cert_dns01(
 
             let key_auth = challenge.key_authorization();
             let txt_value = key_auth.dns_value();
-
-            // Create TXT record: _acme-challenge.{domain}
             let record_name = format!("_acme-challenge.{domain}");
             tracing::info!("DNS-01: creating TXT {record_name} = {txt_value}");
 
-            let resp = match client
-                .post(&format!("{cf_api}/zones/{cf_zone_id}/dns_records"))
-                .headers(headers.clone())
-                .json(&serde_json::json!({
-                    "type": "TXT",
-                    "name": &record_name,
-                    "content": &txt_value,
-                    "ttl": 120,
-                }))
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
-                    return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare could not be reached to publish the challenge record: {e}"));
-                }
-            };
+            match provider {
+                Dns01Provider::Cloudflare { zone_id, .. } => {
+                    let resp = match client
+                        .post(&format!("{cf_api}/zones/{zone_id}/dns_records"))
+                        .headers(headers.clone())
+                        .json(&serde_json::json!({
+                            "type": "TXT",
+                            "name": &record_name,
+                            "content": &txt_value,
+                            "ttl": 120,
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
+                            return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare could not be reached to publish the challenge record: {e}"));
+                        }
+                    };
 
-            let resp_json: serde_json::Value = match resp.json().await {
-                Ok(j) => j,
-                Err(e) => {
-                    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
-                    return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare returned a response that could not be read: {e}"));
-                }
-            };
+                    let resp_json: serde_json::Value = match resp.json().await {
+                        Ok(j) => j,
+                        Err(e) => {
+                            cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
+                            return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare returned a response that could not be read: {e}"));
+                        }
+                    };
 
-            if resp_json.get("success").and_then(|v| v.as_bool()) != Some(true) {
-                cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
-                let errs = resp_json.get("errors").cloned().unwrap_or_default();
-                return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare refused to create the challenge record: {errs}"));
+                    if resp_json.get("success").and_then(|v| v.as_bool()) != Some(true) {
+                        cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
+                        let errs = resp_json.get("errors").cloned().unwrap_or_default();
+                        return Err(format!("{DNS_PROVIDER_DECLINED}Cloudflare refused to create the challenge record: {errs}"));
+                    }
+
+                    if let Some(rid) = resp_json.pointer("/result/id").and_then(|v| v.as_str()) {
+                        cf_created_records.push(rid.to_string());
+                    }
+                }
+                Dns01Provider::PowerDns { api_url, zone, .. } => {
+                    let rec_fqdn = pdns_fqdn(&record_name);
+                    let values = pdns_created_rrsets.entry(rec_fqdn.clone()).or_default();
+                    values.push(pdns_quote_txt(&txt_value));
+                    if let Err(e) = pdns_replace_txt_rrset(&client, api_url, zone, &headers, &rec_fqdn, values).await {
+                        cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
+                        return Err(e);
+                    }
+                }
             }
 
-            if let Some(rid) = resp_json.pointer("/result/id").and_then(|v| v.as_str()) {
-                created_records.push(rid.to_string());
-            }
-
-            // Wait for DNS propagation (Cloudflare is fast, but ACME servers cache)
+            // Wait for DNS propagation
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 
             if let Err(e) = challenge.set_ready().await {
-                cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
+                cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
                 return Err(format!("{CA_DECLINED}The CA would not accept the challenge as ready: {e}"));
             }
         }
@@ -904,7 +979,7 @@ pub async fn provision_cert_dns01(
     let poll_result = order.poll_ready(&RetryPolicy::new().timeout(timeout)).await;
 
     // Always clean up TXT records
-    cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
+    cleanup_dns01_records(&client, cf_api, provider, &headers, &cf_created_records, &pdns_created_rrsets).await;
 
     poll_result.map_err(|e| format!("{CA_DECLINED}The CA did not validate the DNS-01 challenge: {e}"))?;
 
@@ -938,6 +1013,89 @@ pub async fn provision_cert_dns01(
     tracing::info!("SSL ({label}) provisioned for {domain}");
 
     Ok(CertInfo { cert_path, key_path, expiry, profile: profile_used })
+}
+
+async fn pdns_replace_txt_rrset(
+    client: &reqwest::Client,
+    api_url: &str,
+    zone: &str,
+    headers: &reqwest::header::HeaderMap,
+    rec_fqdn: &str,
+    quoted_values: &[String],
+) -> Result<(), String> {
+    let base = api_url.trim_end_matches('/');
+    let zone_fqdn = pdns_fqdn(zone);
+    let records: Vec<serde_json::Value> = quoted_values
+        .iter()
+        .map(|v| serde_json::json!({ "content": v, "disabled": false }))
+        .collect();
+    let body = serde_json::json!({
+        "rrsets": [{
+            "name": rec_fqdn,
+            "type": "TXT",
+            "ttl": 60,
+            "changetype": "REPLACE",
+            "records": records,
+        }]
+    });
+    let resp = client
+        .patch(&format!("{base}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+        .headers(headers.clone())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{DNS_PROVIDER_DECLINED}PowerDNS could not be reached to publish the challenge record: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("{DNS_PROVIDER_DECLINED}PowerDNS refused to publish the challenge record ({status}): {text}"));
+    }
+    Ok(())
+}
+
+async fn cleanup_dns01_records(
+    client: &reqwest::Client,
+    cf_api: &str,
+    provider: &Dns01Provider<'_>,
+    headers: &reqwest::header::HeaderMap,
+    cf_record_ids: &[String],
+    pdns_rrsets: &std::collections::HashMap<String, Vec<String>>,
+) {
+    match provider {
+        Dns01Provider::Cloudflare { zone_id, .. } => {
+            cleanup_cf_records(client, cf_api, zone_id, headers, cf_record_ids).await;
+        }
+        Dns01Provider::PowerDns { api_url, zone, .. } => {
+            let base = api_url.trim_end_matches('/');
+            let zone_fqdn = pdns_fqdn(zone);
+            for rec_fqdn in pdns_rrsets.keys() {
+                let body = serde_json::json!({
+                    "rrsets": [{
+                        "name": rec_fqdn,
+                        "type": "TXT",
+                        "changetype": "DELETE",
+                    }]
+                });
+                match client
+                    .patch(&format!("{base}/api/v1/servers/localhost/zones/{zone_fqdn}"))
+                    .headers(headers.clone())
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        tracing::info!("DNS-01 (PowerDNS): cleaned up TXT {rec_fqdn}");
+                    }
+                    Ok(r) => {
+                        tracing::warn!("DNS-01 (PowerDNS): cleanup of {rec_fqdn} returned {}", r.status());
+                    }
+                    Err(e) => {
+                        tracing::warn!("DNS-01 (PowerDNS): failed to clean up {rec_fqdn}: {e}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Clean up Cloudflare TXT records created during DNS-01 challenge.
