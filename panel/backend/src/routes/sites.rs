@@ -1659,17 +1659,41 @@ pub async fn switch_runtime(
 
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    let mut tx = state.db.begin().await.map_err(|e| internal_error("switch runtime", e))?;
-
     let next_proxy_port = if is_proxying_runtime(target) {
         match body.proxy_port.or(site.proxy_port) {
-            Some(p) => Some(p),
+            Some(p) => {
+                if Some(p) != site.proxy_port
+                    && let Some(server_id) = site.server_id
+                {
+                    let in_use: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM sites WHERE server_id = $1 AND proxy_port = $2 AND id <> $3)",
+                    )
+                    .bind(server_id)
+                    .bind(p)
+                    .bind(id)
+                    .fetch_one(&state.db)
+                    .await
+                    .map_err(|e| internal_error("switch runtime", e))?;
+                    if in_use {
+                        return Err(err(
+                            StatusCode::CONFLICT,
+                            "That port is already in use by another site on this server",
+                        ));
+                    }
+                }
+                Some(p)
+            }
             None => {
                 let server_id = site.server_id.ok_or_else(|| {
                     err(StatusCode::CONFLICT, "This site is not associated with a server")
                 })?;
+                let mut conn = state
+                    .db
+                    .acquire()
+                    .await
+                    .map_err(|e| internal_error("switch runtime", e))?;
                 Some(
-                    first_free_app_port(&mut tx, server_id)
+                    first_free_app_port(&mut conn, server_id)
                         .await?
                         .ok_or_else(|| {
                             err(StatusCode::CONFLICT, "No free app port left on this server")
@@ -1681,30 +1705,16 @@ pub async fn switch_runtime(
         None
     };
 
-    // Update inside a transaction before touching the agent so the unique
-    // `(server_id, proxy_port)` index rejects collisions cleanly. Rolled back
-    // automatically if the agent write fails.
-    let updated: Site = sqlx::query_as(
-        "UPDATE sites SET runtime = $1, php_version = $2, proxy_port = $3, app_command = $4, \
-         updated_at = NOW() WHERE id = $5 RETURNING *",
-    )
-    .bind(target)
-    .bind(php_version.as_deref())
-    .bind(next_proxy_port)
-    .bind(app_command.as_deref())
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if e.to_string().contains("idx_sites_proxy_port_server") {
-            err(StatusCode::CONFLICT, "That port is already in use by another site on this server")
-        } else {
-            internal_error("switch runtime", e)
-        }
-    })?;
+    // Write the nginx vhost (and manage app service) BEFORE updating the row,
+    // so a refused agent write leaves the database describing what nginx serves.
+    let mut preview = site.clone();
+    preview.runtime = target.to_string();
+    preview.php_version = php_version.clone();
+    preview.proxy_port = next_proxy_port;
+    preview.app_command = app_command.clone();
 
     let was_app = is_app_runtime(&site.runtime);
-    let mut agent_body = build_nginx_body(&updated);
+    let mut agent_body = build_nginx_body(&preview);
     if let Some(ref cmd) = app_command {
         agent_body["app_command"] = serde_json::json!(cmd);
     }
@@ -1718,7 +1728,24 @@ pub async fn switch_runtime(
         return Err(agent_error("Nginx update", e));
     }
 
-    tx.commit().await.map_err(|e| internal_error("switch runtime", e))?;
+    let updated: Site = sqlx::query_as(
+        "UPDATE sites SET runtime = $1, php_version = $2, proxy_port = $3, app_command = $4, \
+         updated_at = NOW() WHERE id = $5 RETURNING *",
+    )
+    .bind(target)
+    .bind(php_version.as_deref())
+    .bind(next_proxy_port)
+    .bind(app_command.as_deref())
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("idx_sites_proxy_port_server") {
+            err(StatusCode::CONFLICT, "That port is already in use by another site on this server")
+        } else {
+            internal_error("switch runtime", e)
+        }
+    })?;
 
     // Sync auto-firewall rules for proxy_port changes.
     if site.proxy_port != updated.proxy_port {
