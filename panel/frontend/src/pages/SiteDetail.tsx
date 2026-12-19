@@ -138,6 +138,13 @@ export default function SiteDetail() {
   const [protectMsg, setProtectMsg] = useState("");
   const [showProtect, setShowProtect] = useState(false);
 
+  // Custom Error Pages
+  const [errorPages, setErrorPages] = useState<{ code: number; path: string }[]>([]);
+  const [errorPageCode, setErrorPageCode] = useState("404");
+  const [errorPagePath, setErrorPagePath] = useState("");
+  const [errorPageMsg, setErrorPageMsg] = useState("");
+  const [showErrorPages, setShowErrorPages] = useState(false);
+
   // Domain Aliases
   const [aliases, setAliases] = useState<string[]>([]);
   const [newAlias, setNewAlias] = useState("");
@@ -338,6 +345,12 @@ export default function SiteDetail() {
       .catch(() => {});
   };
 
+  const loadErrorPages = () => {
+    api.get<{ error_pages: { code: number; path: string }[] }>(`/sites/${id}/error-pages`)
+      .then((d) => setErrorPages(d.error_pages || []))
+      .catch(() => {});
+  };
+
   const loadAliases = () => {
     api.get<{ aliases: string[] }>(`/sites/${id}/aliases`)
       .then((d) => setAliases(d.aliases || []))
@@ -491,6 +504,7 @@ export default function SiteDetail() {
     fetchStaging();
     loadRedirects();
     loadProtected();
+    loadErrorPages();
     loadAliases();
     api
       .get<{ used_bytes_this_month: number; year_month: string }>(`/sites/${id}/bandwidth-usage`)
@@ -2665,6 +2679,108 @@ export default function SiteDetail() {
               {protectMsg && (
                 <p className={`text-xs ${protectMsg.includes("Failed") || protectMsg.includes("failed") ? "text-danger-400" : "text-rust-400"}`}>
                   {protectMsg}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Custom Error Pages */}
+      {site.status === "active" && (
+        <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
+          <button
+            onClick={() => setShowErrorPages(!showErrorPages)}
+            className="w-full px-5 py-4 border-b border-dark-600 flex items-center justify-between text-left"
+          >
+            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Custom Error Pages</h2>
+            <div className="flex items-center gap-2">
+              {errorPages.length > 0 && (
+                <span className="text-xs text-dark-200">{errorPages.length} page{errorPages.length !== 1 ? "s" : ""}</span>
+              )}
+              <svg className={`w-4 h-4 text-dark-300 transition-transform ${showErrorPages ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
+              </svg>
+            </div>
+          </button>
+          {showErrorPages && (
+            <div className="p-5 space-y-4">
+              {errorPages.length > 0 && (
+                <div className="space-y-2">
+                  {errorPages.map((ep) => (
+                    <div key={ep.code} className="flex items-center justify-between bg-dark-900 rounded-lg px-4 py-3">
+                      <div className="flex items-center gap-3 text-sm">
+                        <span className="px-2 py-0.5 rounded bg-warn-500/15 text-warn-400 font-mono text-xs">{ep.code}</span>
+                        <span className="text-dark-100 font-mono">{ep.path}</span>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await api.post(`/sites/${id}/error-pages/remove`, { code: ep.code });
+                            loadErrorPages();
+                            setErrorPageMsg(`Removed custom ${ep.code} error page`);
+                          } catch (e) {
+                            setErrorPageMsg(e instanceof Error ? e.message : "Failed");
+                          }
+                        }}
+                        className="p-1 text-dark-300 hover:text-danger-500 transition-colors"
+                        title="Remove"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-end gap-3 flex-wrap">
+                <div>
+                  <label className="block text-xs font-medium text-dark-200 mb-1">HTTP Code</label>
+                  <select
+                    value={errorPageCode}
+                    onChange={(e) => setErrorPageCode(e.target.value)}
+                    className="px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm text-dark-100 font-mono"
+                  >
+                    {[400, 401, 403, 404, 410, 429, 500, 502, 503, 504].map((c) => (
+                      <option key={c} value={String(c)}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-xs font-medium text-dark-200 mb-1">Page Path</label>
+                  <input
+                    type="text"
+                    value={errorPagePath}
+                    onChange={(e) => setErrorPagePath(e.target.value)}
+                    placeholder="/404.html"
+                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 outline-none"
+                  />
+                </div>
+                <button
+                  onClick={async () => {
+                    if (!errorPagePath.trim()) return;
+                    setErrorPageMsg("");
+                    try {
+                      await api.post(`/sites/${id}/error-pages`, {
+                        code: parseInt(errorPageCode, 10),
+                        path: errorPagePath.trim(),
+                      });
+                      setErrorPagePath("");
+                      loadErrorPages();
+                      setErrorPageMsg(`Saved custom ${errorPageCode} error page`);
+                    } catch (e) {
+                      setErrorPageMsg(e instanceof Error ? e.message : "Failed");
+                    }
+                  }}
+                  className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 transition-colors"
+                >
+                  Save
+                </button>
+              </div>
+              {errorPageMsg && (
+                <p className={`text-xs ${errorPageMsg.includes("Failed") || errorPageMsg.includes("failed") ? "text-danger-400" : "text-rust-400"}`}>
+                  {errorPageMsg}
                 </p>
               )}
             </div>
