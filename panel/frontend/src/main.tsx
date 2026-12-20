@@ -109,6 +109,7 @@ const MigrationWizard = lazyRetry(() => import("./pages/Migration"));
 const ResellerUsers = lazyRetry(() => import("./pages/ResellerUsers"));
 const Resellers = lazyRetry(() => import("./pages/Resellers"));
 const BackupOrchestrator = lazyRetry(() => import("./pages/BackupOrchestrator"));
+const AccountBackups = lazyRetry(() => import("./pages/AccountBackups"));
 const PublicStatusPage = lazyRetry(() => import("./pages/PublicStatusPage"));
 const SecretsManager = lazyRetry(() => import("./pages/SecretsManager"));
 const Notifications = lazyRetry(() => import("./pages/Notifications"));
@@ -167,6 +168,7 @@ createRoot(document.getElementById("root")!).render(
               <Route path="/users" element={<Users />} />
               <Route path="/container-policies" element={<ContainerPolicies />} />
               <Route path="/backup-orchestrator" element={<BackupOrchestrator />} />
+              <Route path="/account-backups" element={<AccountBackups />} />
               {/* Incidents live in Monitoring's Status Page tab, so land there
                   rather than on the default Monitors tab. `resolveTab` clamps a
                   non-admin back to Monitors, so this is safe for both roles. */}
