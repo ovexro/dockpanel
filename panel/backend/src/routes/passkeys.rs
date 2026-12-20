@@ -980,6 +980,7 @@ pub async fn auth_complete(
     .bind(&user_agent)
     .execute(&state.db)
     .await;
+    super::auth::record_last_login(&state.db, user.id, &ip).await;
 
     // Audit log
     crate::services::activity::log_activity(

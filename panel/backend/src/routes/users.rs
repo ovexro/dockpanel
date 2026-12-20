@@ -29,7 +29,17 @@ pub struct UpdateUserRequest {
     pub password: Option<String>,
 }
 
-#[derive(serde::Serialize, sqlx::FromRow)]
+#[derive(serde::Serialize, Clone)]
+pub struct UserLockoutInfo {
+    pub locked_until: chrono::DateTime<chrono::Utc>,
+    pub remaining_seconds: i64,
+    pub attempt_count: i32,
+    pub trigger_ip: String,
+    pub last_user_agent: Option<String>,
+    pub active_lockouts: i64,
+}
+
+#[derive(serde::Serialize)]
 pub struct UserResponse {
     pub id: Uuid,
     pub email: String,
@@ -42,23 +52,95 @@ pub struct UserResponse {
     /// would be a button that refuses on most of the list — the shape this panel
     /// keeps having to remove.
     pub totp_enabled: bool,
+    pub last_login_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_login_ip: Option<String>,
+    pub active_session_count: i64,
+    pub locked: bool,
+    pub lockout_info: Option<UserLockoutInfo>,
 }
 
-/// GET /api/users — List all users (admin only).
+#[derive(sqlx::FromRow)]
+struct UserListRow {
+    id: Uuid,
+    email: String,
+    role: String,
+    reseller_id: Option<Uuid>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    site_count: i64,
+    totp_enabled: bool,
+    last_login_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_login_ip: Option<String>,
+    active_session_count: i64,
+    locked_until: Option<chrono::DateTime<chrono::Utc>>,
+    lockout_attempts: Option<i32>,
+    lockout_ip: Option<String>,
+    lockout_ua: Option<String>,
+    active_lockout_count: i64,
+}
+
+/// GET /api/users — List all users (admin only), including lockout status, last login
+/// and active session count.
 pub async fn list(
     State(state): State<AppState>,
     AdminUser(_claims): AdminUser,
 ) -> Result<Json<Vec<UserResponse>>, ApiError> {
 
-    let users: Vec<UserResponse> = sqlx::query_as(
+    let rows: Vec<UserListRow> = sqlx::query_as(
         "SELECT u.id, u.email, u.role, u.reseller_id, u.created_at, \
          COALESCE((SELECT COUNT(*) FROM sites WHERE user_id = u.id), 0) as site_count, \
-         u.totp_enabled \
-         FROM users u ORDER BY u.created_at ASC",
+         u.totp_enabled, \
+         u.last_login_at, u.last_login_ip, \
+         COALESCE((SELECT COUNT(*) FROM user_sessions WHERE user_id = u.id), 0) AS active_session_count, \
+         lo.locked_until, lo.attempt_count AS lockout_attempts, lo.ip_address AS lockout_ip, \
+         lo.last_user_agent AS lockout_ua, \
+         COALESCE((SELECT COUNT(*) FROM login_lockouts ll \
+                   WHERE (ll.user_id = u.id OR LOWER(ll.email) = LOWER(u.email)) \
+                     AND ll.locked_until > NOW()), 0) AS active_lockout_count \
+         FROM users u \
+         LEFT JOIN LATERAL ( \
+             SELECT locked_until, attempt_count, ip_address, last_user_agent \
+             FROM login_lockouts \
+             WHERE (user_id = u.id OR LOWER(email) = LOWER(u.email)) AND locked_until > NOW() \
+             ORDER BY locked_until DESC LIMIT 1 \
+         ) lo ON TRUE \
+         ORDER BY u.created_at ASC",
     )
     .fetch_all(&state.db)
     .await
     .map_err(|e| internal_error("list users", e))?;
+
+    let now = chrono::Utc::now();
+    let users: Vec<UserResponse> = rows
+        .into_iter()
+        .map(|r| {
+            let lockout_info = match (r.locked_until, r.lockout_ip) {
+                (Some(until), Some(ip)) if until > now => Some(UserLockoutInfo {
+                    locked_until: until,
+                    remaining_seconds: (until - now).num_seconds().max(0),
+                    attempt_count: r.lockout_attempts.unwrap_or(5),
+                    trigger_ip: ip,
+                    last_user_agent: r.lockout_ua,
+                    active_lockouts: r.active_lockout_count.max(1),
+                }),
+                _ => None,
+            };
+            let locked = lockout_info.is_some();
+            UserResponse {
+                id: r.id,
+                email: r.email,
+                role: r.role,
+                reseller_id: r.reseller_id,
+                created_at: r.created_at,
+                site_count: r.site_count,
+                totp_enabled: r.totp_enabled,
+                last_login_at: r.last_login_at,
+                last_login_ip: r.last_login_ip,
+                active_session_count: r.active_session_count,
+                locked,
+                lockout_info,
+            }
+        })
+        .collect();
 
     Ok(Json(users))
 }
@@ -715,9 +797,326 @@ pub async fn remove(
     })))
 }
 
+// ─── Login lockouts & session management ────────────────────────────────────
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct LockoutEntry {
+    pub id: Uuid,
+    pub email: String,
+    pub ip_address: String,
+    pub user_id: Option<Uuid>,
+    pub attempt_count: i32,
+    pub first_attempt_at: chrono::DateTime<chrono::Utc>,
+    pub last_attempt_at: chrono::DateTime<chrono::Utc>,
+    pub locked_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_user_agent: Option<String>,
+}
+
+/// GET /api/users/lockouts — List all currently active login lockouts (admin only).
+pub async fn list_lockouts(
+    State(state): State<AppState>,
+    AdminUser(_claims): AdminUser,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    let rows: Vec<LockoutEntry> = sqlx::query_as(
+        "SELECT id, email, ip_address, user_id, attempt_count, first_attempt_at, \
+         last_attempt_at, locked_until, last_user_agent \
+         FROM login_lockouts \
+         WHERE locked_until > NOW() \
+         ORDER BY locked_until DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("list lockouts", e))?;
+
+    let now = chrono::Utc::now();
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            let remaining = r
+                .locked_until
+                .map(|u| (u - now).num_seconds().max(0))
+                .unwrap_or(0);
+            serde_json::json!({
+                "id": r.id,
+                "email": r.email,
+                "ip_address": r.ip_address,
+                "user_id": r.user_id,
+                "attempt_count": r.attempt_count,
+                "first_attempt_at": r.first_attempt_at,
+                "last_attempt_at": r.last_attempt_at,
+                "locked_until": r.locked_until,
+                "remaining_seconds": remaining,
+                "last_user_agent": r.last_user_agent,
+            })
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+/// POST /api/users/{id}/unlock — Clear all active login and 2FA lockouts for a user (admin only).
+pub async fn unlock(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("unlock user", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    let cleared_ips: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM login_lockouts \
+         WHERE user_id = $1 OR LOWER(email) = LOWER($2) \
+         RETURNING ip_address",
+    )
+    .bind(id)
+    .bind(&user.email)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("unlock user", e))?;
+
+    let ips: Vec<String> = cleared_ips.into_iter().map(|(ip,)| ip).collect();
+    {
+        let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        for ip in &ips {
+            attempts.remove(ip);
+        }
+        attempts.remove(&format!("forgot:{}", user.email.to_lowercase()));
+    }
+    {
+        let mut twofa = state.twofa_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        twofa.remove(&id);
+    }
+
+    let actor_ip = crate::routes::client_ip(&headers);
+    let detail = if ips.is_empty() {
+        "Cleared lockout state".to_string()
+    } else {
+        format!("Cleared {} lockout(s) from IP(s): {}", ips.len(), ips.join(", "))
+    };
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.unlock",
+        Some("user"), Some(&user.email), Some(&detail), actor_ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.unlock", Some(&claims.email), actor_ip.as_deref(),
+        Some("user"), Some(&user.email), Some(&detail), None, "info",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "email": user.email,
+        "cleared_count": ips.len(),
+        "cleared_ips": ips,
+    })))
+}
+
+/// DELETE /api/users/lockouts/{id} — Clear a specific lockout row (admin only).
+pub async fn clear_lockout(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(lockout_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "DELETE FROM login_lockouts WHERE id = $1 RETURNING email, ip_address",
+    )
+    .bind(lockout_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("clear lockout", e))?;
+
+    let (email, locked_ip) = row
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Lockout entry not found"))?;
+
+    {
+        let mut attempts = state.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        attempts.remove(&locked_ip);
+    }
+
+    let actor_ip = crate::routes::client_ip(&headers);
+    let detail = format!("Cleared lockout for {email} (IP {locked_ip})");
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.unlock",
+        Some("user"), Some(&email), Some(&detail), actor_ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.unlock", Some(&claims.email), actor_ip.as_deref(),
+        Some("user"), Some(&email), Some(&detail), None, "info",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "email": email,
+        "ip_address": locked_ip,
+    })))
+}
+
+/// GET /api/users/{id}/sessions — List active sessions for a specific user (admin only).
+pub async fn list_user_sessions(
+    State(state): State<AppState>,
+    AdminUser(_claims): AdminUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let exists: Option<(String,)> = sqlx::query_as("SELECT email FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("list user sessions", e))?;
+    let (email,) = exists.ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    let rows: Vec<(Uuid, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(
+            "SELECT id, ip_address, user_agent, created_at, last_seen_at \
+             FROM user_sessions WHERE user_id = $1 ORDER BY last_seen_at DESC",
+        )
+        .bind(id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| internal_error("list user sessions", e))?;
+
+    let sessions: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(sid, ip, ua, created, seen)| {
+            serde_json::json!({
+                "id": sid,
+                "ip_address": ip,
+                "user_agent": ua,
+                "created_at": created,
+                "last_seen_at": seen,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "user_id": id,
+        "email": email,
+        "sessions": sessions,
+    })))
+}
+
+/// DELETE /api/users/{id}/sessions/{session_id} — Revoke one session for a user (admin only).
+pub async fn revoke_user_session(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path((id, session_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("revoke user session", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    if is_other_admin(&target.role, id, claims.sub) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Cannot revoke sessions for another administrator",
+        ));
+    }
+
+    let row: Option<(String,)> = sqlx::query_as(
+        "DELETE FROM user_sessions WHERE id = $1 AND user_id = $2 RETURNING jti",
+    )
+    .bind(session_id)
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal_error("revoke user session", e))?;
+
+    let (jti,) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Session not found"))?;
+    {
+        let mut blacklist = state.token_blacklist.write().await;
+        blacklist.insert(jti.clone());
+    }
+    let _ = sqlx::query(
+        "INSERT INTO token_blacklist (jti, expires_at) VALUES ($1, NOW() + INTERVAL '2 hours') ON CONFLICT DO NOTHING",
+    )
+    .bind(&jti)
+    .execute(&state.db)
+    .await;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.revoke_session",
+        Some("user"), Some(&target.email), None, ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.revoke_session", Some(&claims.email), ip.as_deref(),
+        Some("user"), Some(&target.email), None, None, "warning",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// DELETE /api/users/{id}/sessions — Revoke ALL active sessions for a user (admin only).
+pub async fn revoke_all_user_sessions_admin(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal_error("revoke all user sessions", e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "User not found"))?;
+
+    if is_other_admin(&target.role, id, claims.sub) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Cannot revoke sessions for another administrator",
+        ));
+    }
+
+    crate::routes::auth::revoke_all_user_sessions(&state, id).await;
+
+    let ip = crate::routes::client_ip(&headers);
+    activity::log_activity(
+        &state.db, claims.sub, &claims.email, "user.revoke_all_sessions",
+        Some("user"), Some(&target.email), None, ip.as_deref(),
+        claims.key_id,
+    )
+    .await;
+    crate::services::security_hardening::audit_log(
+        &state.db, "user.revoke_all_sessions", Some(&claims.email), ip.as_deref(),
+        Some("user"), Some(&target.email), None, None, "warning",
+        claims.key_id,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ok": true, "email": target.email })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockout_remaining_formats_human_readable_minutes() {
+        assert_eq!(crate::routes::auth::format_lockout_remaining(0), "less than 1 minute");
+        assert_eq!(crate::routes::auth::format_lockout_remaining(45), "less than 1 minute");
+        assert_eq!(crate::routes::auth::format_lockout_remaining(61), "2 minutes");
+        assert_eq!(crate::routes::auth::format_lockout_remaining(900), "15 minutes");
+    }
 
     #[test]
     fn the_role_message_names_every_assignable_role() {

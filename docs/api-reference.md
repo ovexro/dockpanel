@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 852 REST endpoints (550 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 857 REST endpoints (555 backend + 302 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -649,6 +649,11 @@ Create a webhook integration.
 | POST | `/api/users/{id}/reset-password` | Set a new password for a user |
 | POST | `/api/users/{id}/toggle-suspend` | Suspend or restore a user |
 | POST | `/api/users/{id}/reset-2fa` | Clear a user's 2FA enrolment |
+| GET | `/api/users/lockouts` | List active login lockouts |
+| DELETE | `/api/users/lockouts/{id}` | Clear one lockout |
+| POST | `/api/users/{id}/unlock` | Clear all lockouts for a user |
+| GET/DELETE | `/api/users/{id}/sessions` | List or revoke a user's sessions |
+| DELETE | `/api/users/{id}/sessions/{session_id}` | Revoke one session |
 
 ### Teams (7)
 

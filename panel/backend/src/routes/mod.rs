@@ -1110,10 +1110,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/container-policies/{user_id}/usage", get(docker_apps::policy_usage))
         // Users (admin)
         .route("/api/users", get(users::list).post(users::create))
+        .route("/api/users/lockouts", get(users::list_lockouts))
+        .route("/api/users/lockouts/{id}", delete(users::clear_lockout))
         .route("/api/users/{id}", put(users::update).delete(users::remove))
         .route("/api/users/{id}/toggle-suspend", post(users::toggle_suspend))
         .route("/api/users/{id}/reset-password", post(users::reset_password))
         .route("/api/users/{id}/reset-2fa", post(users::reset_2fa))
+        .route("/api/users/{id}/unlock", post(users::unlock))
+        .route("/api/users/{id}/sessions", get(users::list_user_sessions).delete(users::revoke_all_user_sessions_admin))
+        .route("/api/users/{id}/sessions/{session_id}", delete(users::revoke_user_session))
         // Sites
         .route("/api/sites", get(sites::list).post(sites::create))
         // Read-only, admin-only, and the ONLY site read that looks past

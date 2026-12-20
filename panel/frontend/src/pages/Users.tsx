@@ -3,6 +3,15 @@ import { Link, Navigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../api";
 
+interface UserLockoutInfo {
+  locked_until: string;
+  remaining_seconds: number;
+  attempt_count: number;
+  trigger_ip: string;
+  last_user_agent?: string | null;
+  active_lockouts: number;
+}
+
 interface User {
   id: string;
   email: string;
@@ -10,6 +19,32 @@ interface User {
   created_at: string;
   site_count: number;
   totp_enabled: boolean;
+  last_login_at?: string | null;
+  last_login_ip?: string | null;
+  active_session_count: number;
+  locked: boolean;
+  lockout_info?: UserLockoutInfo | null;
+}
+
+interface LockoutEntry {
+  id: string;
+  email: string;
+  ip_address: string;
+  attempt_count: number;
+  remaining_seconds: number;
+}
+
+interface UserSession {
+  id: string;
+  ip_address?: string | null;
+  user_agent?: string | null;
+  created_at: string;
+  last_seen_at: string;
+}
+
+function formatRemaining(secs: number): string {
+  const mins = Math.max(1, Math.ceil(secs / 60));
+  return `${mins}m left`;
 }
 
 export default function Users() {
@@ -18,6 +53,7 @@ export default function Users() {
   // lets the mount spend its requests on a 403 first.
   if (authUser?.role !== "admin") return <Navigate to="/" replace />;
   const [users, setUsers] = useState<User[]>([]);
+  const [lockouts, setLockouts] = useState<LockoutEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showCreate, setShowCreate] = useState(false);
@@ -36,11 +72,19 @@ export default function Users() {
   const [resettingPw, setResettingPw] = useState(false);
   const [reset2faTarget, setReset2faTarget] = useState<string | null>(null);
   const [resetting2fa, setResetting2fa] = useState(false);
+  const [unlockingId, setUnlockingId] = useState<string | null>(null);
+  const [sessionsTarget, setSessionsTarget] = useState<User | null>(null);
+  const [sessionsList, setSessionsList] = useState<UserSession[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
 
   const loadUsers = async () => {
     try {
-      const data = await api.get<User[]>("/users");
+      const [data, lockoutData] = await Promise.all([
+        api.get<User[]>("/users"),
+        api.get<LockoutEntry[]>("/users/lockouts").catch(() => []),
+      ]);
       setUsers(data);
+      setLockouts(lockoutData);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load users");
     } finally {
@@ -165,6 +209,84 @@ export default function Users() {
     }
   };
 
+  const handleUnlockUser = async (user: User) => {
+    setUnlockingId(user.id);
+    setMessage({ text: "", type: "" });
+    try {
+      const res = await api.post<{ cleared_count: number; cleared_ips: string[] }>(`/users/${user.id}/unlock`);
+      setMessage({
+        text: `Unlocked ${user.email} (${res.cleared_count} lockout entry cleared${res.cleared_ips.length ? `: ${res.cleared_ips.join(", ")}` : ""})`,
+        type: "success",
+      });
+      loadUsers();
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to unlock user",
+        type: "error",
+      });
+    } finally {
+      setUnlockingId(null);
+    }
+  };
+
+  const handleClearLockoutEntry = async (entry: LockoutEntry) => {
+    setMessage({ text: "", type: "" });
+    try {
+      await api.delete(`/users/lockouts/${entry.id}`);
+      setMessage({ text: `Cleared lockout for ${entry.email} (${entry.ip_address})`, type: "success" });
+      loadUsers();
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to clear lockout",
+        type: "error",
+      });
+    }
+  };
+
+  const openSessions = async (user: User) => {
+    setSessionsTarget(user);
+    setSessionsList([]);
+    setLoadingSessions(true);
+    try {
+      const res = await api.get<{ sessions: UserSession[] }>(`/users/${user.id}/sessions`);
+      setSessionsList(res.sessions);
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to load sessions",
+        type: "error",
+      });
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  const handleRevokeSession = async (userId: string, sessionId: string) => {
+    try {
+      await api.delete(`/users/${userId}/sessions/${sessionId}`);
+      setSessionsList((prev) => prev.filter((s) => s.id !== sessionId));
+      loadUsers();
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to revoke session",
+        type: "error",
+      });
+    }
+  };
+
+  const handleRevokeAllSessions = async (userId: string) => {
+    try {
+      await api.delete(`/users/${userId}/sessions`);
+      setSessionsList([]);
+      setMessage({ text: "All sessions revoked", type: "success" });
+      loadUsers();
+    } catch (e) {
+      setMessage({
+        text: e instanceof Error ? e.message : "Failed to revoke sessions",
+        type: "error",
+      });
+    }
+  };
+
   const isSelf = (id: string) => authUser?.id === id;
 
   if (error) {
@@ -182,7 +304,7 @@ export default function Users() {
       <div className="page-header">
         <div>
           <h1 className="page-header-title">Users</h1>
-          <p className="page-header-subtitle">Manage user accounts and permissions</p>
+          <p className="page-header-subtitle">Manage accounts, lockouts and sessions</p>
         </div>
         <div className="flex items-center gap-2">
           {users.length >= 2 && (
@@ -220,6 +342,34 @@ export default function Users() {
         </div>
       )}
 
+      {lockouts.length > 0 && (
+        <div className="mb-5 bg-danger-500/10 border border-danger-500/30 rounded-lg p-4">
+          <h2 className="text-xs font-mono uppercase tracking-widest text-danger-400 font-semibold mb-2">
+            Active Login Lockouts ({lockouts.length})
+          </h2>
+          <div className="space-y-2">
+            {lockouts.map((lo) => (
+              <div key={lo.id} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-dark-900/70 rounded px-3 py-2 border border-danger-500/20">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-mono text-dark-50 font-medium">{lo.email}</span>
+                  <span className="text-dark-300">from</span>
+                  <span className="font-mono text-warn-400">{lo.ip_address}</span>
+                  <span className="text-danger-400">
+                    {lo.attempt_count} attempts &middot; {formatRemaining(lo.remaining_seconds)}
+                  </span>
+                </div>
+                <button
+                  onClick={() => handleClearLockoutEntry(lo)}
+                  className="px-2.5 py-1 bg-danger-500/20 hover:bg-danger-500/30 text-danger-300 rounded font-medium transition-colors"
+                >
+                  Clear Lockout
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto">
         {loading ? (
           <div className="p-6 space-y-3 animate-pulse">
@@ -241,7 +391,9 @@ export default function Users() {
                 <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-28">Role</th>
                 <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-20">Sites</th>
                 <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-36">Created</th>
-                <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-44">Actions</th>
+                <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-44">Last Login</th>
+                <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-28">Sessions</th>
+                <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-5 py-3 w-56">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-dark-600">
@@ -254,6 +406,14 @@ export default function Users() {
                         <span className="text-sm text-dark-50 font-mono">{user.email}</span>
                         {user.role === "suspended" && (
                           <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-danger-500/15 text-danger-400">Suspended</span>
+                        )}
+                        {user.locked && user.lockout_info && (
+                          <span
+                            title={`Locked by ${user.lockout_info.trigger_ip} (${user.lockout_info.attempt_count} failed attempts)`}
+                            className="inline-flex px-2 py-0.5 rounded-full text-xs font-medium bg-danger-500/20 text-danger-300 border border-danger-500/30"
+                          >
+                            Locked &middot; {formatRemaining(user.lockout_info.remaining_seconds)}
+                          </span>
                         )}
                       </div>
                     </div>
@@ -282,6 +442,25 @@ export default function Users() {
                   </td>
                   <td className="px-5 py-4 text-sm text-dark-200">{user.site_count}</td>
                   <td className="px-5 py-4 text-sm text-dark-200 font-mono">{new Date(user.created_at).toLocaleDateString()}</td>
+                  <td className="px-5 py-4 text-xs text-dark-200 font-mono">
+                    {user.last_login_at ? (
+                      <div>
+                        <div>{new Date(user.last_login_at).toLocaleString()}</div>
+                        {user.last_login_ip && <div className="text-[11px] text-dark-400">{user.last_login_ip}</div>}
+                      </div>
+                    ) : (
+                      <span className="text-dark-400">Never</span>
+                    )}
+                  </td>
+                  <td className="px-5 py-4 text-xs">
+                    <button
+                      onClick={() => openSessions(user)}
+                      className="px-2 py-1 rounded bg-dark-700 hover:bg-dark-600 text-dark-100 font-mono transition-colors"
+                      title="Inspect or revoke active sessions"
+                    >
+                      {user.active_session_count} active
+                    </button>
+                  </td>
                   <td className="px-5 py-4 text-right">
                     {deleteTarget === user.id ? (
                       <div className="flex items-center justify-end gap-1">
@@ -289,7 +468,17 @@ export default function Users() {
                         <button onClick={() => setDeleteTarget(null)} className="px-2 py-1 bg-dark-600 text-dark-200 rounded text-xs">Cancel</button>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-end gap-1">
+                      <div className="flex flex-wrap items-center justify-end gap-1">
+                        {user.locked && (
+                          <button
+                            onClick={() => handleUnlockUser(user)}
+                            disabled={unlockingId === user.id}
+                            className="px-2 py-1 text-xs rounded bg-danger-500 text-white hover:bg-danger-600 transition-colors disabled:opacity-50"
+                            title="Clear login lockout"
+                          >
+                            {unlockingId === user.id ? "Unlocking..." : "Unlock"}
+                          </button>
+                        )}
                         {!isSelf(user.id) && (
                           <>
                             <button
@@ -338,12 +527,31 @@ export default function Users() {
                         {user.role === "suspended" && (
                           <span className="inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-danger-500/15 text-danger-400 shrink-0">Suspended</span>
                         )}
+                        {user.locked && user.lockout_info && (
+                          <span className="inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-danger-500/20 text-danger-300 shrink-0">Locked</span>
+                        )}
                       </div>
                       <span className="text-xs text-dark-300 font-mono">{new Date(user.created_at).toLocaleDateString()}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 ml-2">
                     <button onClick={() => { setEditTarget(user.id); setEditRole(user.role); }} className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${user.role === "admin" ? "bg-accent-600/15 text-accent-400" : user.role === "suspended" ? "bg-danger-500/15 text-danger-400" : "bg-accent-500/15 text-accent-400"}`}>{user.role}</button>
+                    {user.locked && (
+                      <button
+                        onClick={() => handleUnlockUser(user)}
+                        disabled={unlockingId === user.id}
+                        className="px-2 py-1 text-xs rounded bg-danger-500 text-white disabled:opacity-50"
+                      >
+                        {unlockingId === user.id ? "Unlocking..." : "Unlock"}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => openSessions(user)}
+                      className="px-2 py-1 text-xs rounded bg-dark-700 text-dark-100 font-mono"
+                      title="Inspect or revoke active sessions"
+                    >
+                      {user.active_session_count}
+                    </button>
                     {!isSelf(user.id) && (
                       <button
                         onClick={() => handleToggleSuspend(user)}
@@ -477,6 +685,67 @@ export default function Users() {
               >
                 {creating && <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />}
                 {creating ? "Creating..." : "Create User"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Active Sessions dialog */}
+      {sessionsTarget && (
+        <div
+          className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay"
+          role="dialog"
+          aria-labelledby="user-sessions-title"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setSessionsTarget(null);
+          }}
+        >
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-[560px] max-w-[95vw] dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <h3 id="user-sessions-title" className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                Sessions &mdash; {sessionsTarget.email}
+              </h3>
+              {sessionsList.length > 0 && (
+                <button
+                  onClick={() => handleRevokeAllSessions(sessionsTarget.id)}
+                  className="px-2.5 py-1 text-xs bg-danger-500/15 hover:bg-danger-500/25 text-danger-400 rounded"
+                >
+                  Revoke All
+                </button>
+              )}
+            </div>
+            {loadingSessions ? (
+              <div className="py-6 text-center text-sm text-dark-300">Loading sessions...</div>
+            ) : sessionsList.length === 0 ? (
+              <div className="py-6 text-center text-sm text-dark-400">No active sessions.</div>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto">
+                {sessionsList.map((s) => (
+                  <div key={s.id} className="flex items-center justify-between gap-3 bg-dark-900 border border-dark-600 rounded p-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono text-dark-100">{s.ip_address || "unknown IP"}</div>
+                      <div className="text-dark-400 truncate">{s.user_agent || "No user agent"}</div>
+                      <div className="text-[11px] text-dark-400 mt-0.5">
+                        Started {new Date(s.created_at).toLocaleString()} &middot; Seen {new Date(s.last_seen_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleRevokeSession(sessionsTarget.id, s.id)}
+                      className="px-2.5 py-1 bg-danger-500/15 hover:bg-danger-500/25 text-danger-400 rounded shrink-0"
+                    >
+                      Revoke
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex justify-end mt-5">
+              <button
+                onClick={() => setSessionsTarget(null)}
+                className="px-4 py-2 text-sm text-dark-300 border border-dark-600 rounded-lg hover:text-dark-100 hover:border-dark-400 transition-colors"
+              >
+                Close
               </button>
             </div>
           </div>
