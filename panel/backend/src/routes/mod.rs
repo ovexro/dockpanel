@@ -1482,6 +1482,8 @@ pub fn router() -> Router<AppState> {
         // Password Protection
         .route("/api/sites/{id}/password-protect", get(sites::list_protected).post(sites::add_password_protect))
         .route("/api/sites/{id}/password-protect/remove", post(sites::remove_password_protect))
+        .route("/api/sites/{id}/error-pages", get(sites::list_error_pages).post(sites::set_error_page))
+        .route("/api/sites/{id}/error-pages/remove", post(sites::remove_error_page))
         // Domain Aliases
         .route("/api/sites/{id}/aliases", get(sites::list_aliases).post(sites::add_alias))
         .route("/api/sites/{id}/aliases/remove", post(sites::remove_alias))
