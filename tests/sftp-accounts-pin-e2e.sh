@@ -141,7 +141,7 @@ echo
 echo "── D: teardown proves ownership before touching a real Linux account ──"
 must_contain "$OWNERSHIP_FLAT" 'pubfnsftp_user(uid:i32,domain:&str)->Owner' \
   "a dedicated ownership check exists for the SFTP uid resource type"
-must_contain "$SVC_FLAT" 'if!crate::services::ownership::sftp_user(uid,domain).may_delete(){' \
+must_contain "$SVC_FLAT" 'ifcrate::services::ownership::sftp_user(uid,domain).may_delete(){returnOk(());}' \
   "deprovision refuses to proceed unless the marker proves this uid belongs to this domain"
 case "$OWNERSHIP_FLAT" in
   *'crate::services::sftp_accounts::owner_marker_path(uid)'*) ok "the ownership check reads the SAME marker path provision() writes, not a re-derived one" ;;
@@ -207,8 +207,8 @@ must_contain "$SVC_FLAT" 'hand_site(site_dir, username, groupname).await?' \
   "provision() re-owns the real site directory to the new per-site identity"
 must_contain "$SVC_FLAT" 'hand_site(&site_dir,u,g).await' \
   "deprovision() reverts the site directory back to the distro's web owner"
-must_contain "$BACKEND_FLAT" 'ifsite.sftp_enabled&&let(Some(uid),Some(gid))=(site.sftp_uid,site.sftp_gid)' \
-  "build_nginx_body only sends pool_user/pool_group for SFTP-enabled sites"
+must_contain "$BACKEND_FLAT" 'iflet(Some(uid),Some(gid))=(site.sftp_uid,site.sftp_gid){' \
+  "build_nginx_body sends pool_user/pool_group for every site that has its own account (GH #246), not only SFTP-enabled ones"
 
 echo
 echo "── G: the naming convention is duplicated correctly, not merely once ──"
@@ -232,21 +232,16 @@ must_contain "$NGINX_SVC_FLAT" 'unwrap_or(("www-data","www-data"))' \
 echo
 echo "── I: site deletion tears down SFTP before removing the site directory ──"
 DELETE_FLAT=$(flat "$BACKEND")
-must_contain "$DELETE_FLAT" 'if site.sftp_enabled && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)' \
-  "remove() checks for an active SFTP account"
+must_contain "$DELETE_FLAT" 'if let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)' \
+  "remove() checks for the site's own account, with or without an SFTP login"
 must_contain "$DELETE_FLAT" '/sftp/sites/{}/disable' \
   "remove() calls the agent's SFTP disable endpoint"
 
 echo
-echo "── I2: disable_sftp reverts the PHP-FPM pool BEFORE tearing down the account ──"
-# Live-verified bug (fresh-VPS drive, this session): userdel refuses to
-# remove a uid with a running process, and the OLD PHP-FPM pool's workers
-# are still alive under the SFTP uid until the pool is reverted+reloaded.
-# Calling the agent's /sftp/.../disable endpoint (which runs userdel) BEFORE
-# reverting the pool silently failed the account/group removal every time —
-# "disabled" reported success over a half-torn-down box, with nothing in any
-# log pointing at the cause until deprovision()'s userdel/groupdel calls
-# were changed from fire-and-forget to logged (§I3 below).
+echo "── I2: disable_sftp keeps the site's account, so there is no pool to revert (GH #246) ──"
+# Before #246 a disable removed the account, so the pool had to go back to the web
+# user and be reloaded first (userdel refuses a uid that still has workers). Now
+# a disable removes only the SFTP login: files and PHP pool stay the account's.
 DISABLE_FN=$(awk '/^pub async fn disable_sftp\(/{f=1} f&&/^pub async fn /&&!/^pub async fn disable_sftp\(/{exit} f{print}' "$BACKEND")
 if [ -z "$DISABLE_FN" ]; then
   bad "could not extract disable_sftp() from sites.rs — function renamed or moved"
@@ -254,15 +249,20 @@ else
   ok "disable_sftp() extracted (bounded on the next pub async fn)"
 fi
 DISABLE_FN_FLAT=$(printf '%s' "$DISABLE_FN" | tr -d ' \t\n')
-PUT_POS=$(printf '%s' "$DISABLE_FN_FLAT" | grep -bo 'agent.put(&format!("/nginx/sites/{}"' | head -1 | cut -d: -f1)
-POST_POS=$(printf '%s' "$DISABLE_FN_FLAT" | grep -bo '/sftp/sites/{}/disable' | head -1 | cut -d: -f1)
-if [ -z "$PUT_POS" ] || [ -z "$POST_POS" ]; then
-  bad "could not locate both the pool-rebuild call and the disable call inside disable_sftp() to check their order"
-elif [ "$PUT_POS" -lt "$POST_POS" ]; then
-  ok "the PHP-FPM pool/vhost rebuild happens before the agent's SFTP disable call"
-else
-  bad "the agent's SFTP disable call (userdel) happens BEFORE the pool revert — this is the exact live-verified ordering bug (old workers still running as the doomed uid block userdel)"
-fi
+must_contain "$DISABLE_FN_FLAT" '"keep_account":true' \
+  "disable_sftp asks the agent to keep the account"
+case "$DISABLE_FN_FLAT" in
+  *'agent.put(&format!("/nginx/sites/{}"'*) bad "disable_sftp rebuilds the vhost/pool again — the pool must keep running as the site's account" ;;
+  *) ok "disable_sftp does not touch the PHP-FPM pool" ;;
+esac
+case "$DISABLE_FN_FLAT" in
+  *'sftp_uid=NULL'*) bad "disable_sftp clears the uid/gid — the account is still there" ;;
+  *) ok "disable_sftp leaves sftp_uid/sftp_gid set" ;;
+esac
+must_contain "$SVC_FLAT" 'pubasyncfndeprovision_jail(domain:&str,uid:i32,last_sftp_site:bool)' \
+  "the agent has a jail-only teardown that never removes the account"
+must_contain "$ROUTE_FLAT" 'sftp_accounts::deprovision_jail(&domain,body.uid,body.last_sftp_site)' \
+  "the agent's disable route uses it when keep_account is set"
 
 echo
 echo "── I3: a userdel/groupdel failure is an error, so a still-standing account never reads as disabled ──"
@@ -298,24 +298,24 @@ echo "── I4: deprovision() stops this domain's PHP-FPM pool itself — never
 # file and reloading stops the master from wanting workers under this
 # identity at all — pkill stays as a second layer, not the fix by itself.
 must_contain "$SVC_FLAT" 'forlayoutinfpm_pools::layouts().await{letversion=layout.version.as_str();letpool_path=layout.config_path(domain);' \
-  "deprovision() locates and removes this domain's PHP-FPM pool config directly"
+  "remove_account() locates and removes this domain's PHP-FPM pool config directly"
 must_contain "$SVC_FLAT" 'crate::services::nginx::reload_php_fpm(version).await' \
-  "deprovision() reloads php-fpm after removing the pool config, so the master stops respawning workers under this identity"
+  "remove_account() reloads php-fpm after removing the pool config, so the master stops respawning workers under this identity"
 must_contain "$SVC_FLAT" '"pkill",&[]).args(["-9","-u",&uid.to_string()]' \
-  "deprovision() also force-kills any remaining process as a second layer, before userdel"
+  "remove_account() also force-kills any remaining process as a second layer, before userdel"
 # Both the pool removal AND the pkill must happen BEFORE userdel — a
 # mutation reordering either one reproduces a live-verified bug.
-DEPROVISION_FN=$(awk '/^pub async fn deprovision\(/{f=1} f&&/^pub async fn /&&!/^pub async fn deprovision\(/{exit} f{print}' "$AGENT_SVC")
+DEPROVISION_FN=$(awk '/^async fn remove_account\(/{f=1} f&&/^(pub )?async fn /&&!/^async fn remove_account\(/{exit} f{print}' "$AGENT_SVC")
 DEPROVISION_FN_FLAT=$(printf '%s' "$DEPROVISION_FN" | tr -d ' \t\n')
 POOL_REMOVE_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo 'fpm_pools::remove(&pool_path)' | head -1 | cut -d: -f1)
 PKILL_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo '"pkill"' | head -1 | cut -d: -f1)
 USERDEL_POS=$(printf '%s' "$DEPROVISION_FN_FLAT" | grep -bo '"userdel",&\[\]' | head -1 | cut -d: -f1)
 if [ -z "$POOL_REMOVE_POS" ] || [ -z "$PKILL_POS" ] || [ -z "$USERDEL_POS" ]; then
-  bad "could not locate the pool removal, pkill, and userdel inside deprovision() to check their order"
+  bad "could not locate the pool removal, pkill, and userdel inside remove_account() to check their order"
 elif [ "$POOL_REMOVE_POS" -lt "$USERDEL_POS" ] && [ "$PKILL_POS" -lt "$USERDEL_POS" ]; then
-  ok "both the PHP-FPM pool removal and pkill run before userdel inside deprovision()"
+  ok "both the PHP-FPM pool removal and pkill run before userdel inside remove_account()"
 else
-  bad "userdel does not run strictly after BOTH the pool removal and pkill inside deprovision() — this ordering is what the live-verified fix depends on"
+  bad "userdel does not run strictly after BOTH the pool removal and pkill inside remove_account() — this ordering is what the live-verified fix depends on"
 fi
 
 echo
@@ -371,15 +371,15 @@ echo "── Z: a failed enable undoes the account it just created ──"
 # account, group, jail and a re-owned site folder behind (the backend keeps
 # sftp_enabled = false and the retry takes a NEW uid, so nothing cleaned up).
 # `deprovision` cannot do it: it refuses without the owner marker, written last.
-must_contain "$SVC_FLAT" 'provision_tree(domain,&username,&groupname,uid,&site_dir,&muthanded).await' \
-  "provision runs everything after useradd in one helper it can roll back"
-must_contain "$SVC_FLAT" 'teardown(domain,uid,gid,false,handed).await' \
+must_contain "$SVC_FLAT" 'provision_files(domain,&username,&groupname,uid,&site_dir,&muthanded).await' \
+  "provision_account runs everything after useradd in one helper it can roll back"
+must_contain "$SVC_FLAT" 'remove_account(domain,uid,gid,handed).await' \
   "a failure after useradd tears the new account down, handing the folder back only if it was handed over"
-must_contain "$SVC_FLAT" 'teardown(domain,uid,gid,last_sftp_site,true).await' \
-  "deprovision still ends in the same teardown"
+must_contain "$SVC_FLAT" 'remove_account(domain,uid,gid,true).await' \
+  "deprovision still ends in the same account removal"
 # deprovision's marker check must come BEFORE its teardown call: teardown has none
 case "$SVC_FLAT" in
-  *'may_delete(){'*'teardown(domain,uid,gid,last_sftp_site,true).await'*) ok "deprovision checks the owner marker before it tears anything down" ;;
+  *'may_delete(){'*'teardown_jail(domain,uid,last_sftp_site).await?;remove_account(domain,uid,gid,true).await'*) ok "deprovision checks the owner marker before it tears anything down" ;;
   *) bad "deprovision no longer checks the owner marker before teardown" ;;
 esac
 
@@ -388,11 +388,11 @@ echo "── Y: a failed enable on the backend side undoes the agent's account �
 # The agent had already created the account when a later step failed: a failed
 # `UPDATE sites` left an enabled OS account behind sftp_enabled = false; a
 # failed pool rebuild left sftp_enabled = true over files its pool cannot write.
-must_contain "$BACKEND_FLAT" 'undo_sftp_enable(&state,&agent,&site,uid,gid,false).await' \
+must_contain "$BACKEND_FLAT" 'undo_account_step(&state,&agent,&half,false,had_account).await' \
   "a failed UPDATE sites after the agent enabled the account tears the account down"
-must_contain "$BACKEND_FLAT" 'undo_sftp_enable(&state,&agent,&site,uid,gid,true).await' \
+must_contain "$BACKEND_FLAT" 'undo_account_step(&state,&agent,&half,true,had_account).await' \
   "a failed pool rebuild reverts the pool, the account and the DB row"
-must_contain "$BACKEND_FLAT" 'fnundo_sftp_enable' \
+must_contain "$BACKEND_FLAT" 'asyncfnundo_account_step' \
   "the shared undo helper exists"
 
 echo
@@ -414,10 +414,39 @@ echo "── W: a jail root that cannot be made root-owned 0755 fails the enable
 # sshd's ChrootDirectory refuses every login unless the jail root is root-owned
 # and not group/world writable. chown/chmod results were discarded, so the enable
 # reported success over an account that could never log in.
-must_contain "$SVC_FLAT" 'secure_jail_root(&jail).await?' \
-  "provision_tree stops when the jail root cannot be secured"
+must_contain "$SVC_FLAT" 'secure_jail_root(&jail_root(domain)).await?' \
+  "build_jail stops when the jail root cannot be secured"
 must_contain "$SVC_FLAT" 'secure_jail_root(&new_jail).await?' \
   "a domain rename stops when the new jail root cannot be secured"
+
+echo
+echo "── V: every PHP site has its own account; SFTP is only the login on top (GH #246) ──"
+must_contain "$SVC_FLAT" 'pubasyncfnprovision_account(domain:&str,uid:i32,gid:i32)' \
+  "the agent can make an account with no jail and no SFTP login"
+must_contain "$SVC_FLAT" 'pubasyncfnprovision_jail(domain:&str,uid:i32)' \
+  "the SFTP login is a separate step on an existing account"
+# joining the shared group is what makes sshd chroot a user: it belongs to the jail step only
+USERADD_FN=$(awk '/^fn useradd_args\(/{f=1} f{print} f&&/^}/{exit}' "$AGENT_SVC" | tr -d ' \t\n')
+case "$USERADD_FN" in
+  *'"-G"'*|*'SFTP_GROUP'*) bad "useradd puts every new account in the shared sftp group — each would get a chroot login" ;;
+  *) ok "useradd does not add the account to the shared sftp group" ;;
+esac
+must_contain "$SVC_FLAT" '.args(["-a",username,SFTP_GROUP])' \
+  "the jail step adds the account to the shared group (gpasswd: safe while its workers run)"
+must_contain "$ROUTE_FLAT" '"/sftp/sites/{domain}/account"' \
+  "the agent exposes the account-only endpoint"
+must_contain "$BACKEND_FLAT" 'asyncfngive_site_account(' \
+  "the backend has one helper that gives a site its account"
+must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,updated).await' \
+  "a newly created PHP site gets its own account"
+must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,new_site).await' \
+  "a cloned PHP site gets its own account"
+MIG2=panel/backend/migrations/20261221000001_site_account_semantics.sql
+if [ -f "$MIG2" ] && grep -q 'sftp_enabled = false' "$MIG2" && grep -q 'sftp_uid = NULL' "$MIG2"; then
+  ok "a migration clears the stale uid of sites whose account an older disable removed"
+else
+  bad "no migration clears stale sftp_uid/sftp_gid of sites with SFTP off — build_nginx_body would run their pool as a deleted user"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

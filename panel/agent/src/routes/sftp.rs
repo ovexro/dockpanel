@@ -1,4 +1,4 @@
-//! Agent-side endpoints for per-site SFTP accounts (GH #108). Thin: all the
+//! Agent-side endpoints for per-site accounts and their SFTP login (GH #108, #246). Thin: all the
 //! actual provisioning/teardown logic lives in `services::sftp_accounts`, so
 //! this file is only request validation + response shaping, matching every
 //! other route module here.
@@ -33,6 +33,9 @@ struct DisableRequest {
     /// Whether this was the last SFTP-enabled site on the box — decided by
     /// the backend from the `sites` table, never re-derived here.
     last_sftp_site: bool,
+    /// Switch SFTP off but keep the site's own account (files and PHP pool).
+    #[serde(default)]
+    keep_account: bool,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +51,33 @@ async fn resync_auto_update(domain: &str) {
     }
 }
 
+/// POST /sftp/sites/{domain}/account
+///
+/// Give the site its own account, without an SFTP login. A site that already has
+/// this very account is left as it is, so a retried request is harmless.
+async fn create_account(
+    Path(domain): Path<String>,
+    Json(body): Json<EnableRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !is_valid_domain(&domain) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
+    }
+    match sftp_accounts::account_of(&domain) {
+        Some(uid) if uid == body.uid => return Ok(Json(serde_json::json!({ "ok": true }))),
+        Some(uid) => return Err(err(StatusCode::CONFLICT, &format!("{domain} already has account uid {uid}"))),
+        None => {}
+    }
+    sftp_accounts::provision_account(&domain, body.uid, body.gid)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    resync_auto_update(&domain).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// POST /sftp/sites/{domain}/enable
+///
+/// Switch SFTP on. A site that has an account gets only the login; one that has
+/// none gets both.
 async fn enable(
     Path(domain): Path<String>,
     Json(body): Json<EnableRequest>,
@@ -56,14 +85,20 @@ async fn enable(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
-    sftp_accounts::provision(&domain, body.uid, body.gid)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    match sftp_accounts::account_of(&domain) {
+        Some(uid) if uid == body.uid => sftp_accounts::provision_jail(&domain, body.uid).await,
+        Some(uid) => return Err(err(StatusCode::CONFLICT, &format!("{domain} already has account uid {uid}"))),
+        None => sftp_accounts::provision(&domain, body.uid, body.gid).await,
+    }
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     resync_auto_update(&domain).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// POST /sftp/sites/{domain}/disable
+///
+/// Take the SFTP login away. The account goes with it unless `keep_account`; this
+/// is also how a site's account is removed when the site is deleted.
 async fn disable(
     Path(domain): Path<String>,
     Json(body): Json<DisableRequest>,
@@ -71,9 +106,12 @@ async fn disable(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
-    sftp_accounts::deprovision(&domain, body.uid, body.gid, body.last_sftp_site)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    if body.keep_account {
+        sftp_accounts::deprovision_jail(&domain, body.uid, body.last_sftp_site).await
+    } else {
+        sftp_accounts::deprovision(&domain, body.uid, body.gid, body.last_sftp_site).await
+    }
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     resync_auto_update(&domain).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -97,6 +135,7 @@ async fn set_password(
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/sftp/sites/{domain}/account", post(create_account))
         .route("/sftp/sites/{domain}/enable", post(enable))
         .route("/sftp/sites/{domain}/disable", post(disable))
         .route("/sftp/sites/{domain}/password", post(set_password))

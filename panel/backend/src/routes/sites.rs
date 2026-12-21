@@ -571,6 +571,7 @@ pub async fn create(
                 .fetch_one(&state.db)
                 .await
                 .map_err(|e| internal_error("create sites", e))?;
+            let updated = own_account_for_new_php_site(&state, &agent, updated).await;
 
             if let Some(port) = effective_proxy_port {
                 block_app_port(&agent, port, &body.domain).await;
@@ -2367,14 +2368,12 @@ pub async fn remove(
         ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
     }
 
-    // Tear down the SFTP account (if any) BEFORE the site directory itself is
+    // Tear down the site's account and its SFTP login (if any) BEFORE the site directory itself is
     // removed below — detaching the bind mount and reverting ownership on a
     // directory that is about to be deleted anyway is redundant work, but it
     // keeps `deprovision`'s contract simple (it always leaves the box in a
     // fully-reverted state) rather than growing a delete-vs-disable branch.
-    if site.sftp_enabled
-        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
-    {
+    if let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) {
         let last_sftp_site: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
         )
@@ -3264,6 +3263,7 @@ pub async fn clone_site(
 
     agent.put(&format!("/nginx/sites/{target_domain}?new_site=true"), nginx_body).await
         .map_err(|e| agent_error("Nginx config", e))?;
+    let new_site = own_account_for_new_php_site(&state, &agent, new_site).await;
 
     activity::log_activity(&state.db, claims.sub, &claims.email, "site.clone",
         Some("site"), Some(target_domain), Some(&source.domain), None, claims.key_id).await;
@@ -4143,28 +4143,36 @@ pub async fn purge_redis_cache(
     })))
 }
 
-/// Undo a half-finished `enable_sftp`: the agent already created the account
-/// and re-owned the folder, so a later failure must not leave an enabled OS
-/// account behind a site the panel calls "not enabled" (or a site whose files
-/// belong to an account its PHP pool does not run as). Best effort and in the
-/// same order as `disable_sftp`: pool back to the web user first (only when
-/// the rebuild was attempted), then the agent teardown, then the DB row.
-/// Failures are logged; the original error is what the caller returns.
-async fn undo_sftp_enable(
+/// Undo a half-finished `enable_sftp`, or a half-finished [`give_site_account`].
+///
+/// With `keep_account` the site already had its account before the failed step,
+/// so only the SFTP login is taken away again. Without it the agent created the
+/// account and re-owned the folder in the failed step, so a later failure must
+/// not leave an OS account behind a site the panel does not know about (or a
+/// site whose files belong to an account its PHP pool does not run as): the pool
+/// goes back to the web user first (only when the rebuild was attempted), then
+/// the agent teardown, then the DB row. Failures are logged; the original error is
+/// what the caller returns.
+async fn undo_account_step(
     state: &AppState,
     agent: &crate::services::agent::AgentHandle,
     site: &Site,
-    uid: i32,
-    gid: i32,
     pool_touched: bool,
+    keep_account: bool,
 ) {
-    if pool_touched
-        && let Err(e) = agent.put(
+    let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) else {
+        return;
+    };
+    if pool_touched && !keep_account {
+        let mut before = site.clone();
+        before.sftp_uid = None;
+        before.sftp_gid = None;
+        if let Err(e) = agent.put(
             &format!("/nginx/sites/{}", site.domain),
-            build_nginx_body(site),
-        ).await
-    {
-        tracing::warn!("SFTP enable undo: pool revert for {} failed: {e}", site.domain);
+            build_nginx_body(&before),
+        ).await {
+            tracing::warn!("Account undo: pool revert for {} failed: {e}", site.domain);
+        }
     }
     let others: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
@@ -4175,16 +4183,98 @@ async fn undo_sftp_enable(
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
     if let Err(e) = agent.post(
         &format!("/sftp/sites/{}/disable", site.domain),
-        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": others == 0 })),
+        Some(serde_json::json!({
+            "uid": uid, "gid": gid, "last_sftp_site": others == 0, "keep_account": keep_account,
+        })),
     ).await {
-        tracing::warn!("SFTP enable undo: agent teardown for {} failed: {e}", site.domain);
+        tracing::warn!("Account undo: agent teardown for {} failed: {e}", site.domain);
     }
-    if let Err(e) = sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
+    let reset = if keep_account {
+        "UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1"
+    } else {
+        "UPDATE sites SET sftp_enabled = false, sftp_uid = NULL, sftp_gid = NULL, updated_at = NOW() WHERE id = $1"
+    };
+    if let Err(e) = sqlx::query(reset).bind(site.id).execute(&state.db).await {
+        tracing::warn!("Account undo: db reset for {} failed: {e}", site.domain);
+    }
+}
+
+/// Give a PHP site its own OS account, so its code runs as a uid of its own and
+/// cannot read another tenant's files (GH #246). No SFTP login comes with it.
+///
+/// Returns the site with its ids set; a site that has an account already is
+/// returned as it is. The uid comes from `sftp_id_seq`, as for SFTP.
+pub(crate) async fn give_site_account(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) -> Result<Site, ApiError> {
+    if site.sftp_uid.is_some() {
+        return Ok(site.clone());
+    }
+    let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| internal_error("allocate site uid", e))?;
+    let (uid, gid) = (allocated, allocated);
+
+    agent.post(
+        &format!("/sftp/sites/{}/account", site.domain),
+        Some(serde_json::json!({ "uid": uid, "gid": gid })),
+    ).await.map_err(|e| agent_error("Site account", e))?;
+
+    let mut updated = site.clone();
+    updated.sftp_uid = Some(uid);
+    updated.sftp_gid = Some(gid);
+    if let Err(e) = sqlx::query("UPDATE sites SET sftp_uid = $1, sftp_gid = $2, updated_at = NOW() WHERE id = $3")
+        .bind(uid)
+        .bind(gid)
         .bind(site.id)
         .execute(&state.db)
         .await
     {
-        tracing::warn!("SFTP enable undo: db reset for {} failed: {e}", site.domain);
+        undo_account_step(state, agent, &updated, false, false).await;
+        return Err(internal_error("site account", e));
+    }
+    // The pool takes the new owner on the next vhost rebuild.
+    if let Err(e) = agent.put(
+        &format!("/nginx/sites/{}", site.domain),
+        build_nginx_body(&updated),
+    ).await {
+        undo_account_step(state, agent, &updated, true, false).await;
+        return Err(agent_error("Site account pool rebuild", e));
+    }
+    resync_site_crons(&state.db, agent, site.id, &site.domain).await;
+    tracing::info!("{} now runs as its own account (uid={uid})", site.domain);
+    Ok(updated)
+}
+
+/// A new PHP site starts with its own account (GH #246). Not fatal: when it
+/// cannot be made the site works as it did before, on the shared web user, and
+/// the operator is told so.
+async fn own_account_for_new_php_site(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: Site,
+) -> Site {
+    if site.runtime != "php" {
+        return site;
+    }
+    match give_site_account(state, agent, &site).await {
+        Ok(owned) => owned,
+        Err(e) => {
+            tracing::warn!(
+                "{} could not get its own account and runs as the shared web user: {}",
+                site.domain, e.1.0
+            );
+            notifications::notify_panel(
+                &state.db, Some(site.user_id),
+                &format!("{} shares the web user", site.domain),
+                "The site could not get its own system account, so its PHP runs as the shared web user. See the panel log.",
+                "warning", "site", Some(&format!("/sites/{}", site.id)),
+            ).await;
+            site
+        }
     }
 }
 
@@ -4223,11 +4313,19 @@ pub async fn enable_sftp(
 
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
-    let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| internal_error("allocate sftp uid", e))?;
-    let (uid, gid) = (allocated, allocated);
+    // A site that has its own account (every new PHP site, see
+    // `give_site_account`) gets only the login; any other gets both.
+    let had_account = site.sftp_uid.is_some() && site.sftp_gid.is_some();
+    let (uid, gid) = match (site.sftp_uid, site.sftp_gid) {
+        (Some(uid), Some(gid)) => (uid, gid),
+        _ => {
+            let (allocated,): (i32,) = sqlx::query_as("SELECT nextval('sftp_id_seq')::int")
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| internal_error("allocate sftp uid", e))?;
+            (allocated, allocated)
+        }
+    };
 
     agent.post(
         &format!("/sftp/sites/{}/enable", site.domain),
@@ -4241,7 +4339,9 @@ pub async fn enable_sftp(
         .execute(&state.db)
         .await
     {
-        undo_sftp_enable(&state, &agent, &site, uid, gid, false).await;
+        let mut half = site.clone();
+        (half.sftp_uid, half.sftp_gid) = (Some(uid), Some(gid));
+        undo_account_step(&state, &agent, &half, false, had_account).await;
         return Err(internal_error("enable sftp", e));
     }
 
@@ -4256,7 +4356,9 @@ pub async fn enable_sftp(
         &format!("/nginx/sites/{}", site.domain),
         build_nginx_body(&updated_site),
     ).await {
-        undo_sftp_enable(&state, &agent, &site, uid, gid, true).await;
+        let mut half = site.clone();
+        (half.sftp_uid, half.sftp_gid) = (Some(uid), Some(gid));
+        undo_account_step(&state, &agent, &half, true, had_account).await;
         return Err(agent_error("SFTP nginx/pool rebuild", e));
     }
     resync_site_crons(&state.db, &agent, id, &site.domain).await;
@@ -4277,8 +4379,8 @@ pub async fn enable_sftp(
     Ok(Json(serde_json::json!({ "ok": true, "sftp_enabled": true })))
 }
 
-/// POST /api/sites/{id}/sftp/disable — Tear down a site's SFTP account and
-/// revert its content directory back to the shared `www-data` identity.
+/// POST /api/sites/{id}/sftp/disable — Switch a site's SFTP login off. The site
+/// keeps its own account (its files and PHP pool), see `give_site_account`.
 pub async fn disable_sftp(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -4315,28 +4417,14 @@ pub async fn disable_sftp(
     .await
     .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
 
-    // Revert the PHP-FPM pool (and reload it) BEFORE tearing down the SFTP
-    // account — live-verified this ordering matters: `userdel` refuses to
-    // remove a uid with a running process, and the OLD pool's workers are
-    // still alive under the SFTP uid at this point. `php-fpm reload` starts
-    // fresh www-data-owned workers and gracefully stops the old ones, so by
-    // the time the agent's disable endpoint runs, nothing is running as the
-    // uid it is about to delete. The other order (userdel first) silently
-    // failed the account/group removal every time, with no error surfaced
-    // anywhere — `deprovision()`'s userdel/groupdel calls are themselves
-    // best-effort (matching every other cleanup step in that function), so
-    // the failure produced a clean "disabled" response over a half-torn-down
-    // box.
-    let mut updated_site = site.clone();
-    updated_site.sftp_enabled = false;
-    agent.put(
-        &format!("/nginx/sites/{}", site.domain),
-        build_nginx_body(&updated_site),
-    ).await.map_err(|e| agent_error("SFTP nginx/pool revert", e))?;
-
+    // Only the login goes. The site keeps its own account: its files stay its
+    // own and its PHP-FPM pool keeps running as it, so there is no pool to revert
+    // and no uid to wait out (GH #246).
     agent.post(
         &format!("/sftp/sites/{}/disable", site.domain),
-        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0 })),
+        Some(serde_json::json!({
+            "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0, "keep_account": true,
+        })),
     ).await.map_err(|e| agent_error("SFTP disable", e))?;
 
     sqlx::query("UPDATE sites SET sftp_enabled = false, updated_at = NOW() WHERE id = $1")
@@ -4696,9 +4784,9 @@ pub(crate) fn build_nginx_body(site: &crate::models::Site) -> serde_json::Value 
     if site.runtime == "proxy" || site.runtime == "node" || site.runtime == "python" {
         body["proxy_port"] = serde_json::json!(site.proxy_port);
     }
-    if site.sftp_enabled
-        && let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid)
-    {
+    // The account, not the SFTP login, decides who the pool runs as: every site
+    // with its own account runs as it (GH #246).
+    if let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) {
         // Backend and agent are separate binaries — this naming convention is
         // duplicated (not shared code) on the agent side in
         // `services::sftp_accounts::{sftp_username, sftp_groupname}`, which is

@@ -260,8 +260,8 @@ fn serialise_package_ops(argv: &mut Vec<std::ffi::OsString>) -> bool {
 /// labelling tools (`restorecon`/`setfiles` run as `setfiles_t`). All are
 /// short-lived and none daemonises.
 const DOMAIN_TRANSITIONING: &[&str] = &[
-    "useradd", "usermod", "userdel", "groupadd", "groupmod", "groupdel", "restorecon", "setfiles",
-    "semanage",
+    "useradd", "usermod", "userdel", "groupadd", "groupmod", "groupdel", "gpasswd", "restorecon",
+    "setfiles", "semanage",
 ];
 
 /// What the shell runs, with the real command as `"$@"`.
@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     fn domain_transitioning_binaries_are_wrapped_for_pipe_capture() {
-        for bin in ["useradd", "groupadd", "usermod", "restorecon", "setfiles", "semanage"] {
+        for bin in ["useradd", "groupadd", "usermod", "gpasswd", "restorecon", "setfiles", "semanage"] {
             let mut cmd = safe_command_unsandboxed(bin, &[]);
             cmd.args(["-x", "$6$salt"]);
             pipe_capture(&mut cmd.argv);
