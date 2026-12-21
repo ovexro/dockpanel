@@ -506,13 +506,21 @@ pub async fn provision_account(domain: &str, uid: i32, gid: i32) -> Result<(), S
     Ok(())
 }
 
+/// `-r`: a system group. Without it `groupadd` takes the number after the highest
+/// group in use, and once sites have accounts that is the next gid the panel's
+/// sequence hands out (measured on a VPS: `sftp_sites` got 30004, and the next
+/// site's own group then failed with "GID already exists").
+fn shared_group_args() -> [&'static str; 2] {
+    ["-r", SFTP_GROUP]
+}
+
 /// The SFTP login of a site that has an account: the jail tree, its bind mount,
 /// membership of the shared group, and the sshd drop-in. The site's files and
 /// pool are not touched.
 pub async fn provision_jail(domain: &str, uid: i32) -> Result<(), String> {
     let username = sftp_username(uid);
     // Shared secondary group — idempotent, ignore "already exists".
-    let _ = safe_command_unsandboxed("groupadd", &[]).args([SFTP_GROUP]).output().await;
+    let _ = safe_command_unsandboxed("groupadd", &[]).args(shared_group_args()).output().await;
     let result = build_jail(domain, &username).await;
     if result.is_err() {
         // Half a jail is worse than none: it may leave a mount over the site.
@@ -602,6 +610,7 @@ async fn provision_files(
     // `pool_user`/`pool_group` on the next vhost rebuild).
     *handed = true;
     hand_site(site_dir, username, groupname).await?;
+    close_site_root(site_dir).await?;
 
     // Owner marker — written last, only once every step above has actually
     // succeeded, so a marker on disk is never a promise this function did not
@@ -626,11 +635,8 @@ async fn provision_files(
 /// git runs as root there and refuses (or the next deploy discards) anything
 /// another account owns. A `.git` that is not root's is the site's own file.
 fn handover_runs(site_dir: &std::path::Path, user: &str, group: &str) -> Vec<Vec<String>> {
-    use std::os::unix::fs::MetadataExt;
     let owner = format!("{user}:{group}");
-    let root_repo = std::fs::symlink_metadata(site_dir.join(".git"))
-        .is_ok_and(|m| m.is_dir() && m.uid() == 0);
-    handover_plan(site_dir, &owner, group, root_repo)
+    handover_plan(site_dir, &owner, group, has_root_repo(site_dir))
 }
 
 fn handover_plan(site_dir: &std::path::Path, owner: &str, group: &str, root_repo: bool) -> Vec<Vec<String>> {
@@ -667,6 +673,73 @@ async fn hand_site(site_dir: &str, user: &str, group: &str) -> Result<(), String
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
+    }
+    Ok(())
+}
+
+/// Mode of a site folder that only its own account and the web server may enter.
+const SITE_ROOT_CLOSED: u32 = 0o750;
+/// What every site folder was before it had an account of its own.
+const SITE_ROOT_OPEN: u32 = 0o755;
+
+fn has_root_repo(site_dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(site_dir.join(".git")).is_ok_and(|m| m.is_dir() && m.uid() == 0)
+}
+
+/// Shut the site folder to every other account: `owner:<web group> 0750`.
+///
+/// A uid of its own is not enough. Files a site writes are world-readable (nginx
+/// has to read the static ones), so another tenant's PHP read them all (measured
+/// on a VPS: `file_get_contents` and `scandir` of a neighbour's site worked from a
+/// pool running as a different uid). Nothing can be reached without entering this
+/// folder, so closing it closes the whole tree: the web server gets in as the
+/// group, the site as the owner, everyone else not at all.
+///
+/// A Git Deploy site keeps a root-owned folder, which its own account could not
+/// enter at 0750, so that one stays as it is.
+async fn close_site_root(site_dir: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(site_dir);
+    if has_root_repo(dir) {
+        tracing::warn!("{site_dir} keeps a root-owned repository: its folder stays open to other accounts");
+        return Ok(());
+    }
+    let (_, web_group) = crate::services::host_env::php_site_owner();
+    set_root_access(site_dir, Some(web_group), SITE_ROOT_CLOSED).await
+}
+
+/// Undo [`close_site_root`] for a site going back to the shared web user. Only a
+/// folder at the mode that function sets: anything else was changed by hand.
+async fn reopen_site_root(site_dir: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let closed = std::fs::metadata(site_dir)
+        .is_ok_and(|m| m.permissions().mode() & 0o7777 == SITE_ROOT_CLOSED);
+    if !closed {
+        return;
+    }
+    if let Err(e) = set_root_access(site_dir, None, SITE_ROOT_OPEN).await {
+        tracing::warn!("{e}");
+    }
+}
+
+async fn set_root_access(site_dir: &str, group: Option<&str>, mode: u32) -> Result<(), String> {
+    if let Some(group) = group {
+        let out = safe_command_unsandboxed("chgrp", &[])
+            .args([group, site_dir])
+            .output()
+            .await
+            .map_err(|e| format!("chgrp failed to run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("chgrp {group} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    }
+    let out = safe_command_unsandboxed("chmod", &[])
+        .args([&format!("{mode:o}"), site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chmod failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("chmod {mode:o} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
 }
@@ -773,6 +846,7 @@ async fn remove_account(domain: &str, uid: i32, gid: i32, revert_owner: bool) ->
         if let Err(e) = hand_site(&site_dir, u, g).await {
             tracing::warn!("{e}");
         }
+        reopen_site_root(&site_dir).await;
     }
 
     // 2. The app service back to the web user BEFORE the account goes: the unit
@@ -1072,6 +1146,13 @@ mod tests {
     /// An account is not an SFTP login. Joining the shared group is what makes
     /// sshd chroot a user, so `useradd` must leave it to `provision_jail`: an
     /// account made with it would be one half-built login per PHP site.
+    /// The shared group is made after the first sites already have accounts, so
+    /// it must stay out of the 30000+ range the per-site gids are drawn from.
+    #[test]
+    fn the_shared_group_is_a_system_group() {
+        assert_eq!(super::shared_group_args(), ["-r", "sftp_sites"]);
+    }
+
     #[test]
     fn a_new_account_is_not_in_the_sftp_group() {
         let args = super::useradd_args(30001, "sftpg30001", "/var/dockpanel-sftp/example.com", "sftp30001");
