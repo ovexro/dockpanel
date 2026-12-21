@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed — every new PHP site runs as its own system account (#246)
+
+A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, and a clone, now gets its own system account the moment it is created: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.
+
+Sites that already exist are not touched by this release: they keep running as the shared web user until they are isolated (a per-site action and an administrator's bulk run are planned), and a site that already has SFTP keeps the folder mode it has. Git Deploy sites keep a root-owned folder and stay open to other accounts. Proven on a Debian 13 VPS: a neighbour's PHP could read and list the folder with only the uid change, and was denied once the folder was closed; WordPress installed and served, cron ran as the account, rename and clone followed the account, a chrooted SFTP login read and wrote the site, and a delete left no account, group, marker, jail or pool. Not yet run on the RHEL family.
+
+### Fixed — the shared SFTP group could take the number of the next site's own group
+
+`sftp_sites` was created without a number, so once sites had accounts it took the next free one, which was the next number the panel hands out, and that site's own group then failed with "GID already exists". It is now a system group.
+
 ## [2.272.0]
 
 ### Fixed — the installer says why it stopped when GitHub's API quota is spent

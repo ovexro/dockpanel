@@ -52,7 +52,7 @@ client met a refusal on a page they were in fact entitled to use.
 
 ## What runs as root
 
-A cron job or a deploy script runs as the site's own user (`www-data`, or the site's SFTP account) unless an
+A cron job or a deploy script runs as the site's own user (the site's own account, or `www-data` for an older site that has not been isolated yet) unless an
 administrator ticks **Run as root** on it, which is possible only on a site whose **owner** is an
 administrator. The tick belongs to the command it was given for: changing the command clears it unless it is
 ticked again. Tick it only when the job needs root, because anyone who can change a file it runs then
