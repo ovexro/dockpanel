@@ -600,6 +600,84 @@ fn link_shared(
     Ok(())
 }
 
+/// Make `public` a link to `target` that already belongs to the site's user when
+/// it appears: built under a temporary name, owned, then renamed into place.
+fn link_public(
+    site: &PinnedDir,
+    target: &str,
+    owner: Option<(u32, u32)>,
+    release_id: &str,
+) -> std::io::Result<()> {
+    let name = format!("public.tmp.{release_id}");
+    site.remove(&name)?;
+    let tmp = site.entry(&name)?;
+    std::os::unix::fs::symlink(target, &tmp)?;
+    let placed = match owner {
+        Some((uid, gid)) => std::os::unix::fs::lchown(&tmp, Some(uid), Some(gid)),
+        None => Ok(()),
+    }
+    .and_then(|()| site.entry("public"))
+    .and_then(|public| std::fs::rename(&tmp, public));
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
+}
+
+/// Give the links an atomic deploy serves through, and what they point at, to
+/// the site's user. Every site vhost refuses a link whose owner is not its
+/// target's (`disable_symlinks if_not_owner`), and root makes both `public` and
+/// the copies under `shared/`.
+///
+/// The link goes to the SITE's user, never to whoever owns what it resolves to:
+/// a repository can ship `public` as a link into another site.
+async fn align_link_owners(
+    site: &PinnedDir,
+    site_dir: &str,
+    user: &crate::services::site_user::SiteUser,
+) -> Result<(), String> {
+    if let Ok(shared) = site.child("shared", false) {
+        let path = shared.proc_path().join(".");
+        owner_step("chown", &["-R", "--from=root", &user.owner(), &path.to_string_lossy()]).await?;
+    }
+    let public = site.entry("public").map_err(|e| e.to_string())?;
+    let ours = format!("{site_dir}/current/public");
+    if std::fs::read_link(&public).is_ok_and(|to| to == Path::new(&ours)) {
+        std::os::unix::fs::lchown(&public, Some(user.uid), Some(user.gid))
+            .map_err(|e| format!("Could not give the public link to {}: {e}", user.name))?;
+    }
+    Ok(())
+}
+
+/// Run at agent start, before the vhosts on disk learn to refuse a link owned by
+/// someone else: atomic deploys made by earlier versions left root's links.
+pub async fn heal_link_owners() {
+    let Ok(sites) = std::fs::read_dir(WEBROOT) else {
+        return;
+    };
+    for entry in sites.flatten() {
+        let dir = entry.path();
+        // Only the atomic layout: elsewhere a folder called `shared` is the
+        // site's own business.
+        if !std::fs::symlink_metadata(dir.join("current")).is_ok_and(|m| m.is_symlink())
+            || !dir.join("releases").is_dir()
+        {
+            continue;
+        }
+        let site_dir = dir.to_string_lossy().into_owned();
+        let Some(user) = crate::services::site_user::of_path(&dir) else {
+            continue;
+        };
+        let healed = match PinnedDir::open(&dir) {
+            Ok(site) => align_link_owners(&site, &site_dir, &user).await,
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = healed {
+            tracing::warn!("Could not give the deploy links of {site_dir} to {}: {e}", user.name);
+        }
+    }
+}
+
 /// Run one `cp` of [`copy_from_previous`], failing with its own stderr.
 async fn cp_step(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let out = safe_command("cp")
@@ -902,6 +980,17 @@ pub async fn atomic_deploy(
         }
     }
 
+    // Everything the new release serves changes hands BEFORE it goes live: the
+    // vhost refuses a link whose owner is not its target's, so a release handed
+    // over after the swap answers 403 until the hand-over ends. Same split as the
+    // non-atomic path: `.git` stays root's, which is how `list_releases` reads the
+    // commit hash back.
+    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
+    let user = crate::services::site_user::of_path(Path::new(&site_dir));
+    if let Some(user) = &user {
+        align_link_owners(&site, &site_dir, user).await?;
+    }
+
     // Atomic symlink swap: ln -sfn (create temp link then rename for atomicity)
     swap_current(&site, &release_dir, &release_id)?;
     output_buf.push_str(&format!("==> Activated release {release_id}\n"));
@@ -924,14 +1013,8 @@ pub async fn atomic_deploy(
                 std::fs::rename(&public_link, &backup_dir)
                     .map_err(|e| format!("Could not move the existing public/ aside: {e}"))?;
                 output_buf.push_str("==> Migrated existing public/ to shared/_pre_atomic_public_backup\n");
-            } else {
-                if let Err(e) = std::fs::remove_file(&public_link)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(format!("Could not replace the public link: {e}"));
-                }
             }
-            std::os::unix::fs::symlink(&public_target, &public_link)
+            link_public(&site, &public_target, user.as_ref().map(|u| u.ids()), &release_id)
                 .map_err(|e| format!("Could not link public to the new release: {e}"))?;
             output_buf.push_str("==> Created public → current/public symlink\n");
         }
@@ -956,12 +1039,6 @@ pub async fn atomic_deploy(
             );
         }
     }
-
-    // Ensure correct ownership. Same split as the non-atomic path: this release
-    // has always been handed to www-data wholesale, which is why `list_releases`
-    // could never read its commit hash back without an ownership exception — and
-    // why an exception was there to be lifted at all.
-    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
 
     // Clean up old releases (keep N most recent)
     for old in expired_releases(&releases, keep_releases) {

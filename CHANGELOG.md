@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a link in one site could serve another site's file (#246)
+
+nginx follows symbolic links, and it can read every site. A site's own user could point a link in its `public/` folder at a file of another site and download it through the web server, even a file that user could not read itself (measured on a Debian 13 VPS: 200 with the other site's content). Every site vhost now carries `disable_symlinks if_not_owner`, so a link is served only when the link and what it points to have the same owner. Vhosts already on disk get the line when the agent starts.
+
+A link you made yourself inside a site, owned by a different user than its target (for example one created as `root` that points at a file of the site's user), now answers 404. Give the link the target's owner (`chown -h user:group link`) to serve it again.
+
+Git Deploy with zero-downtime releases makes such links itself, so it now gives the `public` link and everything under `shared/` to the site's user, before the new release goes live. Deploys made by earlier versions are corrected when the agent starts. Before this, `shared/` stayed owned by `root`, so the application could not write into a shared folder that the deploy had just created.
+
 ### Changed — every new PHP site runs as its own system account (#246)
 
 A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, a clone, a staging site, a PHP site brought in by a migration import, and a site switched from static to PHP now get their own system account: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.

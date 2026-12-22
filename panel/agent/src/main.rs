@@ -125,6 +125,12 @@ async fn main() {
     // finish before the agent starts serving vhost writes of its own.
     services::nginx::retrofit_static_denies().await;
 
+    // Every site vhost refuses a link owned by someone other than its target (the
+    // templates say so; this brings the ones on disk along). Links first: an
+    // atomic deploy from an earlier version is root's, and would answer 403.
+    services::deploy::heal_link_owners().await;
+    services::nginx::retrofit_symlink_guard().await;
+
     // Single-writer version-disclosure hardening: ensure the global nginx
     // drop-in and PHP expose_php = Off ini exist at startup (covering
     // panel hosts, remote fleet members, and manually installed PHP versions).

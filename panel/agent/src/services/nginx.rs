@@ -455,20 +455,77 @@ pub fn patch_static_vhost(body: &str) -> Option<String> {
 /// so one unrelated broken vhost would otherwise make this revert edits it made
 /// correctly and blame itself for a fault it did not cause.
 pub async fn retrofit_static_denies() {
-    let dir = std::path::Path::new(sites_dir());
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    retrofit_vhosts(
+        &[sites_dir()],
+        |body, _| patch_static_vhost(body),
+        "static-vhost deny",
+    )
+    .await;
+}
 
-    let mut candidates: Vec<(std::path::PathBuf, String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("conf") {
-            continue;
+/// The site folder behind a `root` line that serves `domain`'s own files.
+fn served_site_dir<'a>(line: &'a str, domain: &str) -> Option<&'a str> {
+    let root = line.trim().strip_prefix("root ")?.strip_suffix(';')?.trim();
+    let site = root.strip_suffix("/public").or_else(|| root.strip_suffix("/pub"))?;
+    (site.strip_prefix("/var/www/") == Some(domain)).then_some(site)
+}
+
+/// Add the templates' symlink refusal to a vhost written before they had it.
+/// `None` when nothing is missing, or when the file already states its own
+/// `disable_symlinks`.
+pub fn patch_symlink_guard(body: &str, domain: &str) -> Option<String> {
+    if body.lines().any(|line| line.trim_start().starts_with("disable_symlinks ")) {
+        return None;
+    }
+    let mut patched = String::with_capacity(body.len() + 128);
+    let mut changed = false;
+    for line in body.split_inclusive('\n') {
+        patched.push_str(line);
+        if let Some(site) = served_site_dir(line, domain) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if !line.ends_with('\n') {
+                patched.push('\n');
+            }
+            patched.push_str(&format!("{indent}disable_symlinks if_not_owner from={site};\n"));
+            changed = true;
         }
-        if path.file_name().and_then(|n| n.to_str()) == Some("dockpanel-panel.conf") {
+    }
+    changed.then_some(patched)
+}
+
+/// Retrofit [`patch_symlink_guard`] onto site vhosts already on disk. Without it
+/// a site keeps serving, through a link its own user made, a file that user
+/// cannot read (measured: another site's file, 200), until something re-renders
+/// its vhost. A disabled site's parked vhost comes back as it was, so it is
+/// patched too.
+pub async fn retrofit_symlink_guard() {
+    let uses_sites_enabled = std::path::Path::new("/etc/nginx/sites-enabled").is_dir();
+    let mut dirs = vec![sites_dir_for(uses_sites_enabled)];
+    let parked = parked_dir_for(uses_sites_enabled);
+    if !dirs.contains(&parked) {
+        dirs.push(parked);
+    }
+    retrofit_vhosts(&dirs, patch_symlink_guard, "symlink guard").await;
+}
+
+/// Rewrite the site vhosts `patch` has something to add to, keeping the result
+/// only if `nginx -t` accepts it.
+async fn retrofit_vhosts(dirs: &[&str], patch: fn(&str, &str) -> Option<String>, what: &str) {
+    let mut candidates: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+    for entry in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(domain) = name
+            .strip_suffix(".conf")
+            .or_else(|| name.strip_suffix(".conf.disabled"))
+        else {
+            continue;
+        };
+        if name == "dockpanel-panel.conf" {
             continue;
         }
         let Ok(body) = std::fs::read_to_string(&path) else { continue };
-        let Some(patched) = patch_static_vhost(&body) else { continue };
+        let Some(patched) = patch(&body, domain) else { continue };
         candidates.push((path, body, patched));
     }
 
@@ -481,7 +538,7 @@ pub async fn retrofit_static_denies() {
         Ok(out) if out.success => {}
         _ => {
             tracing::warn!(
-                "Skipping the static-vhost deny retrofit on {} vhost(s): nginx -t already fails, \
+                "Skipping the {what} retrofit on {} vhost(s): nginx -t already fails, \
                  so a post-edit check could not tell my change from the existing fault",
                 candidates.len()
             );
@@ -491,7 +548,7 @@ pub async fn retrofit_static_denies() {
 
     let mut written: Vec<(std::path::PathBuf, String)> = Vec::new();
     for (path, previous, patched) in &candidates {
-        let tmp = path.with_extension("conf.retrofit");
+        let tmp = std::path::PathBuf::from(format!("{}.retrofit", path.display()));
         if std::fs::write(&tmp, patched)
             .and_then(|_| std::fs::rename(&tmp, path))
             .is_ok()
@@ -499,7 +556,7 @@ pub async fn retrofit_static_denies() {
             written.push((path.clone(), previous.clone()));
         } else {
             std::fs::remove_file(&tmp).ok();
-            tracing::warn!("Could not retrofit denies onto {}", path.display());
+            tracing::warn!("Could not retrofit the {what} onto {}", path.display());
         }
     }
     if written.is_empty() {
@@ -513,7 +570,7 @@ pub async fn retrofit_static_denies() {
                 .map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().to_string())
                 .collect();
             tracing::info!(
-                "Retrofitted dotfile/.php denies onto {} static vhost(s): {}",
+                "Retrofitted the {what} onto {} vhost(s): {}",
                 written.len(),
                 names.join(", ")
             );
@@ -524,7 +581,7 @@ pub async fn retrofit_static_denies() {
                 restore_or_remove(&path.to_string_lossy(), Some(previous));
             }
             tracing::error!(
-                "nginx -t rejected the static-vhost deny retrofit — all {} file(s) reverted, \
+                "nginx -t rejected the {what} retrofit — all {} file(s) reverted, \
                  sites untouched",
                 written.len()
             );
@@ -1822,6 +1879,41 @@ mod tests {
     // template fix does not reach a vhost already written, and the site that
     // most needs it — one switched from php to static — is exactly a vhost
     // already written.
+
+    /// Both templates state it once per server block that serves a site folder,
+    /// and a vhost from before them is brought to the same line.
+    #[test]
+    fn a_vhost_that_serves_a_site_refuses_a_foreign_link() {
+        for template in [
+            include_str!("../templates/nginx/http.conf"),
+            include_str!("../templates/nginx/https.conf"),
+        ] {
+            let guard = "disable_symlinks if_not_owner from={{ root }}/{{ domain }};";
+            assert_eq!(template.matches(guard).count(), 1);
+        }
+
+        let old = "server {\n    server_name a.example;\n    root /var/www/a.example/public;\n}\n";
+        let patched = patch_symlink_guard(old, "a.example").expect("a candidate");
+        assert_eq!(
+            patched,
+            "server {\n    server_name a.example;\n    root /var/www/a.example/public;\n    \
+             disable_symlinks if_not_owner from=/var/www/a.example;\n}\n"
+        );
+        assert!(patch_symlink_guard(&patched, "a.example").is_none(), "idempotent");
+
+        let magento = old.replace("/public;", "/pub;");
+        assert!(patch_symlink_guard(&magento, "a.example").is_some());
+        // Not a site's own folder: an operator's vhost, the ACME root, another
+        // domain's folder, and a setting someone already made.
+        for (body, domain) in [
+            ("server {\n    root /var/www/acme;\n}\n", "a.example"),
+            ("server {\n    root /srv/a.example/public;\n}\n", "a.example"),
+            (old, "example"),
+            (&*old.replace("server {\n", "server {\n    disable_symlinks off;\n"), "a.example"),
+        ] {
+            assert!(patch_symlink_guard(body, domain).is_none(), "{body}");
+        }
+    }
 
     const STATIC_VHOST: &str = "server {\n    listen 80;\n    server_name a.example;\n    root /var/www/a.example/public;\n    index index.html index.htm;\n\n    location / {\n        try_files $uri $uri/ =404;\n    }\n}\n";
 
