@@ -614,22 +614,28 @@ pub async fn import_site_files(
     // Create destination
     std::fs::create_dir_all(&dest).map_err(|e| format!("Failed to create {dest}: {e}"))?;
 
-    // Copy files with rsync
-    let output = safe_command("rsync")
-        .args(["-a", "--delete", &format!("{source}/"), &format!("{dest}/")])
-        .output()
-        .await
-        .map_err(|e| format!("rsync failed: {e}"))?;
-
-    if !output.status.success() {
-        // Fall back to cp -a
-        let output2 = safe_command("cp")
-            .args(["-a", &format!("{source}/."), &dest])
-            .output()
-            .await
-            .map_err(|e| format!("cp failed: {e}"))?;
-        if !output2.status.success() {
-            return Err(format!("File copy failed: {}", String::from_utf8_lossy(&output2.stderr)));
+    // The contents only: the archive's folder carries its own owner and mode
+    // (a cPanel `public_html` is 0750), which would shut the web server out.
+    if let Err(rsync_error) = crate::services::staging::mirror_contents(&source, &dest).await {
+        // Fall back to cp -a (a host without rsync).
+        let entries = crate::services::staging::remove_extra_entries(
+            Path::new(&source),
+            Path::new(&dest),
+        )?;
+        if !entries.is_empty() {
+            let output = safe_command("cp")
+                .args(["-a", "--"])
+                .args(&entries)
+                .arg(&dest)
+                .output()
+                .await
+                .map_err(|e| format!("cp failed: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "File copy failed: {rsync_error}; {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
         }
     }
 

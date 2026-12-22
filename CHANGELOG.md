@@ -8,11 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed — every new PHP site runs as its own system account (#246)
 
-A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, a clone, and a site switched from static to PHP now get their own system account: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.
+A PHP site without SFTP ran its code as the shared web user, so one site's PHP could read the files of every other such site. A new PHP site, a clone, a staging site, a PHP site brought in by a migration import, and a site switched from static to PHP now get their own system account: its files belong to that account, its PHP-FPM pool runs as it, and the site folder is closed to every other account (`0750`, group = the web server's, so nginx still serves it). SFTP is now only the optional login on top of that account: switching it on adds the jail, switching it off removes the jail and the password and keeps the account, so a site no longer falls back to the shared user when SFTP is turned off. Deleting the site removes the account.
 
 Sites that already exist are not touched by this release: they keep running as the shared web user until they are isolated (a per-site action and an administrator's bulk run are planned), and a site that already has SFTP keeps the folder mode it has. Git Deploy sites keep a root-owned folder and stay open to other accounts. Proven on a Debian 13 VPS: a neighbour's PHP could read and list the folder with only the uid change, and was denied once the folder was closed; WordPress installed and served, cron ran as the account, rename and clone followed the account, a chrooted SFTP login read and wrote the site, and a delete left no account, group, marker, jail or pool. Run again on AlmaLinux 9 with SELinux enforcing, upgrading from 2.272.0: the same held, plus sessions, a WordPress upload, and an SFTP account made by 2.272.0.
 
 On Debian and Ubuntu, PHP on the shared web user can still reach an account site's PHP-FPM socket (nginx runs as that same user), so sites are fully separated from each other only once none of them is left on the shared user.
+
+### Fixed — staging sync and push, migration import and restore rewrote the site folder's owner and mode
+
+- Staging **Sync** and **Push to Prod** copied the source folder's own owner and mode onto the target folder, not only its contents. With per-site accounts that reopened the live site to other accounts, or shut a site's own PHP out of its folder. Only the contents are copied now.
+- A migration import did the same to the site's `public/` folder, which then had the owner and mode found in the archive.
+- Restoring a backup made before a site had its own account put the folder back to its old, open mode. The folder is closed again after a restore.
+- An imported PHP site did not record its PHP version; it does now.
+- On Debian and Ubuntu, a PHP site with no recorded version (imported by an earlier release, or created through the API without one) stayed on the shared PHP socket, so it ran as the web user even when it had an account of its own, and could not write its own files. It gets its own pool at the next rebuild of its web server configuration.
+- Deleting a staging site now removes its system account and SFTP login, as deleting any other site does.
 
 ### Fixed — on the RHEL family, shared-pool PHP could run code as a site with its own account
 

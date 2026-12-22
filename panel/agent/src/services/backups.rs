@@ -1814,7 +1814,7 @@ async fn restore_inner(
     //    --no-same-owner prevents uid/gid hijacking. The payload is excluded so
     //    a site restored from a v1 archive does not gain a .dockpanel-backup
     //    directory full of database dumps under its document root.
-    let output = tokio::time::timeout(
+    let extraction = tokio::time::timeout(
         std::time::Duration::from_secs(300),
         restore_tar()
             .args([
@@ -1827,7 +1827,12 @@ async fn restore_inner(
             .kill_on_drop(true)
             .output(),
     )
-    .await
+    .await;
+
+    // Before anything can return: a failed or timed-out tar has unpacked too.
+    crate::services::sftp_accounts::reclose_site_root(domain).await;
+
+    let output = extraction
     .map_err(|_| "Restore timed out (5 minutes)".to_string())?
     .map_err(|e| format!("Failed to run tar: {e}"))?;
 

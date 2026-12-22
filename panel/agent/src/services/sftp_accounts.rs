@@ -708,6 +708,33 @@ async fn close_site_root(site_dir: &str) -> Result<(), String> {
     set_root_access(site_dir, Some(web_group), SITE_ROOT_CLOSED).await
 }
 
+/// Shut a site folder again after something that writes the folder's own entry:
+/// a restore unpacks the archive's `./`, mode included, so an archive made before
+/// the site had an account reopened it. The owner is set too, so a folder an
+/// older version handed to the web user does not shut its own account out.
+pub async fn reclose_site_root(domain: &str) {
+    let site_dir = format!("/var/www/{domain}");
+    let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
+        return;
+    };
+    if has_root_repo(std::path::Path::new(&site_dir)) {
+        return;
+    }
+    let (_, web_group) = crate::services::host_env::php_site_owner();
+    let owner = format!("{}:{web_group}", user.name);
+    match safe_command_unsandboxed("chown", &[]).args([&owner, &site_dir]).output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => tracing::warn!(
+            "chown {owner} {site_dir} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => tracing::warn!("chown failed to run: {e}"),
+    }
+    if let Err(e) = set_root_access(&site_dir, None, SITE_ROOT_CLOSED).await {
+        tracing::warn!("{e}");
+    }
+}
+
 /// Undo [`close_site_root`] for a site going back to the shared web user. Only a
 /// folder at the mode that function sets: anything else was changed by hand.
 async fn reopen_site_root(site_dir: &str) {

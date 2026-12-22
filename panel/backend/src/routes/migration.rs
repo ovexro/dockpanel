@@ -618,6 +618,8 @@ pub async fn import(
     // domain — an app's domain lives only in a container label, so no SQL leg can
     // see it. That needs the registry rather than this task's single handle.
     let claim_agents = state.agents.clone();
+    // A site's own account is made through the same helper as everywhere else.
+    let task_state = state.clone();
 
     tokio::spawn(async move {
         let mut results = serde_json::json!({
@@ -727,6 +729,7 @@ pub async fn import(
             let runtime = &site_item.runtime;
             let mut nginx_body = serde_json::json!({ "runtime": runtime });
             let mut needs_config: Option<String> = None;
+            let mut php_version: Option<String> = None;
 
             if runtime == "php" {
                 match agent.get("/php/versions").await {
@@ -745,6 +748,8 @@ pub async fn import(
                             Some(ver) => {
                                 nginx_body["php_socket"] =
                                     serde_json::json!(format!("unix:/run/php/php{ver}-fpm.sock"));
+                                // Stored on the row: every later vhost rebuild reads it.
+                                php_version = Some(ver);
                             }
                             None => {
                                 needs_config = Some(
@@ -798,20 +803,21 @@ pub async fn import(
             // Status is 'error' rather than 'active' when no vhost was written —
             // nothing serves this domain yet, and 'active' would say otherwise.
             let initial_status = if needs_config.is_some() { "error" } else { "active" };
-            let site_result = sqlx::query_as::<_, (Uuid,)>(
-                "INSERT INTO sites (user_id, server_id, domain, runtime, status) \
-                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            let site_result = sqlx::query_as::<_, crate::models::Site>(
+                "INSERT INTO sites (user_id, server_id, domain, runtime, status, php_version) \
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
             )
             .bind(user_id)
             .bind(server_id)
             .bind(domain)
             .bind(runtime)
             .bind(initial_status)
+            .bind(&php_version)
             .fetch_one(&db)
             .await;
 
-            let site_id = match site_result {
-                Ok((sid,)) => sid,
+            let site = match site_result {
+                Ok(site) => site,
                 Err(e) => {
                     let msg = format!("DB insert failed for {domain}: {e}");
                     tracing::error!("{msg}");
@@ -821,8 +827,17 @@ pub async fn import(
                     continue;
                 }
             };
+            let site_id = site.id;
 
             imported_sites.push((domain.to_ascii_lowercase(), site_id));
+
+            // Its own account (GH #246), before the copy: a copy that fails must
+            // not leave a served site on the shared web user, and the agent hands
+            // the copied files to whoever owns the site. A site left without a
+            // vhost has no pool to run as one yet.
+            if needs_config.is_none() {
+                crate::routes::sites::own_account_for_new_php_site(&task_state, &agent, site).await;
+            }
 
             // 3. Copy files via agent
             let import_body = serde_json::json!({

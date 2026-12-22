@@ -448,6 +448,28 @@ must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,updated
   "a newly created PHP site gets its own account"
 must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,new_site).await' \
   "a cloned PHP site gets its own account"
+STAGING_FLAT=$(flat panel/backend/src/routes/staging.rs)
+IMPORT_FLAT=$(flat panel/backend/src/routes/migration.rs)
+must_contain "$STAGING_FLAT" 'own_account_for_new_php_site(&state,&agent,updated).await' \
+  "a PHP staging site gets its own account"
+case "$IMPORT_FLAT" in
+  *'own_account_for_new_php_site(&task_state,&agent,site).await'*'"/migration/import-site"'*) ok "an imported PHP site gets its own account before its files are copied" ;;
+  *) bad "an imported PHP site does not get its own account before the file copy" ;;
+esac
+must_contain "$STAGING_FLAT" 'remove_site_account(&state,&agent,&staging).await' \
+  "deleting a staging site removes its account"
+# rsync of `source/` also copies the folder's own owner and mode onto the target
+COPIERS=$(flat panel/agent/src/services/staging.rs; flat panel/agent/src/services/migration.rs)
+case "$COPIERS" in
+  *'&source,&target]'*|*'format!("{source}/")'*) bad "a site copy names the source folder itself, which rewrites the target folder's owner and mode" ;;
+  *) ok "site copies take the folder's contents, never the folder's own owner and mode" ;;
+esac
+must_contain "$(flat panel/agent/src/services/migration.rs)" 'crate::services::staging::mirror_contents(&source,&dest).await' \
+  "a migration import copies contents only"
+must_contain "$(flat panel/agent/src/services/backups.rs)" 'crate::services::sftp_accounts::reclose_site_root(domain).await;' \
+  "a restore shuts the site folder again, whatever mode the archive carries"
+must_contain "$(flat panel/agent/src/routes/nginx.rs)" 'letSome(version)=services::pkg::default_php_version().await' \
+  "a PHP site with no stored version still gets a pool, and so its account"
 MIG2=panel/backend/migrations/20261221000001_site_account_semantics.sql
 if [ -f "$MIG2" ] && grep -q 'sftp_enabled = false' "$MIG2" && grep -q 'sftp_uid = NULL' "$MIG2"; then
   ok "a migration clears the stale uid of sites whose account an older disable removed"

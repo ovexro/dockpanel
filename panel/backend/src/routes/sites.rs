@@ -2372,28 +2372,7 @@ pub async fn remove(
         ).await.map_err(|e| tracing::warn!("Best-effort Redis purge failed for {}: {e}", site.domain)).ok();
     }
 
-    // Tear down the site's account and its SFTP login (if any) BEFORE the site directory itself is
-    // removed below — detaching the bind mount and reverting ownership on a
-    // directory that is about to be deleted anyway is redundant work, but it
-    // keeps `deprovision`'s contract simple (it always leaves the box in a
-    // fully-reverted state) rather than growing a delete-vs-disable branch.
-    if let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) {
-        let last_sftp_site: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
-        )
-        .bind(id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in
-        if let Err(e) = agent.post(
-            &format!("/sftp/sites/{}/disable", site.domain),
-            Some(serde_json::json!({
-                "uid": uid, "gid": gid, "last_sftp_site": last_sftp_site.0 == 0,
-            })),
-        ).await {
-            tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
-        }
-    }
+    remove_site_account(&state, &agent, &site).await;
 
     // Remove nginx config + SSL + PHP pool + site files + logs
     let agent_path = format!("/nginx/sites/{}", site.domain);
@@ -4203,6 +4182,35 @@ async fn undo_account_step(
     }
 }
 
+/// Tear down a deleted site's account and its SFTP login, if it has any.
+///
+/// Runs BEFORE the site directory is removed: detaching the bind mount and
+/// reverting ownership on a directory that is about to go is redundant work, but
+/// it keeps `deprovision`'s contract simple (it always leaves the box fully
+/// reverted) rather than growing a delete-vs-disable branch. Best effort.
+pub(crate) async fn remove_site_account(
+    state: &AppState,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+) {
+    let (Some(uid), Some(gid)) = (site.sftp_uid, site.sftp_gid) else {
+        return;
+    };
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+    )
+    .bind(site.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
+    if let Err(e) = agent.post(
+        &format!("/sftp/sites/{}/disable", site.domain),
+        Some(serde_json::json!({ "uid": uid, "gid": gid, "last_sftp_site": others == 0 })),
+    ).await {
+        tracing::warn!("SFTP teardown failed for {} during site deletion — continuing: {e}", site.domain);
+    }
+}
+
 /// Give a PHP site its own OS account, so its code runs as a uid of its own and
 /// cannot read another tenant's files (GH #246). No SFTP login comes with it.
 ///
@@ -4256,7 +4264,7 @@ pub(crate) async fn give_site_account(
 /// A new PHP site starts with its own account (GH #246). Not fatal: when it
 /// cannot be made the site works as it did before, on the shared web user, and
 /// the operator is told so.
-async fn own_account_for_new_php_site(
+pub(crate) async fn own_account_for_new_php_site(
     state: &AppState,
     agent: &crate::services::agent::AgentHandle,
     site: Site,

@@ -299,6 +299,26 @@ pub async fn installed_php_version() -> Option<String> {
     (!major.is_empty() && !minor.is_empty()).then(|| format!("{major}.{minor}"))
 }
 
+/// The version a PHP site runs on when its caller names none.
+///
+/// Such a site is served by the family's default socket, and without a version
+/// no pool of its own is written, so it kept running as the shared web user even
+/// with an account of its own (a migration import used to store no version).
+pub async fn default_php_version() -> Option<String> {
+    match installed_php_version().await {
+        Some(version) => Some(version),
+        // apt: `php-fpm.sock` is the update-alternatives link to one version's.
+        None => version_behind(std::path::Path::new("/run/php/php-fpm.sock")),
+    }
+}
+
+/// `8.4` from a link that ends at `php8.4-fpm.sock`.
+fn version_behind(link: &std::path::Path) -> Option<String> {
+    let real = std::fs::canonicalize(link).ok()?;
+    let version = real.file_name()?.to_str()?.strip_prefix("php")?.strip_suffix("-fpm.sock")?;
+    remi_php_prefix(version).map(|_| version.to_string())
+}
+
 /// Convert a `major.minor` PHP version (`"8.4"`) into its Remi SCL package
 /// prefix (`"php84"`). Returns `None` for any input that is not two ASCII
 /// numeric segments, so callers can safely interpolate the result into package
@@ -1921,5 +1941,24 @@ enabled=1
         );
         assert_eq!(parse_major_minor_versions(""), None);
         assert_eq!(parse_major_minor_versions("Error: no match\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod default_php_tests {
+    use super::version_behind;
+
+    #[test]
+    fn the_default_socket_link_names_its_version() {
+        let dir = std::env::temp_dir().join(format!("dp-php-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("php8.4-fpm.sock"), "").unwrap();
+        std::fs::write(dir.join("www.sock"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("php8.4-fpm.sock"), dir.join("alternative")).unwrap();
+        std::os::unix::fs::symlink(dir.join("alternative"), dir.join("php-fpm.sock")).unwrap();
+        assert_eq!(version_behind(&dir.join("php-fpm.sock")).as_deref(), Some("8.4"));
+        assert_eq!(version_behind(&dir.join("www.sock")), None);
+        assert_eq!(version_behind(&dir.join("missing.sock")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
