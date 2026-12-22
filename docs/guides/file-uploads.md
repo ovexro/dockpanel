@@ -12,7 +12,7 @@ This guide says plainly what it can and cannot do, and what to use instead.
 | Move thousands of files | `rsync` or `scp` over the server's own SSH |
 | Load a database dump into a database | `scp` it to the server, then **Databases → Import** |
 | Move a whole site from another panel | The Migration wizard |
-| Let a customer upload their own site | **Not available yet** — see the end |
+| Let a customer upload their own site | Per-site SFTP — see the end |
 
 ## The file manager's limit is 1.5 MB per file
 
@@ -68,14 +68,17 @@ is more restricted and should not be relied on for this.
 
 ## Moving a real site: use rsync
 
-For anything beyond a few files, copy over the server's own SSH:
+For anything beyond a few files, copy over the server's own SSH. The files must
+end up owned by the site: an [isolated site](site-isolation.md) has an account of
+its own, and handing its folder to the web server's user locks the site out of
+its own files.
 
 ```bash
-# from the machine holding the files
-rsync -avz --progress ./site-files/  root@your-server:/var/www/example.com/public/
+# on the server: who owns this site's files?
+stat -c '%U:%G' /var/www/example.com/public
 
-# then hand ownership to the web server (Debian/Ubuntu)
-chown -R www-data:www-data /var/www/example.com
+# from the machine holding the files, with that answer after --chown
+rsync -avz --chown=USER:GROUP --progress ./site-files/  root@your-server:/var/www/example.com/public/
 ```
 
 ### Put the files in the right directory
@@ -111,16 +114,19 @@ accounts it found so you know what to recreate, and for Plesk and HestiaCP it do
 not even list them. Either way, mailboxes have to be recreated by hand in the Mail
 section.
 
-## Per-site SFTP does not exist yet
+## Letting a customer upload: per-site SFTP
 
-Today there are two ways into a site's files: the file manager, with the limits
-above, and shell access. Both mean the operator does the work.
+The site's owner or an administrator can switch on an SFTP login for one site:
 
-There is no per-site SFTP account, and no per-site system user to hang one on —
-every site's files are owned by the web server user. Giving a customer scoped
-upload access is a decided direction rather than an open question, and it is the
-most-requested missing piece, but it is not built and this guide will not pretend
-otherwise.
+1. Open the site and press **Enable SFTP** on the SFTP Access card.
+2. Press **Reset password** to get the password. The card shows the username.
+3. Connect to the server on port 22 with that username and password. The site's
+   files are under `content/`.
 
-If you are running sites for other people today, the honest answer is that file
-upload is still your job.
+The login is chrooted to that one site and runs as the
+[site's own account](site-isolation.md). It gives file transfer only, no shell.
+**Disable SFTP** removes the login and keeps the account.
+
+It needs the server's `sshd` to accept password logins for that user. Some
+providers' images turn password authentication off, and the login is refused
+there until you allow it.

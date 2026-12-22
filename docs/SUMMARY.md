@@ -9,6 +9,7 @@
   - [Databases](guides/databases.md)
   - [Getting files onto a site](guides/file-uploads.md)
   - [PHP Versions](guides/php-versions.md)
+  - [Site Isolation](guides/site-isolation.md)
   - [WordPress](guides/wordpress.md)
   - [Git Deploy](guides/git-deploy.md)
   - [Email](guides/email.md)

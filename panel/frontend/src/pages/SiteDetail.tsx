@@ -6,6 +6,7 @@ import { statusColors, runtimeLabelsDetailed as runtimeLabels } from "../constan
 import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequisite";
 import PhpVersionPicker from "../components/PhpVersionPicker";
 import SiteAppCard from "../components/SiteAppCard";
+import SiteIsolationCard from "../components/SiteIsolationCard";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -39,6 +40,8 @@ interface Site {
   bot_protection: string;
   sftp_enabled: boolean;
   sftp_uid: number | null;
+  isolated: boolean;
+  isolation_note: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1772,6 +1775,8 @@ export default function SiteDetail() {
         </div>
       )}
 
+      {site.status === "active" && <SiteIsolationCard key={site.id} site={site} onChanged={setSite} />}
+
       {/* SFTP Access */}
       {site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
@@ -1785,9 +1790,9 @@ export default function SiteDetail() {
           </div>
           <div className="p-5 space-y-4">
             <p className="text-sm text-dark-200">
-              Gives this site its own Linux account, chrooted to its own files — nothing outside this
-              site is ever reachable over the connection. Enabling it re-owns the site's existing
-              content directory; this only happens once, when you click Enable.
+              A password login for this site's own account, chrooted to its own files — nothing outside
+              this site is reachable over the connection. On a site that has no account yet, enabling it
+              creates one and re-owns the site's content directory.
             </p>
             {site.sftp_enabled && site.sftp_uid != null && (
               <div className="grid grid-cols-2 gap-3 text-xs font-mono">

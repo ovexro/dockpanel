@@ -4,6 +4,7 @@ import { api } from "../api";
 import { formatDate } from "../utils/format";
 import { statusColors, runtimeLabels } from "../constants";
 import ProvisionLog from "../components/ProvisionLog";
+import IsolationBanner from "../components/IsolationBanner";
 import { PrereqCallout, useDnsPrereq } from "../components/Prerequisite";
 import { FieldHelp, InfoTip } from "../components/FieldHelp";
 import PhpVersionPicker from "../components/PhpVersionPicker";
@@ -197,6 +198,8 @@ export default function Sites() {
           <button onClick={() => setError("")} className="float-right font-bold" aria-label="Close error">&times;</button>
         </div>
       )}
+
+      {isAdmin && <IsolationBanner />}
 
       {/* Provisioning log */}
       {provisioningSiteId && (
