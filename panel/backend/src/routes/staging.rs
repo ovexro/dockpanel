@@ -372,7 +372,7 @@ pub async fn create(
 
     // After the clone, so the account is handed the files too (GH #246).
     let updated =
-        crate::routes::sites::own_account_for_new_php_site(&state, &agent, updated).await;
+        crate::routes::sites::own_account_for_new_site(&state, &agent, updated).await;
 
     tracing::info!(
         "Staging created: {} → {} ({})",

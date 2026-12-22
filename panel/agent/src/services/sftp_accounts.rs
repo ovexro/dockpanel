@@ -186,6 +186,11 @@ pub fn account_of(domain: &str) -> Option<i32> {
         .map(|u| u.uid as i32)
 }
 
+/// The uid and gid of `domain`'s own account.
+pub fn account_ids(domain: &str) -> Result<(i32, i32), String> {
+    dedicated_user(domain).map(|u| (u.uid as i32, u.gid as i32))
+}
+
 fn jail_domain(home: &str) -> Option<&str> {
     home.strip_prefix("/var/dockpanel-sftp/")
 }
@@ -758,25 +763,41 @@ fn dedicated_user(domain: &str) -> Result<crate::services::site_user::SiteUser, 
         .ok_or_else(|| format!("{domain} has no account of its own"))
 }
 
-/// Whether a site's folder is shut to every other account. `reason` says why not.
+/// Whether a site is shut to every other account. `reason` says why not.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Isolation {
     pub isolated: bool,
     pub reason: Option<&'static str>,
 }
 
-/// What the folder of an account site is on disk now.
+/// What the folder and the PHP pool of an account site are on disk now.
 pub fn isolation(domain: &str) -> Result<Isolation, String> {
     use std::os::unix::fs::MetadataExt;
     let user = dedicated_user(domain)?;
     let (_, web_gid) = crate::services::files::web_user().ok_or("this host has no web user")?;
     let site_dir = format!("/var/www/{domain}");
     let meta = std::fs::symlink_metadata(&site_dir).map_err(|e| format!("{site_dir}: {e}"))?;
-    Ok(folder_isolation(
+    let folder = folder_isolation(
         has_root_repo(std::path::Path::new(&site_dir)),
         (meta.uid(), meta.gid(), meta.mode() & 0o7777),
         (user.uid, web_gid),
-    ))
+    );
+    // A disabled site keeps its real vhost parked; the live one is the stub.
+    let (live, parked) = crate::services::nginx::vhost_paths(domain);
+    let vhost = std::fs::read_to_string(parked)
+        .or_else(|_| std::fs::read_to_string(live))
+        .unwrap_or_default();
+    Ok(with_php_pool(folder, crate::services::nginx::runs_in_shared_php_pool(domain, &vhost)))
+}
+
+/// A closed folder does not isolate a site whose PHP still runs as the shared
+/// web user (the site's own pool was refused, say): that user is the folder's
+/// group.
+fn with_php_pool(folder: Isolation, shared_pool: bool) -> Isolation {
+    if folder.isolated && shared_pool {
+        return Isolation { isolated: false, reason: Some("PHP still runs in the shared pool") };
+    }
+    folder
 }
 
 /// `folder` is its owner, group and mode; `want` the account and the web group.
@@ -1116,6 +1137,16 @@ mod tests {
             let got = folder_isolation(root_repo, folder, want);
             assert!(!got.isolated && got.reason.is_some(), "{root_repo} {folder:?}: {got:?}");
         }
+    }
+
+    #[test]
+    fn a_closed_folder_is_not_isolation_while_php_runs_in_the_shared_pool() {
+        let closed = Isolation { isolated: true, reason: None };
+        let got = with_php_pool(closed, true);
+        assert!(!got.isolated && got.reason.is_some());
+        assert!(with_php_pool(Isolation { isolated: true, reason: None }, false).isolated);
+        let open = Isolation { isolated: false, reason: Some("folder") };
+        assert_eq!(with_php_pool(open, true).reason, Some("folder"));
     }
 
     #[test]

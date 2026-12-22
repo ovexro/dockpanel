@@ -55,6 +55,8 @@ pub struct AppState {
     pub sessions_revoked_at: Arc<RwLock<Option<i64>>>,
     /// Deploy ownership map: deploy_id -> user_id (for SSE log access control).
     pub deploy_owners: Arc<Mutex<HashMap<uuid::Uuid, uuid::Uuid>>>,
+    /// Bulk site isolation runs by server (GH #246).
+    pub isolation_runs: routes::site_isolation::IsolationRuns,
     /// Shutdown broadcast, mirroring the one `spawn_supervised` already hands
     /// every background service. Route handlers that hold a connection open
     /// past a single request/response (the metrics websocket, every SSE
@@ -311,6 +313,7 @@ async fn main() {
         notif_tx,
         sessions_revoked_at,
         deploy_owners: Arc::new(Mutex::new(HashMap::new())),
+        isolation_runs: Default::default(),
         shutdown_tx: shutdown_tx.clone(),
         passkey_challenges: routes::passkeys::new_challenge_store(),
         panel_update_state: services::panel_update::new_state_handle(),

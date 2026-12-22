@@ -232,7 +232,7 @@ must_contain "$NGINX_SVC_FLAT" 'let(listen_owner,listen_group)=crate::services::
   "a pool's socket belongs to nginx, not to the shared PHP user (RHEL: apache could run code as the site)"
 SWITCH_FN_FLAT=$(awk '/^pub async fn switch_runtime\(/{f=1} f&&/^\/\/\/ /{exit} f{print}' "$BACKEND" | tr -d ' \t\n')
 case "$SWITCH_FN_FLAT" in
-  *'own_account_for_new_php_site(&state,&agent,updated).await'*) ok "a site switched to PHP gets its own account" ;;
+  *'iftarget=="php"{own_account_for_new_site(&state,&agent,updated).await}'*) ok "a site switched to PHP gets its own account, a switch to static isolates nothing by itself" ;;
   *) bad "switch_runtime() does not give a site switched to PHP its own account — it runs as the shared web user" ;;
 esac
 
@@ -427,7 +427,7 @@ must_contain "$SVC_FLAT" 'secure_jail_root(&new_jail).await?' \
   "a domain rename stops when the new jail root cannot be secured"
 
 echo
-echo "── V: every PHP site has its own account; SFTP is only the login on top (GH #246) ──"
+echo "── V: every new site has its own account; SFTP is only the login on top (GH #246) ──"
 must_contain "$SVC_FLAT" 'pubasyncfnprovision_account(domain:&str,uid:i32,gid:i32)' \
   "the agent can make an account with no jail and no SFTP login"
 must_contain "$SVC_FLAT" 'pubasyncfnprovision_jail(domain:&str,uid:i32)' \
@@ -442,19 +442,25 @@ must_contain "$SVC_FLAT" '.args(["-a",username,SFTP_GROUP])' \
   "the jail step adds the account to the shared group (gpasswd: safe while its workers run)"
 must_contain "$ROUTE_FLAT" '"/sftp/sites/{domain}/account"' \
   "the agent exposes the account-only endpoint"
-must_contain "$BACKEND_FLAT" 'asyncfngive_site_account(' \
+must_contain "$BACKEND_FLAT" 'asyncfnisolate_site(' \
   "the backend has one helper that gives a site its account"
-must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,updated).await' \
-  "a newly created PHP site gets its own account"
-must_contain "$BACKEND_FLAT" 'own_account_for_new_php_site(&state,&agent,new_site).await' \
-  "a cloned PHP site gets its own account"
+must_contain "$BACKEND_FLAT" 'own_account_for_new_site(&state,&agent,updated).await' \
+  "a newly created site gets its own account"
+must_contain "$BACKEND_FLAT" 'own_account_for_new_site(&state,&agent,new_site).await' \
+  "a cloned site gets its own account"
+NEW_SITE_FN=$(awk '/^pub\(crate\) async fn own_account_for_new_site\(/{f=1} f{print} f&&/^}/{exit}' "$BACKEND" | tr -d ' \t\n')
+case "$NEW_SITE_FN" in
+  '') bad "own_account_for_new_site() not found" ;;
+  *'.runtime'*) bad "own_account_for_new_site() picks by runtime — a static or app site would share the web user" ;;
+  *) ok "a new site gets its account whatever its runtime" ;;
+esac
 STAGING_FLAT=$(flat panel/backend/src/routes/staging.rs)
 IMPORT_FLAT=$(flat panel/backend/src/routes/migration.rs)
-must_contain "$STAGING_FLAT" 'own_account_for_new_php_site(&state,&agent,updated).await' \
-  "a PHP staging site gets its own account"
+must_contain "$STAGING_FLAT" 'own_account_for_new_site(&state,&agent,updated).await' \
+  "a staging site gets its own account"
 case "$IMPORT_FLAT" in
-  *'own_account_for_new_php_site(&task_state,&agent,site).await'*'"/migration/import-site"'*) ok "an imported PHP site gets its own account before its files are copied" ;;
-  *) bad "an imported PHP site does not get its own account before the file copy" ;;
+  *'own_account_for_new_site(&task_state,&agent,site).await'*'"/migration/import-site"'*) ok "an imported site gets its own account before its files are copied" ;;
+  *) bad "an imported site does not get its own account before the file copy" ;;
 esac
 must_contain "$STAGING_FLAT" 'remove_site_account(&state,&agent,&staging).await' \
   "deleting a staging site removes its account"
@@ -476,6 +482,31 @@ if [ -f "$MIG2" ] && grep -q 'sftp_enabled = false' "$MIG2" && grep -q 'sftp_uid
 else
   bad "no migration clears stale sftp_uid/sftp_gid of sites with SFTP off — build_nginx_body would run their pool as a deleted user"
 fi
+
+echo
+echo "── W: isolating a site that already exists (GH #246) ──"
+ISOLATE_FN=$(awk '/^pub\(crate\) async fn isolate_site\(/{f=1} f{print} f&&/^}/{exit}' "$BACKEND" | tr -d ' \t\n')
+case "$ISOLATE_FN" in
+  *'returnOk(site.clone())'*) bad "isolate_site() returns early for a site that has an account — its folder is never closed" ;;
+  *'ask_for_account('*'build_nginx_body(&updated)'*'record_isolation('*) ok "the agent is asked, the pool rebuilt, then the result read again and recorded" ;;
+  *) bad "isolate_site() does not ask the agent, rebuild the pool and then record what the server says" ;;
+esac
+must_contain "$BACKEND_FLAT" '.post_long(&format!("/sftp/sites/{domain}/account"),' \
+  "handing over a large site is not cut off at the 60s agent timeout"
+ISOLATION=panel/backend/src/routes/site_isolation.rs
+ISOLATION_FLAT=$(flat "$ISOLATION")
+must_contain "$ISOLATION_FLAT" 'crate::helpers::SITE_CALLER_PREDICATE' \
+  "one site is isolated by its owner or an administrator only"
+must_contain "$ISOLATION_FLAT" 'AdminUser(claims):AdminUser,ServerScope(server_id,agent):ServerScope' \
+  "the bulk run is admin only and stays on one server"
+must_contain "$ISOLATION_FLAT" "WHEREserver_id=\$1ANDstatus='active'ANDNOTisolated" \
+  "the bulk run takes what is left, so it can be started again after a restart"
+must_contain "$ROUTE_FLAT" 'letclaim=Provisioning::claim(domain)' \
+  "the agent sets up a domain's account one call at a time"
+must_contain "$ROUTE_FLAT" 'tokio::spawn(asyncmove{let_claim=claim;work.await})' \
+  "a dropped request does not stop an account half way"
+must_contain "$SVC_FLAT" 'runs_in_shared_php_pool(domain,&vhost)' \
+  "a site whose PHP still uses the shared pool is not reported isolated"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

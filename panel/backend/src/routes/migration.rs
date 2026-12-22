@@ -836,7 +836,7 @@ pub async fn import(
             // the copied files to whoever owns the site. A site left without a
             // vhost has no pool to run as one yet.
             if needs_config.is_none() {
-                crate::routes::sites::own_account_for_new_php_site(&task_state, &agent, site).await;
+                crate::routes::sites::own_account_for_new_site(&task_state, &agent, site).await;
             }
 
             // 3. Copy files via agent

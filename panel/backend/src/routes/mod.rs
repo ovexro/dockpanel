@@ -37,6 +37,7 @@ pub mod settings;
 pub mod stacks;
 pub mod staging;
 pub mod sites;
+pub mod site_isolation;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1121,6 +1122,11 @@ pub fn router() -> Router<AppState> {
         // — without it an admin who hands a site to a client cannot see the row
         // again, and the Transfer control lives on a page that then 404s them.
         .route("/api/admin/sites", get(sites::list_for_admin))
+        .route(
+            "/api/admin/sites/isolate",
+            get(site_isolation::isolate_all_status).post(site_isolation::isolate_all),
+        )
+        .route("/api/sites/{id}/isolate", post(site_isolation::isolate))
         .route("/api/sites/{id}", get(sites::get_one).delete(sites::remove))
         .route("/api/sites/{id}/provision-log", get(sites::provision_log))
         .route("/api/sites/{id}/php", put(sites::switch_php))

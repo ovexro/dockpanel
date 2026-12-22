@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 853 REST endpoints (550 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 855 REST endpoints (552 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -72,7 +72,7 @@ Get the authenticated user's profile.
 
 ---
 
-## Sites (70 endpoints)
+## Sites (73 endpoints)
 
 ### `POST /api/sites`
 Create a new site.
@@ -167,6 +167,8 @@ returns, and a certificate that is real and healthy sits behind it.
 | PUT | `/api/sites/{id}/limits` | Set rate limits, upload size, PHP workers |
 | GET | `/api/sites/{id}/provision-log` | SSE stream of provisioning progress |
 | POST | `/api/sites/{id}/clone` | Clone site |
+| POST | `/api/sites/{id}/isolate` | Give a site its own system account and close its folder to other sites (owner or administrator). Answers `isolated` and, when false, `reason` |
+| POST/GET | `/api/admin/sites/isolate` | Administrators: isolate every active site of the server that is not isolated yet, in the background; `GET` reports progress, failures and how many are left |
 | GET/PUT | `/api/sites/{id}/env` | Environment variables |
 | GET | `/api/sites/{id}/health` | HTTP health check |
 | GET | `/api/sites/{id}/stats` | Bandwidth/traffic stats |

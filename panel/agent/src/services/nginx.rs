@@ -882,6 +882,13 @@ fn vhost_php_socket(vhost: &str) -> Option<String> {
     })
 }
 
+/// Whether `vhost` sends `domain`'s PHP to a pool other than the site's own.
+pub fn runs_in_shared_php_pool(domain: &str, vhost: &str) -> bool {
+    let own = format!("{}.sock", crate::services::fpm_pools::pool_name(domain));
+    vhost_php_socket(vhost)
+        .is_some_and(|s| !s.ends_with(&format!("-{own}")) && !s.ends_with(&format!("/{own}")))
+}
+
 /// The PHP socket a re-render must name for `domain` on THIS box.
 ///
 /// The panel sends the Debian-shaped path as a version carrier on every distro.
@@ -1698,7 +1705,7 @@ fn prune_vhost_backups(dir: &std::path::Path) {
 
 #[cfg(test)]
 mod php_socket_tests {
-    use super::{vhost_php_socket, wire_php_version};
+    use super::{runs_in_shared_php_pool, vhost_php_socket, wire_php_version};
 
     #[test]
     fn only_the_wire_form_carries_a_version() {
@@ -1713,6 +1720,22 @@ mod php_socket_tests {
         let vhost = "server {\n    # fastcgi_pass unix:/old.sock;\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php-fpm/www.sock;\n    }\n}\n";
         assert_eq!(vhost_php_socket(vhost).as_deref(), Some("unix:/run/php-fpm/www.sock"));
         assert_eq!(vhost_php_socket("location / { proxy_pass http://127.0.0.1:80; }"), None);
+    }
+
+    #[test]
+    fn only_the_sites_own_socket_is_not_the_shared_pool() {
+        let pass = |s: &str| format!("    fastcgi_pass unix:{s};\n");
+        for own in [
+            "/run/php/php8.3-fpm-a_test.sock",
+            "/run/php-fpm/a_test.sock",
+            "/var/opt/remi/php83/run/php-fpm/a_test.sock",
+        ] {
+            assert!(!runs_in_shared_php_pool("a.test", &pass(own)), "{own}");
+        }
+        for shared in ["/run/php/php8.3-fpm.sock", "/run/php-fpm/www.sock", "/run/php-fpm/xa_test.sock"] {
+            assert!(runs_in_shared_php_pool("a.test", &pass(shared)), "{shared}");
+        }
+        assert!(!runs_in_shared_php_pool("a.test", "location / { try_files $uri =404; }"));
     }
 }
 
