@@ -26,6 +26,9 @@ pub struct DeployRequest {
     #[serde(default)]
     pub script_as_root: bool,
     pub key_path: Option<String>,
+    /// The panel has deployed this site successfully before.
+    #[serde(default)]
+    pub redeploy: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +95,7 @@ async fn run_deploy(
         &body.repo_url,
         &body.branch,
         body.key_path.as_deref(),
+        body.redeploy,
     )
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;

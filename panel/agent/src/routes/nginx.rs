@@ -536,6 +536,11 @@ async fn delete_site(
     let in_service = std::path::Path::new(&config_path).exists();
     let (_, parked) = services::nginx::vhost_paths(&domain);
     let site_dir = format!("/var/www/{domain}");
+    // Git Deploy keeps the repository outside the site folder. It goes first: the
+    // next site of this name must not inherit it, whatever else is left here.
+    if let Err(e) = services::site_repo::remove(&domain) {
+        tracing::warn!("Failed to remove the Git repository of {domain}: {e}");
+    }
     if !in_service
         && !std::path::Path::new(&parked).exists()
         && !std::path::Path::new(&site_dir).exists()
@@ -1024,6 +1029,23 @@ async fn rename_site(
             })));
         }
         tracing::info!("Renamed site dir: {old_dir} → {new_dir}");
+    }
+
+    // 1b. The Git Deploy repository, if the site has one. Whatever sits under the
+    // new name is a leftover of a site that is gone.
+    let old_repo = services::site_repo::path(&old_domain);
+    if old_repo.exists() {
+        let new_repo = services::site_repo::path(new_domain);
+        let moved = services::site_repo::replace_dir(&new_repo).and_then(|()| {
+            journal.rename(&old_repo.to_string_lossy(), &new_repo.to_string_lossy())
+        });
+        if let Err(e) = moved {
+            let report = journal.undo().await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(NginxResponse {
+                success: false,
+                message: format!("Failed to move the Git repository: {e}.{}", report.stuck_note()),
+            })));
+        }
     }
 
     // 2. Read nginx config and replace domain references

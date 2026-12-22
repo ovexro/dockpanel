@@ -142,16 +142,17 @@ has "C5 doubt counts as occupied"             "$F_OCC" 'Err(_)=>true'
 has "C6 and only NotFound counts as free"     "$F_OCC" 'ErrorKind::NotFound=>false'
 
 echo "── §D  the rollback is symmetric"
-# One journal records every step and ONE undo walks it, so the five aborts below
+# One journal records every step and ONE undo walks it, so the six aborts below
 # cannot drift apart again. They used to be three hand-written lists that put back
 # the vhost, the pools, the webroot and the backup trees and nothing else.
-eq  "D1 every abort asks the journal to undo"  "$(occ "$F_RENAME" 'journal.undo().await')" 5
+eq  "D1 every abort asks the journal to undo"  "$(occ "$F_RENAME" 'journal.undo().await')" 6
 hasnt "D1b and no hand-written list is left"    "$F_ANGINX" 'undo_backup_carry('
 has "D2 it puts steps back most-recent-first" "$F_UNDO" 'self.steps.iter().rev()'
 has "D3 and never silently"                   "$F_UNDO" 'tracing::error!('
 has "D4 and says which step it could not put back" "$F_UNDO" 'report.stuck.push('
 # The steps whose undo was missing: each of these goes through the journal.
 has "D5 the webroot"        "$F_RENAME" 'journal.rename(&old_dir,&new_dir)'
+has "D5b the Git Deploy repository, kept outside the webroot" "$F_RENAME" 'journal.rename(&old_repo.to_string_lossy(),&new_repo.to_string_lossy())'
 has "D6 the certificate directory (moved)" "$F_RENAME" 'journal.rename(&old_ssl,&new_ssl)'
 has "D7 the certificate directory (copied)" "$F_RENAME" 'journal.copied(&new_ssl);'
 has "D8 the nginx logs"     "$F_RENAME" 'journal.rename(&old_log,&new_log)'

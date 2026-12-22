@@ -162,9 +162,15 @@ windowHasKillOnDrop "$GIT_BUILD_SVC" '"clone", "--branch", branch, "--single-bra
 
 echo
 echo "== C. deploy.rs's OWN, independent clone_or_pull: both network legs are annotated =="
-windowHasKillOnDrop "$DEPLOY_SVC" '"-C", &site_dir, "fetch", "origin", branch' \
-  "deploy.rs's git fetch (pull branch) carries kill_on_drop(true)"
-windowHasKillOnDrop "$DEPLOY_SVC" '"clone", "--branch", branch, "--single-branch", "--depth", "50", repo_url, &staging' \
+# The pull branch builds every git command through repo_git, so the annotation
+# lives there; the fetch must really come from it.
+if grep -A10 -F -- 'fn repo_git(' "$DEPLOY_SVC" 2>/dev/null | grep -c 'kill_on_drop(true)' >/dev/null \
+   && grep -B2 -F -- 'cmd.args(["fetch", "origin", &tracking])' "$DEPLOY_SVC" 2>/dev/null | grep -c 'repo_git(&repo, &site_dir)' >/dev/null; then
+  ok "deploy.rs's git fetch (pull branch) carries kill_on_drop(true)"
+else
+  bad "deploy.rs's git fetch (pull branch) carries kill_on_drop(true)"
+fi
+windowHasKillOnDrop "$DEPLOY_SVC" '.args(["clone", "--branch", branch, "--single-branch", "--depth", "50"])' \
   "deploy.rs's git clone (fresh-clone branch) carries kill_on_drop(true)"
 
 echo

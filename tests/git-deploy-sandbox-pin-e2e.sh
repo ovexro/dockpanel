@@ -201,7 +201,8 @@ code "$REPO/panel/agent/src/routes/nginx.rs" 'placeholder_page\(' \
      "and put_site writes it through that same helper rather than a second literal"
 
 # CLASS ARM: every path in this file that materialises a checkout on disk must
-# hand it to the user the web server runs as. atomic_deploy always did; the
+# hand it to the site's user (the plain path through hand_checkout, a release
+# through hand_tree_to_web_user). atomic_deploy always did; the
 # non-atomic path never did, so a green deploy left a tree the application
 # could not write to. Subjects are the clone invocations, found here rather
 # than listed — but only the ones that SHIP. This arm's first run went red on
@@ -210,16 +211,15 @@ code "$REPO/panel/agent/src/routes/nginx.rs" 'placeholder_page\(' \
 # definition was loose, so the boundary is drawn here and the count is printed
 # rather than filtered away in silence.
 SHIPPED=$(sed -E 's|[[:space:]]*//.*$||' "$DEPLOYSVC" | sed -n '1,/#\[cfg(test)\]/p')
-ALL_CLONES=$(sed -E 's|[[:space:]]*//.*$||' "$DEPLOYSVC" | grep -cE '"clone",')
-CHOWN_SUBJECTS=$(grep -cE '"clone",' <<< "$SHIPPED")
+FLATSHIP_ALL=$(tr -d ' \t\n' <<< "$SHIPPED")
+CHOWN_SUBJECTS=$(grep -cE '\.args\(\["clone",' <<< "$SHIPPED")
 CHOWN_N=$(grep -cE 'hand_tree_to_web_user\(' <<< "$SHIPPED")
-# The helper is called once per shipped checkout path plus once at its own
-# declaration, so the subject count is the callers.
-CHOWN_CALLS=$(grep -cE '^\s*hand_tree_to_web_user\(&' <<< "$SHIPPED")
-if [ "$CHOWN_SUBJECTS" -ge 2 ] && [ "$CHOWN_CALLS" -ge "$CHOWN_SUBJECTS" ]; then
-  ok "all $CHOWN_SUBJECTS shipped checkout paths reach hand_tree_to_web_user ($((ALL_CLONES - CHOWN_SUBJECTS)) test-only clones excluded by name)"
+if [ "$CHOWN_SUBJECTS" -eq 2 ] \
+   && [[ "$FLATSHIP_ALL" == *'hand_checkout(domain,&site_dir).await?;'* ]] \
+   && [[ "$FLATSHIP_ALL" == *'hand_tree_to_web_user(&release.proc_path().to_string_lossy(),&site_dir).await?;'* ]]; then
+  ok "both shipped checkout paths hand the tree to the site's user"
 else
-  bad "$CHOWN_SUBJECTS shipped checkout paths but only $CHOWN_CALLS reach the handover — a deploy succeeds and the app cannot write"
+  bad "$CHOWN_SUBJECTS shipped clones, and a checkout path no longer hands its tree over — a deploy succeeds and the app cannot write"
 fi
 
 # PAIRED WITH THE ABOVE: the ownership work moved into a helper at v2.64.2, and
@@ -263,16 +263,18 @@ else
   bad "the site directory is not sticky — the application can unlink .git and plant its own"
 fi
 
-# A repository root does not own is DISCARDED, never repaired in place:
-# chowning content the web user wrote back to root and then executing it is the
-# same defect with an extra step.
-if grep -qE 'discard_repo_we_do_not_own\(&site_dir' <<< "$SHIPPED" \
-   && grep -qE 'remove_dir_all\(&git_dir\)' <<< "$SHIPPED"; then
-  ok "a repository root does not own is discarded before any git runs against it"
+# The plain path's repository is not in the site folder at all (#246): it is
+# root's, in the agent's own store, and git is always told where it is. A `.git`
+# the site puts in its folder is then just a file of the site.
+CLONE_CODE="$(printf '%s' "$CLONE_FN" | sed -E 's|[[:space:]]*//.*$||' | tr -d ' \t\n')"
+if [[ "$CLONE_CODE" == *'site_repo::take_in(domain).await?;'* ]] \
+   && [[ "$CLONE_CODE" == *'--separate-git-dir='* ]] \
+   && [[ "$CLONE_CODE" != *'safe_command("git").args(GIT_NO_EXEC).args(["-C"'* ]] \
+   && grep -qF 'format!("--git-dir={}", repo.display())' <<< "$SHIPPED"; then
+  ok "the plain deploy keeps the repository out of the site folder and names it to git"
 else
-  bad "a foreign repository is adopted rather than discarded — the escalation survives an upgrade"
+  bad "the plain deploy runs git out of the site folder again — the site can plant a repository root then executes"
 fi
-
 
 # CLASS ARM: chowning a checkout to the web server's user and then reading it
 # back as root is a pair, and the second half is easy to forget. Git refuses a
@@ -307,7 +309,7 @@ read -r CGIT CSAFE COTHER <<< "$(SRC="$SHIPPED" perl -e '$src=$ENV{SRC};'"$CLASS
 # the exception exists to let root operate on a tree somebody else owns, and the
 # somebody else here is the web user. The requirement is now the opposite — the
 # ownership guard stays switched ON, and the repository is kept root's instead.
-if [ "${CGIT:-0}" -ge 4 ] && [ "${CSAFE:-0}" -eq 0 ]; then
+if [ "${CGIT:-0}" -ge 2 ] && [ "${CSAFE:-0}" -eq 0 ]; then
   ok "none of the $CGIT shipped git -C invocations lifts the ownership guard ($COTHER non-git -C excluded by name)"
 else
   bad "$CSAFE of $CGIT shipped git -C invocations still declare a directory safe — root will run git out of a tree the site controls"
@@ -333,7 +335,7 @@ fi
 # The reset's exit status is READ. It was not, so a reset that failed — most
 # reachably on a branch change over a checkout holding local commits — reported
 # a successful deploy over the previous release.
-if grep -qE 'if !reset\.status\.success\(\)' <<< "$SHIPPED"; then
+if [[ "$CLONE_CODE" == *'if!git_step(cmd,"reset",300,&mutoutput_buf).await?{returnOk(failed('* ]]; then
   ok "a failed git reset fails the deploy instead of reporting success"
 else
   bad "reset.status is never read — a failed reset still reports a successful deploy"
@@ -364,6 +366,23 @@ for gone in 'let_=std::fs::rename(&public_link,&backup_dir)' \
     *) ok "no swallowed result: $gone" ;;
   esac
 done
+
+echo
+echo "E. The repository store is root's, and follows the site (#246)"
+AGENT="$REPO/panel/agent/src"
+STORE_RS="$AGENT/services/site_repo.rs"
+code "$STORE_RS" 'const SITE_REPOS: &str = "/var/lib/dockpanel/site-repos"' \
+     "the store is inside the sandbox's writable paths and apart from the app checkouts"
+code "$STORE_RS" 'from_mode\(0o700\)' \
+     "and closed to everyone but root"
+code "$STORE_RS" 'CrossesDevices => copy_then_remove' \
+     "a repository crosses the sandbox's separate mounts by copy"
+TAKE_N=$(strip_comments "$AGENT/services/sftp_accounts.rs" | grep -c 'site_repo::take_in(domain)')
+[ "$TAKE_N" -ge 3 ] \
+     && ok "the account paths move it out before the site folder changes hands" \
+     || bad "only $TAKE_N account paths move the repository out — a chown -R hands it to the site"
+code "$AGENT/routes/nginx.rs" 'site_repo::remove\(&domain\)' \
+     "a deleted site takes its repository with it"
 
 echo
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"

@@ -487,6 +487,21 @@ pub async fn webhook(
     Ok(Json(serde_json::json!({ "ok": true, "message": "Deployment triggered" })))
 }
 
+/// Whether a deploy of this site has ever succeeded. A failed read is "no": the
+/// agent then refuses to write over files it cannot account for.
+async fn has_deployed(db: &sqlx::PgPool, site_id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deploy_logs WHERE site_id = $1 AND status = 'success')",
+    )
+    .bind(site_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("Could not read the deploy history of site {site_id}: {e}");
+        false
+    })
+}
+
 /// Execute a deployment: git clone/pull + run script.
 async fn execute_deploy(
     db: &sqlx::PgPool,
@@ -541,6 +556,9 @@ async fn execute_deploy(
             "deploy_script": deploy_script,
             "script_as_root": script_as_root,
             "key_path": config.deploy_key_path,
+            // Lets the agent take up a checkout whose repository it does not
+            // have (a restored backup) instead of refusing a folder with files.
+            "redeploy": has_deployed(db, site_id).await,
         });
         agent
             .post("/deploy/run", Some(agent_body))

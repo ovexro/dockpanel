@@ -190,7 +190,7 @@ else
   bad "D3 deploy.rs::clone_or_pull does not call the guard"
 fi
 
-if before "$DEP_CLONE_BODY" "validate_repo_url_not_internal" "cmd.output()"; then
+if before "$DEP_CLONE_BODY" "validate_repo_url_not_internal" "git_step("; then
   ok "D4 deploy.rs::clone_or_pull validates before spawning the git subprocess"
 else
   bad "D4 deploy.rs::clone_or_pull's guard runs after (or never before) the subprocess spawn"

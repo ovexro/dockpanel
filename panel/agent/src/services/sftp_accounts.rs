@@ -613,6 +613,8 @@ async fn provision_files(
     // The actual isolation: re-own the real site directory. PHP-FPM's pool is
     // re-pointed at this same identity by the caller (`put_site`, driven by
     // `pool_user`/`pool_group` on the next vhost rebuild).
+    // A Git Deploy repository is root's and runs as root: it leaves first.
+    crate::services::site_repo::take_in(domain).await?;
     *handed = true;
     hand_site(site_dir, username, groupname).await?;
     close_site_root(site_dir).await?;
@@ -634,50 +636,17 @@ async fn provision_files(
     Ok(())
 }
 
-/// The `chown` runs that move a site tree to `user:group`.
-///
-/// A Git Deploy site keeps its repository, and the site folder itself, root's:
-/// git runs as root there and refuses (or the next deploy discards) anything
-/// another account owns. A `.git` that is not root's is the site's own file.
-fn handover_runs(site_dir: &std::path::Path, user: &str, group: &str) -> Vec<Vec<String>> {
-    let owner = format!("{user}:{group}");
-    handover_plan(site_dir, &owner, group, has_root_repo(site_dir))
-}
-
-fn handover_plan(site_dir: &std::path::Path, owner: &str, group: &str, root_repo: bool) -> Vec<Vec<String>> {
-    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
-    if !root_repo {
-        return vec![vec!["-R".into(), owner.into(), path(site_dir)]];
-    }
-    let mut children = vec!["-R".to_string(), owner.to_string()];
-    children.extend(
-        std::fs::read_dir(site_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name() != std::ffi::OsStr::new(".git"))
-            .map(|e| path(&e.path())),
-    );
-    let mut runs = vec![vec![format!("root:{group}"), path(site_dir)]];
-    if children.len() > 2 {
-        runs.push(children);
-    }
-    runs
-}
-
 async fn hand_site(site_dir: &str, user: &str, group: &str) -> Result<(), String> {
-    for args in handover_runs(std::path::Path::new(site_dir), user, group) {
-        let out = safe_command_unsandboxed("chown", &[])
-            .args(&args)
-            .output()
-            .await
-            .map_err(|e| format!("chown failed to run: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Could not hand {site_dir} to {user}:{group}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+    let out = safe_command_unsandboxed("chown", &[])
+        .args(["-R", &format!("{user}:{group}"), site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chown failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Could not hand {site_dir} to {user}:{group}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     Ok(())
 }
@@ -687,11 +656,6 @@ const SITE_ROOT_CLOSED: u32 = 0o750;
 /// What every site folder was before it had an account of its own.
 const SITE_ROOT_OPEN: u32 = 0o755;
 
-fn has_root_repo(site_dir: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(site_dir.join(".git")).is_ok_and(|m| m.is_dir() && m.uid() == 0)
-}
-
 /// Shut the site folder to every other account: `owner:<web group> 0750`.
 ///
 /// A uid of its own is not enough. Files a site writes are world-readable (nginx
@@ -700,15 +664,7 @@ fn has_root_repo(site_dir: &std::path::Path) -> bool {
 /// pool running as a different uid). Nothing can be reached without entering this
 /// folder, so closing it closes the whole tree: the web server gets in as the
 /// group, the site as the owner, everyone else not at all.
-///
-/// A Git Deploy site keeps a root-owned folder, which its own account could not
-/// enter at 0750, so that one stays as it is.
 async fn close_site_root(site_dir: &str) -> Result<(), String> {
-    let dir = std::path::Path::new(site_dir);
-    if has_root_repo(dir) {
-        tracing::warn!("{site_dir} keeps a root-owned repository: its folder stays open to other accounts");
-        return Ok(());
-    }
     let (_, web_group) = crate::services::host_env::php_site_owner();
     set_root_access(site_dir, Some(web_group), SITE_ROOT_CLOSED).await
 }
@@ -727,11 +683,8 @@ pub async fn reclose_site_root(domain: &str) {
 
 /// [`close_site_root`] for a folder whose account already exists. The owner is
 /// set too, so a folder an older version handed to the web user does not shut its
-/// own account out. A Git Deploy folder is left alone.
+/// own account out.
 async fn close_owned_root(site_dir: &str, username: &str) -> Result<(), String> {
-    if has_root_repo(std::path::Path::new(site_dir)) {
-        return Ok(());
-    }
     let (_, web_group) = crate::services::host_env::php_site_owner();
     let owner = format!("{username}:{web_group}");
     let out = safe_command_unsandboxed("chown", &[])
@@ -751,6 +704,7 @@ async fn close_owned_root(site_dir: &str, username: &str) -> Result<(), String> 
 /// on the web user. Safe to repeat.
 pub async fn close_existing_account(domain: &str) -> Result<(), String> {
     let user = dedicated_user(domain)?;
+    crate::services::site_repo::take_in(domain).await?;
     close_owned_root(&format!("/var/www/{domain}"), &user.name).await?;
     crate::services::app_process::set_run_user(domain, &user.name, &user.group)
         .map_err(|e| format!("could not move the app service to {}: {e}", user.name))?;
@@ -777,11 +731,7 @@ pub fn isolation(domain: &str) -> Result<Isolation, String> {
     let (_, web_gid) = crate::services::files::web_user().ok_or("this host has no web user")?;
     let site_dir = format!("/var/www/{domain}");
     let meta = std::fs::symlink_metadata(&site_dir).map_err(|e| format!("{site_dir}: {e}"))?;
-    let folder = folder_isolation(
-        has_root_repo(std::path::Path::new(&site_dir)),
-        (meta.uid(), meta.gid(), meta.mode() & 0o7777),
-        (user.uid, web_gid),
-    );
+    let folder = folder_isolation((meta.uid(), meta.gid(), meta.mode() & 0o7777), (user.uid, web_gid));
     // A disabled site keeps its real vhost parked; the live one is the stub.
     let (live, parked) = crate::services::nginx::vhost_paths(domain);
     let vhost = std::fs::read_to_string(parked)
@@ -801,11 +751,9 @@ fn with_php_pool(folder: Isolation, shared_pool: bool) -> Isolation {
 }
 
 /// `folder` is its owner, group and mode; `want` the account and the web group.
-fn folder_isolation(root_repo: bool, folder: (u32, u32, u32), want: (u32, u32)) -> Isolation {
+fn folder_isolation(folder: (u32, u32, u32), want: (u32, u32)) -> Isolation {
     let (owner, group, mode) = folder;
-    let reason = if root_repo {
-        Some("Git Deploy keeps the site folder owned by root, open to other accounts")
-    } else if owner != want.0 {
+    let reason = if owner != want.0 {
         Some("the site folder does not belong to the site's account")
     } else if group != want.1 {
         Some("the site folder is not in the web server's group")
@@ -952,6 +900,9 @@ async fn remove_account(domain: &str, uid: i32, gid: i32, revert_owner: bool) ->
     // intermediate state.
     if revert_owner && std::path::Path::new(&site_dir).exists() {
         let (u, g) = crate::services::host_env::php_site_owner();
+        if let Err(e) = crate::services::site_repo::take_in(domain).await {
+            tracing::warn!("{e}");
+        }
         if let Err(e) = hand_site(&site_dir, u, g).await {
             tracing::warn!("{e}");
         }
@@ -1125,17 +1076,16 @@ mod tests {
     #[test]
     fn a_folder_is_isolated_only_when_the_account_owns_it_and_others_cannot_enter() {
         let want = (30001, 33);
-        assert_eq!(folder_isolation(false, (30001, 33, 0o750), want), Isolation { isolated: true, reason: None });
-        // A Git Deploy folder, however it looks; a folder of the web user, of the
-        // account's own group (the web server cannot enter), or left open.
-        for (root_repo, folder) in [
-            (true, (30001, 33, 0o750)),
-            (false, (33, 33, 0o750)),
-            (false, (30001, 30001, 0o750)),
-            (false, (30001, 33, 0o755)),
+        assert_eq!(folder_isolation((30001, 33, 0o750), want), Isolation { isolated: true, reason: None });
+        // A folder of the web user, of the account's own group (the web server
+        // cannot enter), or left open.
+        for folder in [
+            (33, 33, 0o750),
+            (30001, 30001, 0o750),
+            (30001, 33, 0o755),
         ] {
-            let got = folder_isolation(root_repo, folder, want);
-            assert!(!got.isolated && got.reason.is_some(), "{root_repo} {folder:?}: {got:?}");
+            let got = folder_isolation(folder, want);
+            assert!(!got.isolated && got.reason.is_some(), "{folder:?}: {got:?}");
         }
     }
 
@@ -1245,22 +1195,6 @@ mod tests {
                 .is_err(),
             "a wrong password must not verify"
         );
-    }
-
-    #[test]
-    fn a_root_repository_is_never_handed_over() {
-        let dir = std::env::temp_dir().join(format!("dp-handover-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::create_dir_all(dir.join("public")).unwrap();
-
-        let runs = super::handover_plan(&dir, "u:g", "g", true);
-        assert_eq!(runs[0], ["root:g".to_string(), dir.to_string_lossy().into_owned()]);
-        assert_eq!(runs[1], ["-R".to_string(), "u:g".into(), dir.join("public").to_string_lossy().into_owned()]);
-        assert!(!runs.iter().flatten().any(|a| a.ends_with(".git")));
-
-        let whole = super::handover_plan(&dir, "u:g", "g", false);
-        assert_eq!(whole, [["-R".to_string(), "u:g".into(), dir.to_string_lossy().into_owned()]]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

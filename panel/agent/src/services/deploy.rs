@@ -137,39 +137,6 @@ const GIT_NO_EXEC: [&str; 4] = [
     "core.fsmonitor=",
 ];
 
-/// Whether `path` is owned by uid 0.
-#[cfg(unix)]
-fn owned_by_root(path: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).map(|m| m.uid() == 0).unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn owned_by_root(_path: &str) -> bool {
-    true
-}
-
-/// Refuse to run git as root out of a repository root does not own.
-///
-/// `git` reads a repository's `config` and `hooks/` as executable instruction,
-/// so the only repository root may safely operate on is root's own. A foreign
-/// one is discarded rather than repaired: repairing means chowning content the
-/// web user wrote back to root and then executing it, which is the original
-/// defect with an extra step. The caller clones again — one extra clone on a
-/// site upgrading from v2.64.x, and no adoption at all of a repository planted
-/// by a compromised application.
-fn discard_repo_we_do_not_own(site_dir: &str, output_buf: &mut String) {
-    let git_dir = format!("{site_dir}/.git");
-    if !Path::new(&git_dir).exists() || owned_by_root(&git_dir) {
-        return;
-    }
-    output_buf.push_str(
-        "==> This site's repository is not owned by root, so running git against it as root \
-         is unsafe. Discarding it and cloning the branch again.\n",
-    );
-    let _ = std::fs::remove_dir_all(&git_dir);
-}
-
 /// Hand a deployed tree to the web server without handing over the repository.
 ///
 /// PHP-FPM runs as www-data and must be able to write the application's own
@@ -243,17 +210,80 @@ async fn owner_step(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// git on a site's repository: the repository from the store, the checkout in
+/// the site folder.
+fn repo_git(repo: &Path, site_dir: &str) -> tokio::process::Command {
+    let mut cmd = safe_command("git");
+    cmd.args(GIT_NO_EXEC)
+        .arg(format!("--git-dir={}", repo.display()))
+        .arg(format!("--work-tree={site_dir}"));
+    // safe_command sets no kill_on_drop, so a timed-out (dropped) future would
+    // otherwise leave `git fetch` running in the background, holding
+    // index.lock against every later deploy attempt on this site.
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+/// Run one git step, appending what it said. `Ok(false)` is git refusing.
+async fn git_step(
+    mut cmd: tokio::process::Command,
+    what: &str,
+    seconds: u64,
+    output_buf: &mut String,
+) -> Result<bool, String> {
+    let out = tokio::time::timeout(std::time::Duration::from_secs(seconds), cmd.output())
+        .await
+        .map_err(|_| format!("git {what} timed out"))?
+        .map_err(|e| format!("git {what} failed: {e}"))?;
+    output_buf.push_str(&String::from_utf8_lossy(&out.stdout));
+    output_buf.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(out.status.success())
+}
+
+/// Hand a checkout to the site's user. The repository is elsewhere, so unlike a
+/// release ([`hand_tree_to_web_user`]) nothing in the folder stays root's: an
+/// account site is closed like any other, a shared one is an ordinary folder.
+async fn hand_checkout(domain: &str, site_dir: &str) -> Result<(), String> {
+    let Some(user) = crate::services::site_user::of_path(Path::new(site_dir)) else {
+        tracing::warn!("No user to hand {site_dir} to");
+        return Ok(());
+    };
+    let owner = user.owner();
+    let entries = std::fs::read_dir(site_dir).map_err(|e| format!("{site_dir}: {e}"))?;
+    for entry in entries.flatten() {
+        owner_step("chown", &["-R", &owner, &entry.path().to_string_lossy()]).await?;
+    }
+    if user.dedicated {
+        crate::services::sftp_accounts::close_existing_account(domain).await?;
+    } else {
+        owner_step("chown", &[&owner, site_dir]).await?;
+        owner_step("chmod", &["0755", site_dir]).await?;
+    }
+    crate::services::host_env::label_php_writable_dirs(site_dir).await;
+    Ok(())
+}
+
 /// Clone or pull a git repository to the site's webroot.
+///
+/// `redeploy` says the panel has deployed this site successfully before. It is
+/// what lets a checkout with no repository (a backup restored on another server)
+/// be taken up again, where any other folder with files in it is refused.
 pub async fn clone_or_pull(
     domain: &str,
     repo_url: &str,
     branch: &str,
     key_path: Option<&str>,
+    redeploy: bool,
 ) -> Result<DeployResult, String> {
     let start = Instant::now();
     let site_dir = format!("{WEBROOT}/{domain}");
-    let git_dir = format!("{site_dir}/.git");
     let mut output_buf = String::new();
+    let failed = |output: String, start: Instant| DeployResult {
+        success: false,
+        output,
+        commit_hash: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+    };
 
     // SSRF: this process is the one that actually dials `repo_url` (the panel's
     // own check at write time runs on a different host, at a different — often
@@ -265,79 +295,16 @@ pub async fn clone_or_pull(
         None => None,
     };
 
-    // Git's `dubious ownership` guard exists so root cannot be tricked into
-    // running hooks out of a tree that another user controls. v2.64.1 lifted it,
-    // per path and per invocation, so that deploys would keep working after
-    // v2.64.0 handed the whole checkout — `.git` included — to www-data. The two
-    // together made every git-deployed site a www-data-to-root escalation: the
-    // site writes one line into `.git/config` and the next deploy executes it as
-    // root. The guard stays switched on now, and the repository is kept root's
-    // own instead — see `hand_tree_to_web_user`.
-    discard_repo_we_do_not_own(&site_dir, &mut output_buf);
+    std::fs::create_dir_all(&site_dir).map_err(|e| format!("Failed to create site dir: {e}"))?;
+    crate::services::site_repo::take_in(domain).await?;
+    let repo = crate::services::site_repo::path(domain);
+    let foreign = foreign_entries(&site_dir);
+    // A folder holding only the panel's own page is a site nothing was deployed
+    // to, whatever the store still has under its name.
+    let clone_needed = foreign.is_empty() || !repo.join("HEAD").exists();
+    let mut placed = false;
 
-    if Path::new(&git_dir).exists() {
-        // Git pull (fetch + reset to match remote)
-        let mut cmd = safe_command("git");
-        cmd.args(GIT_NO_EXEC)
-            .args(["-C", &site_dir, "fetch", "origin", branch])
-            .env("GIT_TERMINAL_PROMPT", "0");
-        if let Some(ref ssh) = env_ssh {
-            cmd.env("GIT_SSH_COMMAND", ssh);
-        }
-        // safe_command sets no kill_on_drop, so a timed-out (dropped) future
-        // would otherwise leave `git fetch` running in the background,
-        // holding .git/index.lock against every later deploy attempt on this
-        // site — see git_build.rs's identical fix (this crate has a second,
-        // independent clone_or_pull) and database.rs:317, migration.rs:91,
-        // database_backup.rs:424, security_scanner.rs:633 elsewhere.
-        cmd.kill_on_drop(true);
-
-        let fetch = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| "git fetch timed out".to_string())?
-        .map_err(|e| format!("git fetch failed: {e}"))?;
-
-        output_buf.push_str(&String::from_utf8_lossy(&fetch.stdout));
-        output_buf.push_str(&String::from_utf8_lossy(&fetch.stderr));
-
-        if !fetch.status.success() {
-            return Ok(DeployResult {
-                success: false,
-                output: output_buf,
-                commit_hash: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            });
-        }
-
-        // Reset to remote branch
-        let reset = safe_command("git")
-            .args(GIT_NO_EXEC)
-            .args(["-C", &site_dir, "reset", "--hard", &format!("origin/{branch}")])
-            .output()
-            .await
-            .map_err(|e| format!("git reset failed: {e}"))?;
-
-        output_buf.push_str(&String::from_utf8_lossy(&reset.stdout));
-        output_buf.push_str(&String::from_utf8_lossy(&reset.stderr));
-
-        // The fetch above is checked and this was not, so a reset that failed —
-        // most reachably when the configured branch changes and the old checkout
-        // still holds local commits — reported a successful deploy over a
-        // working tree still serving the previous release.
-        if !reset.status.success() {
-            return Ok(DeployResult {
-                success: false,
-                output: output_buf,
-                commit_hash: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            });
-        }
-    } else {
-        // Fresh clone.
-        //
+    if clone_needed {
         // The destination is not reliably empty. Creating a site writes a filler
         // page into the document root, so git — which refuses any destination
         // that exists and is not empty — used to fail the FIRST deploy of every
@@ -348,106 +315,117 @@ pub async fn clone_or_pull(
         // "delete the directory, then clone" does not: a repository shipping no
         // `public/` still leaves a document root behind, and anything the panel
         // did not write is refused rather than destroyed.
-        std::fs::create_dir_all(&site_dir)
-            .map_err(|e| format!("Failed to create site dir: {e}"))?;
-
-        let foreign = foreign_entries(&site_dir);
-        if !foreign.is_empty() {
+        if !foreign.is_empty() && !redeploy {
             output_buf.push_str(&format!(
                 "==> Refusing to deploy into {site_dir}: it already holds files the panel did \
                  not write ({}).\n    Move them aside, or turn on atomic deploys, which build \
                  each release in its own directory.\n",
                 foreign.join(", ")
             ));
-            return Ok(DeployResult {
-                success: false,
-                output: output_buf,
-                commit_hash: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            });
+            return Ok(failed(output_buf, start));
         }
 
         // Stage beside the site, never inside it: nginx serves the site
         // directory and must never be able to see a half-finished checkout.
         let staging = format!("{WEBROOT}/.{domain}.deploy-staging");
         let _ = std::fs::remove_dir_all(&staging);
+        crate::services::site_repo::ensure_store()?;
+        let cloning = repo.with_extension("cloning");
+        crate::services::site_repo::replace_dir(&cloning)
+            .map_err(|e| format!("Could not clear {}: {e}", cloning.display()))?;
 
         let mut cmd = safe_command("git");
         cmd.args(GIT_NO_EXEC)
-            .args(["clone", "--branch", branch, "--single-branch", "--depth", "50", repo_url, &staging])
+            .args(["clone", "--branch", branch, "--single-branch", "--depth", "50"])
+            .arg(format!("--separate-git-dir={}", cloning.display()))
+            .args([repo_url, &staging])
             .env("GIT_TERMINAL_PROMPT", "0");
         if let Some(ref ssh) = env_ssh {
             cmd.env("GIT_SSH_COMMAND", ssh);
         }
-        // Same orphan-on-timeout leak as the fetch branch above — see its comment.
         cmd.kill_on_drop(true);
-
-        let clone = match tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(format!("git clone failed: {e}"));
-            }
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err("git clone timed out".to_string());
-            }
-        };
-
-        output_buf.push_str(&String::from_utf8_lossy(&clone.stdout));
-        output_buf.push_str(&String::from_utf8_lossy(&clone.stderr));
-
-        if !clone.status.success() {
+        let cloned = git_step(cmd, "clone", 300, &mut output_buf).await;
+        if !matches!(cloned, Ok(true)) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Ok(DeployResult {
-                success: false,
-                output: output_buf,
-                commit_hash: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            });
+            let _ = std::fs::remove_dir_all(&cloning);
+            cloned?;
+            return Ok(failed(output_buf, start));
         }
 
-        let moved = match merge_into(Path::new(&staging), Path::new(&site_dir)) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(e);
-            }
-        };
-        let _ = std::fs::remove_dir_all(&staging);
-        output_buf.push_str(&format!("==> Placed {} entries into {site_dir}\n", moved.len()));
+        // The clone left a `.git` file pointing at the repository.
+        let ready = std::fs::remove_file(format!("{staging}/.git"))
+            .and_then(|()| crate::services::site_repo::replace_dir(&repo))
+            .and_then(|()| std::fs::rename(&cloning, &repo));
+        if let Err(e) = ready {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("Could not keep the repository: {e}"));
+        }
 
-        // Static and PHP sites are served from `public/`. When the repository
-        // supplies none, the filler directory survives the merge and remains
-        // exactly what a visitor gets — report that instead of a clean deploy
-        // over a page nobody asked for.
-        let public_dir = Path::new(&site_dir).join("public");
-        if !moved.iter().any(|name| name == "public")
-            && public_dir.is_dir()
-            && panel_owned(&public_dir)
-        {
-            output_buf.push_str(
-                "==> NOTE: this repository has no public/ directory, and static and PHP sites \
-                 are served from one, so visitors still get the placeholder page. Move the \
-                 site's files under public/, or use a runtime that proxies to a process.\n",
-            );
+        if foreign.is_empty() {
+            let moved = match merge_into(Path::new(&staging), Path::new(&site_dir)) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            placed = true;
+            output_buf.push_str(&format!("==> Placed {} entries into {site_dir}\n", moved.len()));
+
+            // Static and PHP sites are served from `public/`. When the repository
+            // supplies none, the filler directory survives the merge and remains
+            // exactly what a visitor gets — report that instead of a clean deploy
+            // over a page nobody asked for.
+            let public_dir = Path::new(&site_dir).join("public");
+            if !moved.iter().any(|name| name == "public")
+                && public_dir.is_dir()
+                && panel_owned(&public_dir)
+            {
+                output_buf.push_str(
+                    "==> NOTE: this repository has no public/ directory, and static and PHP \
+                     sites are served from one, so visitors still get the placeholder page. \
+                     Move the site's files under public/, or use a runtime that proxies to a \
+                     process.\n",
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    if !placed {
+        // The repository outlives a change of the configured URL, so follow it.
+        let mut cmd = repo_git(&repo, &site_dir);
+        cmd.args(["remote", "set-url", "origin", repo_url]);
+        if !git_step(cmd, "remote", 30, &mut output_buf).await? {
+            return Ok(failed(output_buf, start));
+        }
+
+        // A clone of one branch tracks only that one, so name where to put this
+        // one: the configured branch may have changed since the clone.
+        let tracking = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let mut cmd = repo_git(&repo, &site_dir);
+        cmd.args(["fetch", "origin", &tracking]).env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(ref ssh) = env_ssh {
+            cmd.env("GIT_SSH_COMMAND", ssh);
+        }
+        if !git_step(cmd, "fetch", 120, &mut output_buf).await? {
+            return Ok(failed(output_buf, start));
+        }
+
+        // Reset to the remote branch. A reset that fails must not report a
+        // successful deploy over a tree still serving the previous release.
+        let mut cmd = repo_git(&repo, &site_dir);
+        cmd.args(["reset", "--hard", &format!("origin/{branch}")]);
+        if !git_step(cmd, "reset", 300, &mut output_buf).await? {
+            return Ok(failed(output_buf, start));
         }
     }
 
-    // PHP-FPM runs as www-data and must be able to write the application's own
-    // directory; root runs git and must not be steerable by what the application
-    // writes. Both, without handing over `.git`.
-    hand_tree_to_web_user(&site_dir, &site_dir).await?;
+    hand_checkout(domain, &site_dir).await?;
 
     // Get current commit hash
-    let hash = safe_command("git")
-        .args(GIT_NO_EXEC)
-        .args(["-C", &site_dir, "rev-parse", "--short", "HEAD"])
+    let hash = repo_git(&repo, &site_dir)
+        .args(["rev-parse", "--short", "HEAD"])
         .output()
         .await
         .ok()
@@ -531,6 +509,7 @@ pub async fn run_script(domain: &str, script: &str, as_root: bool) -> Result<(bo
             .current_dir(&site_dir)
             .env("HOME", &site_dir)
             .env("NODE_ENV", "production")
+            .env("DOCKPANEL_GIT_DIR", crate::services::site_repo::path(domain))
             .output(),
     )
     .await
@@ -813,6 +792,9 @@ pub async fn atomic_deploy(
     // much earlier — moment). See ssrf_guard's module docs.
     crate::services::ssrf_guard::validate_repo_url_not_internal(repo_url).await?;
 
+    // A site switched from the plain deploy still has that repository inside.
+    crate::services::site_repo::take_in(domain).await?;
+
     // The site directory holds whatever the repository and the site's own user
     // put there, so nothing in it is walked by path: a symlink named
     // `releases`, `shared` or `wp-content` would aim root's work elsewhere.
@@ -1086,8 +1068,8 @@ pub fn list_releases(domain: &str) -> Result<Vec<ReleaseInfo>, String> {
             // release for as long as the feature existed, because the release
             // had been handed to www-data; it now reads back because `.git`
             // stays root's. A release still owned by www-data — one written by
-            // a version before this — is left answering None rather than
-            // adopted, for the reason `discard_repo_we_do_not_own` gives.
+            // a version before this — is left answering None: git refuses a
+            // repository another user can write, and it is not made to.
             let git_dir = format!("{}/{}", e.path().display(), ".git");
             let commit = if Path::new(&git_dir).exists() {
                 crate::safe_cmd::safe_command_sync("git")
@@ -1496,36 +1478,6 @@ mod ownership_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A repository root does not own is discarded, not adopted.
-    #[test]
-    fn a_foreign_repository_is_discarded_rather_than_repaired() {
-        let Some((dir, _proof)) = a_repo_owned_by_someone_else("dockpanel-escalation-discard")
-        else {
-            return;
-        };
-        let path = dir.to_str().unwrap().to_string();
-        assert!(dir.join(".git").exists(), "fixture did not build a repository");
-        assert!(
-            !owned_by_root(&format!("{path}/.git")),
-            "fixture failed to hand the repository to another uid"
-        );
-
-        let mut out = String::new();
-        discard_repo_we_do_not_own(&path, &mut out);
-
-        assert!(
-            !dir.join(".git").exists(),
-            "a repository owned by another user was kept; the next deploy would run git \
-             against a tree that user controls"
-        );
-        assert!(
-            out.contains("not owned by root"),
-            "the discard was silent — the operator has no way to know a re-clone happened"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The split itself: after handing a tree over, `.git` is still root's and
     /// is unreadable to anyone else, and the site directory carries the setgid
     /// and sticky bits that stop the application replacing the repository.
@@ -1583,6 +1535,11 @@ mod ownership_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn owned_by_root(path: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|m| m.uid() == 0).unwrap_or(false)
     }
 
     fn nix_is_root() -> bool {
