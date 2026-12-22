@@ -29,6 +29,7 @@ On Debian and Ubuntu the web server runs as the same user as every site not yet 
 The plain (not zero-downtime) deploy kept `.git` inside the site folder, so the folder had to belong to `root` and stayed open to every other account: such a site could not be isolated. The repository is now kept in `/var/lib/dockpanel/site-repos/<domain>`, readable by `root` only, and the site folder belongs to the site like any other. An existing repository moves there at the site's next deploy, or when the site is isolated. Renaming the site moves it and deleting the site removes it.
 
 - A deploy script that runs as `root` and calls git must now name the repository: `git --git-dir="$DOCKPANEL_GIT_DIR" --work-tree=. rev-parse HEAD`.
+- A deploy script that runs as the site's user can no longer use `git` in such a site: only `root` can read the repository, and `git` answers `not a git repository`. Plain `git` already failed there before (`detected dubious ownership`), but `git --git-dir=.git` worked; a script that relied on it has to run as `root` and name the repository as above.
 - Backups no longer contain the repository. After restoring on another server, the next deploy clones it again and keeps the files git does not track; this happens only for a site the panel has deployed successfully before.
 - Changing the repository URL or the branch in the deploy settings now takes effect. Before, a deployed site kept fetching from the address it was first cloned from, and a branch change failed the deploy.
 
