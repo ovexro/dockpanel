@@ -710,29 +710,90 @@ async fn close_site_root(site_dir: &str) -> Result<(), String> {
 
 /// Shut a site folder again after something that writes the folder's own entry:
 /// a restore unpacks the archive's `./`, mode included, so an archive made before
-/// the site had an account reopened it. The owner is set too, so a folder an
-/// older version handed to the web user does not shut its own account out.
+/// the site had an account reopened it.
 pub async fn reclose_site_root(domain: &str) {
-    let site_dir = format!("/var/www/{domain}");
     let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
         return;
     };
-    if has_root_repo(std::path::Path::new(&site_dir)) {
-        return;
-    }
-    let (_, web_group) = crate::services::host_env::php_site_owner();
-    let owner = format!("{}:{web_group}", user.name);
-    match safe_command_unsandboxed("chown", &[]).args([&owner, &site_dir]).output().await {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => tracing::warn!(
-            "chown {owner} {site_dir} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => tracing::warn!("chown failed to run: {e}"),
-    }
-    if let Err(e) = set_root_access(&site_dir, None, SITE_ROOT_CLOSED).await {
+    if let Err(e) = close_owned_root(&format!("/var/www/{domain}"), &user.name).await {
         tracing::warn!("{e}");
     }
+}
+
+/// [`close_site_root`] for a folder whose account already exists. The owner is
+/// set too, so a folder an older version handed to the web user does not shut its
+/// own account out. A Git Deploy folder is left alone.
+async fn close_owned_root(site_dir: &str, username: &str) -> Result<(), String> {
+    if has_root_repo(std::path::Path::new(site_dir)) {
+        return Ok(());
+    }
+    let (_, web_group) = crate::services::host_env::php_site_owner();
+    let owner = format!("{username}:{web_group}");
+    let out = safe_command_unsandboxed("chown", &[])
+        .args([&owner, site_dir])
+        .output()
+        .await
+        .map_err(|e| format!("chown failed to run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("chown {owner} {site_dir} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    set_root_access(site_dir, None, SITE_ROOT_CLOSED).await
+}
+
+/// Bring a site that already has its account to what [`provision_account`] gives
+/// a new one. An SFTP account made by an earlier version has its folder at
+/// `0755`, which every other account can read, and may still have its app service
+/// on the web user. Safe to repeat.
+pub async fn close_existing_account(domain: &str) -> Result<(), String> {
+    let user = dedicated_user(domain)?;
+    close_owned_root(&format!("/var/www/{domain}"), &user.name).await?;
+    crate::services::app_process::set_run_user(domain, &user.name, &user.group)
+        .map_err(|e| format!("could not move the app service to {}: {e}", user.name))?;
+    Ok(())
+}
+
+fn dedicated_user(domain: &str) -> Result<crate::services::site_user::SiteUser, String> {
+    crate::services::site_user::of(domain)
+        .filter(|u| u.dedicated)
+        .ok_or_else(|| format!("{domain} has no account of its own"))
+}
+
+/// Whether a site's folder is shut to every other account. `reason` says why not.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Isolation {
+    pub isolated: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// What the folder of an account site is on disk now.
+pub fn isolation(domain: &str) -> Result<Isolation, String> {
+    use std::os::unix::fs::MetadataExt;
+    let user = dedicated_user(domain)?;
+    let (_, web_gid) = crate::services::files::web_user().ok_or("this host has no web user")?;
+    let site_dir = format!("/var/www/{domain}");
+    let meta = std::fs::symlink_metadata(&site_dir).map_err(|e| format!("{site_dir}: {e}"))?;
+    Ok(folder_isolation(
+        has_root_repo(std::path::Path::new(&site_dir)),
+        (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+        (user.uid, web_gid),
+    ))
+}
+
+/// `folder` is its owner, group and mode; `want` the account and the web group.
+fn folder_isolation(root_repo: bool, folder: (u32, u32, u32), want: (u32, u32)) -> Isolation {
+    let (owner, group, mode) = folder;
+    let reason = if root_repo {
+        Some("Git Deploy keeps the site folder owned by root, open to other accounts")
+    } else if owner != want.0 {
+        Some("the site folder does not belong to the site's account")
+    } else if group != want.1 {
+        Some("the site folder is not in the web server's group")
+    } else if mode != SITE_ROOT_CLOSED {
+        Some("the site folder is not at mode 0750")
+    } else {
+        None
+    };
+    Isolation { isolated: reason.is_none(), reason }
 }
 
 /// Undo [`close_site_root`] for a site going back to the shared web user. Only a
@@ -1039,6 +1100,23 @@ async fn reload_sshd_validated() -> Result<(), String> {
 mod tests {
     use super::*;
     use sha_crypt::PasswordVerifier;
+
+    #[test]
+    fn a_folder_is_isolated_only_when_the_account_owns_it_and_others_cannot_enter() {
+        let want = (30001, 33);
+        assert_eq!(folder_isolation(false, (30001, 33, 0o750), want), Isolation { isolated: true, reason: None });
+        // A Git Deploy folder, however it looks; a folder of the web user, of the
+        // account's own group (the web server cannot enter), or left open.
+        for (root_repo, folder) in [
+            (true, (30001, 33, 0o750)),
+            (false, (33, 33, 0o750)),
+            (false, (30001, 30001, 0o750)),
+            (false, (30001, 33, 0o755)),
+        ] {
+            let got = folder_isolation(root_repo, folder, want);
+            assert!(!got.isolated && got.reason.is_some(), "{root_repo} {folder:?}: {got:?}");
+        }
+    }
 
     #[test]
     fn a_failed_account_removal_is_an_error_but_an_absent_account_is_not() {

@@ -54,7 +54,10 @@ async fn resync_auto_update(domain: &str) {
 /// POST /sftp/sites/{domain}/account
 ///
 /// Give the site its own account, without an SFTP login. A site that already has
-/// this very account is left as it is, so a retried request is harmless.
+/// this very account keeps it and gets its folder closed, so a retried request is
+/// harmless and an account from an earlier version is brought up to date.
+/// `isolated` says whether the folder is now shut to other accounts, `reason`
+/// why not.
 async fn create_account(
     Path(domain): Path<String>,
     Json(body): Json<EnableRequest>,
@@ -62,16 +65,19 @@ async fn create_account(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
+    let failed = |e: String| err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     match sftp_accounts::account_of(&domain) {
-        Some(uid) if uid == body.uid => return Ok(Json(serde_json::json!({ "ok": true }))),
+        Some(uid) if uid == body.uid => {
+            sftp_accounts::close_existing_account(&domain).await.map_err(failed)?
+        }
         Some(uid) => return Err(err(StatusCode::CONFLICT, &format!("{domain} already has account uid {uid}"))),
-        None => {}
+        None => sftp_accounts::provision_account(&domain, body.uid, body.gid)
+            .await
+            .map_err(failed)?,
     }
-    sftp_accounts::provision_account(&domain, body.uid, body.gid)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     resync_auto_update(&domain).await;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let state = sftp_accounts::isolation(&domain).map_err(failed)?;
+    Ok(Json(serde_json::json!({ "ok": true, "isolated": state.isolated, "reason": state.reason })))
 }
 
 /// POST /sftp/sites/{domain}/enable
