@@ -228,6 +228,13 @@ must_contain "$NGINX_SVC_FLAT" 'pool_owner:Option<(&str,&str)>' \
   "write_php_pool_config takes an optional pool owner"
 must_contain "$NGINX_SVC_FLAT" 'unwrap_or(("www-data","www-data"))' \
   "the default pool owner (no SFTP) is still the shared www-data identity"
+must_contain "$NGINX_SVC_FLAT" 'let(listen_owner,listen_group)=crate::services::host_env::nginx_owner();' \
+  "a pool's socket belongs to nginx, not to the shared PHP user (RHEL: apache could run code as the site)"
+SWITCH_FN_FLAT=$(awk '/^pub async fn switch_runtime\(/{f=1} f&&/^\/\/\/ /{exit} f{print}' "$BACKEND" | tr -d ' \t\n')
+case "$SWITCH_FN_FLAT" in
+  *'own_account_for_new_php_site(&state,&agent,updated).await'*) ok "a site switched to PHP gets its own account" ;;
+  *) bad "switch_runtime() does not give a site switched to PHP its own account — it runs as the shared web user" ;;
+esac
 
 echo
 echo "── I: site deletion tears down SFTP before removing the site directory ──"

@@ -1661,6 +1661,10 @@ pub async fn switch_runtime(
     .await
     .map_err(|e| internal_error("switch runtime", e))?;
 
+    // A site that has just become PHP is a new PHP site: its code runs as an
+    // account of its own, not as the shared web user (GH #246).
+    let updated = own_account_for_new_php_site(&state, &agent, updated).await;
+
     tracing::info!(
         "Runtime switched {} -> {} for {}",
         site.runtime,
