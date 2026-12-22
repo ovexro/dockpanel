@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.0]
+
 ### Fixed — a link in one site could serve another site's file (#246)
 
 nginx follows symbolic links, and it can read every site. A site's own user could point a link in its `public/` folder at a file of another site and download it through the web server, even a file that user could not read itself (measured on a Debian 13 VPS: 200 with the other site's content). Every site vhost now carries `disable_symlinks if_not_owner`, so a link is served only when the link and what it points to have the same owner. Vhosts already on disk get the line when the agent starts.
