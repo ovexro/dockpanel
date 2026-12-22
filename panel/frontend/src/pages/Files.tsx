@@ -1,7 +1,24 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
 import { api } from "../api";
 import { UPLOAD_MAX_FILE_BYTES, uploadTooLargeMessage } from "../constants";
+
+type PreviewKind = "image" | "pdf" | "audio" | "video" | "markdown" | "text";
+
+function detectPreviewKind(name: string): PreviewKind | null {
+  const lower = name.toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|ico|bmp|svg)$/.test(lower)) return "image";
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (/\.(mp3|wav|ogg|m4a|flac)$/.test(lower)) return "audio";
+  if (/\.(mp4|webm|mov)$/.test(lower)) return "video";
+  if (/\.(md|markdown)$/.test(lower)) return "markdown";
+  if (/\.(txt|log|json|csv|xml|html?|css|js|ts|tsx|php|ya?ml|env|conf|ini|sh|sql)$/.test(lower)) {
+    return "text";
+  }
+  return null;
+}
 
 interface FileEntry {
   name: string;
@@ -44,6 +61,21 @@ export default function Files() {
   const [editorContent, setEditorContent] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [editorWrap, setEditorWrap] = useState(true);
+  const [editorFullscreen, setEditorFullscreen] = useState(false);
+  const [showFindReplace, setShowFindReplace] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+  // Preview modal
+  const [previewFile, setPreviewFile] = useState<{
+    path: string;
+    name: string;
+    kind: PreviewKind;
+    content?: string;
+  } | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
   // Create dialog
   const [showCreate, setShowCreate] = useState(false);
   const [createName, setCreateName] = useState("");
@@ -101,6 +133,11 @@ export default function Files() {
   const openFile = async (name: string) => {
     const filePath =
       currentPath === "." ? name : `${currentPath}/${name}`;
+    const kind = detectPreviewKind(name);
+    if (kind === "image" || kind === "pdf" || kind === "audio" || kind === "video") {
+      setPreviewFile({ path: filePath, name, kind });
+      return;
+    }
     try {
       const data = await api.get<{ content: string }>(
         `/sites/${id}/files/read?path=${encodeURIComponent(filePath)}`
@@ -110,6 +147,53 @@ export default function Files() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to read file");
     }
+  };
+
+  const openPreview = async (name: string) => {
+    const filePath =
+      currentPath === "." ? name : `${currentPath}/${name}`;
+    const kind = detectPreviewKind(name) || "text";
+    if (kind === "image" || kind === "pdf" || kind === "audio" || kind === "video") {
+      setPreviewFile({ path: filePath, name, kind });
+      return;
+    }
+    setLoadingPreview(true);
+    setError("");
+    try {
+      const data = await api.get<{ content: string }>(
+        `/sites/${id}/files/read?path=${encodeURIComponent(filePath)}`
+      );
+      let content = data.content;
+      if (name.toLowerCase().endsWith(".json")) {
+        try {
+          content = JSON.stringify(JSON.parse(content), null, 2);
+        } catch {
+          // Leave malformed JSON unformatted for raw inspection.
+        }
+      }
+      setPreviewFile({ path: filePath, name, kind, content });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to preview file");
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleFindNext = () => {
+    if (!findText || !editorRef.current) return;
+    const ta = editorRef.current;
+    const start = ta.selectionEnd ?? 0;
+    let idx = editorContent.indexOf(findText, start);
+    if (idx === -1) idx = editorContent.indexOf(findText, 0);
+    if (idx !== -1) {
+      ta.focus();
+      ta.setSelectionRange(idx, idx + findText.length);
+    }
+  };
+
+  const handleReplaceAll = () => {
+    if (!findText) return;
+    setEditorContent(editorContent.split(findText).join(replaceText));
   };
 
   const saveFile = async () => {
@@ -408,6 +492,20 @@ export default function Files() {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {!entry.is_dir && detectPreviewKind(entry.name) && (
+                            <button
+                              onClick={() => openPreview(entry.name)}
+                              disabled={loadingPreview}
+                              className="p-1 text-dark-300 hover:text-accent-400 transition-colors"
+                              title="Preview"
+                              aria-label="Preview"
+                            >
+                              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M2.036 12.322a1.012 1.012 0 0 1 0-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178Z" />
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                              </svg>
+                            </button>
+                          )}
                           {!entry.is_dir && (
                             <a
                               href={`/api/sites/${id}/files/download?path=${encodeURIComponent(
@@ -456,13 +554,41 @@ export default function Files() {
 
         {/* Editor panel */}
         {editing && (
-          <div className="w-1/2 bg-dark-800 rounded-lg border border-dark-500 flex flex-col overflow-hidden">
-            <div className="px-4 py-3 bg-dark-900 border-b border-dark-500 flex items-center justify-between">
+          <div
+            className={
+              editorFullscreen
+                ? "fixed inset-4 z-50 bg-dark-800 rounded-lg border border-dark-500 flex flex-col overflow-hidden shadow-2xl"
+                : "w-1/2 bg-dark-800 rounded-lg border border-dark-500 flex flex-col overflow-hidden min-h-[28rem]"
+            }
+          >
+            <div className="px-4 py-3 bg-dark-900 border-b border-dark-500 flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-dark-100 truncate font-mono">
                 {editing}
               </span>
-              <div className="flex items-center gap-2">
-                {saveSuccess && <span className="text-xs text-rust-400">Saved</span>}
+              <div className="flex items-center gap-1.5">
+                {saveSuccess && <span className="text-xs text-rust-400 mr-1">Saved</span>}
+                <button
+                  type="button"
+                  onClick={() => setShowFindReplace(!showFindReplace)}
+                  className="px-2 py-1 bg-dark-700 text-dark-200 rounded text-xs hover:bg-dark-600"
+                  title="Find & Replace (Ctrl+F)"
+                >
+                  Find
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorWrap(!editorWrap)}
+                  className="px-2 py-1 bg-dark-700 text-dark-200 rounded text-xs hover:bg-dark-600"
+                >
+                  {editorWrap ? "Wrap: On" : "Wrap: Off"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorFullscreen(!editorFullscreen)}
+                  className="px-2 py-1 bg-dark-700 text-dark-200 rounded text-xs hover:bg-dark-600"
+                >
+                  {editorFullscreen ? "Exit Full" : "Fullscreen"}
+                </button>
                 <button
                   onClick={saveFile}
                   disabled={saving}
@@ -471,7 +597,11 @@ export default function Files() {
                   {saving ? "Saving..." : "Save"}
                 </button>
                 <button
-                  onClick={() => setEditing(null)}
+                  onClick={() => {
+                    setEditing(null);
+                    setEditorFullscreen(false);
+                  }}
+                  aria-label="Close editor"
                   className="p-1 text-dark-300 hover:text-dark-200"
                 >
                   <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -480,18 +610,74 @@ export default function Files() {
                 </button>
               </div>
             </div>
-            <textarea
-              value={editorContent}
-              onChange={(e) => setEditorContent(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === "s") {
-                  e.preventDefault();
-                  saveFile();
-                }
-              }}
-              className="flex-1 p-4 font-mono text-sm text-dark-50 resize-none focus:outline-none"
-              spellCheck={false}
-            />
+            {showFindReplace && (
+              <div className="px-3 py-2 bg-dark-900 border-b border-dark-600 flex flex-wrap items-center gap-2 text-xs">
+                <input
+                  type="text"
+                  aria-label="Find text"
+                  value={findText}
+                  onChange={(e) => setFindText(e.target.value)}
+                  placeholder="Find..."
+                  onKeyDown={(e) => e.key === "Enter" && handleFindNext()}
+                  className="px-2 py-1 border border-dark-500 rounded font-mono text-xs w-36"
+                />
+                <input
+                  type="text"
+                  aria-label="Replace text"
+                  value={replaceText}
+                  onChange={(e) => setReplaceText(e.target.value)}
+                  placeholder="Replace..."
+                  className="px-2 py-1 border border-dark-500 rounded font-mono text-xs w-36"
+                />
+                <button
+                  type="button"
+                  onClick={handleFindNext}
+                  className="px-2.5 py-1 bg-dark-700 text-dark-100 rounded hover:bg-dark-600"
+                >
+                  Next
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReplaceAll}
+                  className="px-2.5 py-1 bg-rust-500 text-white rounded hover:bg-rust-600"
+                >
+                  Replace All
+                </button>
+              </div>
+            )}
+            <div className="flex flex-1 min-h-0 overflow-hidden bg-dark-900">
+              <div
+                ref={gutterRef}
+                aria-hidden="true"
+                className="py-4 px-2.5 text-right font-mono text-xs leading-6 text-dark-300 bg-dark-900 border-r border-dark-600 select-none overflow-hidden shrink-0"
+              >
+                {editorContent.split("\n").map((_, idx) => (
+                  <div key={idx}>{idx + 1}</div>
+                ))}
+              </div>
+              <textarea
+                ref={editorRef}
+                value={editorContent}
+                onChange={(e) => setEditorContent(e.target.value)}
+                onScroll={(e) => {
+                  if (gutterRef.current) {
+                    gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                    e.preventDefault();
+                    saveFile();
+                  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+                    e.preventDefault();
+                    setShowFindReplace(true);
+                  }
+                }}
+                wrap={editorWrap ? "soft" : "off"}
+                className="flex-1 p-4 font-mono text-sm leading-6 text-dark-50 bg-dark-800 resize-none focus:outline-none overflow-auto"
+                spellCheck={false}
+              />
+            </div>
           </div>
         )}
       </div>
@@ -613,6 +799,72 @@ export default function Files() {
               >
                 Delete
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Rich File Preview modal */}
+      {previewFile && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden dp-modal">
+            <div className="px-4 py-3 bg-dark-900 border-b border-dark-500 flex items-center justify-between">
+              <span className="text-sm font-mono text-dark-100 truncate">
+                Preview: {previewFile.name}
+              </span>
+              <button
+                onClick={() => setPreviewFile(null)}
+                aria-label="Close preview"
+                className="p-1 text-dark-300 hover:text-dark-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-dark-900">
+              {previewFile.kind === "image" && (
+                <img
+                  src={`/api/sites/${id}/files/download?path=${encodeURIComponent(previewFile.path)}`}
+                  alt={previewFile.name}
+                  className="max-w-full max-h-[70vh] object-contain rounded"
+                />
+              )}
+              {previewFile.kind === "pdf" && (
+                <iframe
+                  src={`/api/sites/${id}/files/download?path=${encodeURIComponent(previewFile.path)}`}
+                  title={previewFile.name}
+                  className="w-full h-[70vh] rounded border border-dark-600"
+                />
+              )}
+              {previewFile.kind === "audio" && (
+                <audio
+                  controls
+                  src={`/api/sites/${id}/files/download?path=${encodeURIComponent(previewFile.path)}`}
+                  className="w-full max-w-md"
+                />
+              )}
+              {previewFile.kind === "video" && (
+                <video
+                  controls
+                  src={`/api/sites/${id}/files/download?path=${encodeURIComponent(previewFile.path)}`}
+                  className="max-w-full max-h-[70vh] rounded"
+                />
+              )}
+              {previewFile.kind === "markdown" && (
+                <div
+                  className="w-full h-full overflow-auto text-sm text-dark-100 space-y-2 leading-relaxed dp-markdown"
+                  dangerouslySetInnerHTML={{
+                    __html: DOMPurify.sanitize(
+                      marked.parse(previewFile.content || "") as string
+                    ),
+                  }}
+                />
+              )}
+              {previewFile.kind === "text" && (
+                <pre className="w-full h-full overflow-auto text-xs font-mono text-dark-100 whitespace-pre-wrap break-words">
+                  {previewFile.content || ""}
+                </pre>
+              )}
             </div>
           </div>
         </div>
