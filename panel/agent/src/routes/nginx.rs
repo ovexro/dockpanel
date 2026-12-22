@@ -143,6 +143,8 @@ async fn put_site(
     // Create app service for node/python runtimes
     if config.runtime == "node" || config.runtime == "python" {
         if let (Some(cmd), Some(port)) = (&config.app_command, config.proxy_port) {
+            // It names the site's user in the unit and hands the folder over.
+            let _held = services::site_user::hold(&domain).await;
             if let Err(e) = services::app_process::create_app_service(
                 &domain, cmd, port, &config.runtime,
             ) {

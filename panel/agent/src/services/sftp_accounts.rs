@@ -396,6 +396,7 @@ pub async fn heal_web_owned_files() {
         let Some(domain) = content.lines().find_map(|l| l.strip_prefix("Domain=")) else {
             continue;
         };
+        let _held = crate::services::site_user::hold(domain).await;
         let Some(user) = crate::services::site_user::of(domain).filter(|u| u.dedicated) else {
             continue;
         };

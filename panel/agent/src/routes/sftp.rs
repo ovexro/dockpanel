@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use super::{is_valid_domain, AppState};
-use crate::services::{sftp_accounts, wordpress};
+use crate::services::{sftp_accounts, site_user, wordpress};
 
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
@@ -110,12 +110,15 @@ async fn create_account(
     }
     provisioning(&domain.clone(), async move {
         let failed = |e: String| err(StatusCode::INTERNAL_SERVER_ERROR, &e);
-        if sftp_accounts::account_of(&domain).is_some() {
-            sftp_accounts::close_existing_account(&domain).await.map_err(failed)?;
-        } else {
-            sftp_accounts::provision_account(&domain, body.uid, body.gid)
-                .await
-                .map_err(failed)?;
+        {
+            let _held = site_user::hold(&domain).await;
+            if sftp_accounts::account_of(&domain).is_some() {
+                sftp_accounts::close_existing_account(&domain).await.map_err(failed)?;
+            } else {
+                sftp_accounts::provision_account(&domain, body.uid, body.gid)
+                    .await
+                    .map_err(failed)?;
+            }
         }
         resync_auto_update(&domain).await;
         let (uid, gid) = sftp_accounts::account_ids(&domain).map_err(failed)?;
@@ -140,12 +143,15 @@ async fn enable(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
     provisioning(&domain.clone(), async move {
-        match sftp_accounts::account_of(&domain) {
-            Some(uid) if uid == body.uid => sftp_accounts::provision_jail(&domain, body.uid).await,
-            Some(uid) => return Err(err(StatusCode::CONFLICT, &format!("{domain} already has account uid {uid}"))),
-            None => sftp_accounts::provision(&domain, body.uid, body.gid).await,
+        {
+            let _held = site_user::hold(&domain).await;
+            match sftp_accounts::account_of(&domain) {
+                Some(uid) if uid == body.uid => sftp_accounts::provision_jail(&domain, body.uid).await,
+                Some(uid) => return Err(err(StatusCode::CONFLICT, &format!("{domain} already has account uid {uid}"))),
+                None => sftp_accounts::provision(&domain, body.uid, body.gid).await,
+            }
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         }
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         resync_auto_update(&domain).await;
         Ok(Json(serde_json::json!({ "ok": true })))
     })
@@ -163,12 +169,15 @@ async fn disable(
     if !is_valid_domain(&domain) {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid domain"));
     }
-    if body.keep_account {
-        sftp_accounts::deprovision_jail(&domain, body.uid, body.last_sftp_site).await
-    } else {
-        sftp_accounts::deprovision(&domain, body.uid, body.gid, body.last_sftp_site).await
+    {
+        let _held = site_user::hold(&domain).await;
+        if body.keep_account {
+            sftp_accounts::deprovision_jail(&domain, body.uid, body.last_sftp_site).await
+        } else {
+            sftp_accounts::deprovision(&domain, body.uid, body.gid, body.last_sftp_site).await
+        }
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     }
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     resync_auto_update(&domain).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }

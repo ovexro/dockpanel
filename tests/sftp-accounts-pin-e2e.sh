@@ -507,6 +507,22 @@ must_contain "$ROUTE_FLAT" 'tokio::spawn(asyncmove{let_claim=claim;work.await})'
   "a dropped request does not stop an account half way"
 must_contain "$SVC_FLAT" 'runs_in_shared_php_pool(domain,&vhost)' \
   "a site whose PHP still uses the shared pool is not reported isolated"
+# A hand-over that read the owner before the account existed must not finish
+# after it: it gave the whole site back to the web user (measured with a deploy).
+DEPLOY_FLAT=$(flat panel/agent/src/services/deploy.rs)
+must_contain "$DEPLOY_FLAT" 'asyncfnhand_checkout(domain:&str,site_dir:&str)->Result<(),String>{let_held=crate::services::site_user::hold(domain).await;' \
+  "a Git deploy waits for the site's account before handing the checkout over"
+must_contain "$DEPLOY_FLAT" 'let_held=crate::services::site_user::hold(domain).await;hand_tree_to_web_user(' \
+  "an atomic deploy does the same for its release"
+must_contain "$(flat panel/agent/src/services/host_env.rs)" 'asyncfnhand_tree_except_git_async(dir:&str){let_held=crate::services::site_user::hold_path(Path::new(dir)).await;' \
+  "restore, staging and import do the same"
+must_contain "$(flat panel/agent/src/services/wordpress.rs)" 'asyncfnhand_to_web_user(path:&str){let_held=crate::services::site_user::hold_path(' \
+  "so does every WordPress action"
+if [ "$(grep -o 'let_held=site_user::hold(&domain).await;' <<<"$ROUTE_FLAT" | wc -l)" -eq 3 ]; then
+  ok "making, extending and removing an account hold the site"
+else
+  bad "an account is made or removed without holding the site, so a deploy can overtake it"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

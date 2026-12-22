@@ -448,6 +448,7 @@ pub fn hand_tree_except_git(dir: &str) {
 /// [`hand_tree_except_git`] for async callers (recursive `chown` on a large site
 /// must not hold a runtime worker).
 pub async fn hand_tree_except_git_async(dir: &str) {
+    let _held = crate::services::site_user::hold_path(Path::new(dir)).await;
     let dir = dir.to_string();
     let _ = tokio::task::spawn_blocking(move || hand_tree_except_git(&dir)).await;
 }

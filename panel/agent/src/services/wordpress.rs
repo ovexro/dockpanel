@@ -72,6 +72,7 @@ async fn wp_command(root: &str) -> Result<tokio::process::Command, String> {
 
 /// Give the docroot to the site's user before wp-cli writes into it as that user.
 async fn hand_to_web_user(path: &str) {
+    let _held = crate::services::site_user::hold_path(std::path::Path::new(path)).await;
     let Some(user) = crate::services::site_user::of_path(std::path::Path::new(path)) else {
         return;
     };

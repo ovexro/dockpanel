@@ -6,11 +6,44 @@
 //! hands files over, creates them or runs code in a site's tree asks here:
 //! assuming the web user took an SFTP site away from its owner and its own PHP.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use tokio::sync::OwnedMutexGuard;
 
 use crate::services::sftp_accounts::{OWNER_MARKER_DIR, sftp_groupname, sftp_username};
 
 const WEBROOT: &str = "/var/www";
+
+static SITES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+/// Take this from asking whose a site is until its files have been given to the
+/// answer, and around anything that changes the answer.
+///
+/// Both take a while on a large site. An account made in between has its files
+/// given straight back to the previous owner by the older `chown` still running
+/// (measured: a deploy started together with "isolate" left 20006 of a site's
+/// 20007 entries with the web user, and the site reported as isolated).
+///
+/// Not re-entrant: never take it twice on one call path.
+pub async fn hold(domain: &str) -> OwnedMutexGuard<()> {
+    let site = SITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(domain.to_string())
+        .or_default()
+        .clone();
+    site.lock_owned().await
+}
+
+/// [`hold`] for the site `path` is in; nothing to hold outside the webroot.
+pub async fn hold_path(path: &Path) -> Option<OwnedMutexGuard<()>> {
+    match domain_of(path) {
+        Some(domain) => Some(hold(domain).await),
+        None => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SiteUser {
@@ -99,6 +132,17 @@ mod tests {
         assert_eq!(marked_uid(&dir, "example.test"), None);
         assert_eq!(marked_uid(&dir, "a.example"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_site_has_one_holder_and_other_sites_are_not_kept_waiting() {
+        let held = hold("hold-a.test").await;
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, hold("hold-a.test")).await.is_err());
+        assert!(tokio::time::timeout(soon, hold_path(Path::new("/var/www/hold-a.test/public"))).await.is_err());
+        assert!(tokio::time::timeout(soon, hold("hold-b.test")).await.is_ok());
+        drop(held);
+        assert!(tokio::time::timeout(soon, hold("hold-a.test")).await.is_ok());
     }
 
     #[test]

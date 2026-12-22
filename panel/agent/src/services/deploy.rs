@@ -244,6 +244,7 @@ async fn git_step(
 /// release ([`hand_tree_to_web_user`]) nothing in the folder stays root's: an
 /// account site is closed like any other, a shared one is an ordinary folder.
 async fn hand_checkout(domain: &str, site_dir: &str) -> Result<(), String> {
+    let _held = crate::services::site_user::hold(domain).await;
     let Some(user) = crate::services::site_user::of_path(Path::new(site_dir)) else {
         tracing::warn!("No user to hand {site_dir} to");
         return Ok(());
@@ -644,6 +645,7 @@ pub async fn heal_link_owners() {
             continue;
         }
         let site_dir = dir.to_string_lossy().into_owned();
+        let _held = crate::services::site_user::hold_path(&dir).await;
         let Some(user) = crate::services::site_user::of_path(&dir) else {
             continue;
         };
@@ -918,7 +920,10 @@ pub async fn atomic_deploy(
                 // The script writes into the release (`vendor/`, build output),
                 // so its user needs the tree before it runs, not only after.
                 if !script_as_root
-                    && let Err(e) = hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await
+                    && let Err(e) = {
+                        let _held = crate::services::site_user::hold(domain).await;
+                        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await
+                    }
                 {
                     let _ = releases.remove(&release_id);
                     return Err(format!("Could not hand the release to the site's user: {e}"));
@@ -967,6 +972,9 @@ pub async fn atomic_deploy(
     // over after the swap answers 403 until the hand-over ends. Same split as the
     // non-atomic path: `.git` stays root's, which is how `list_releases` reads the
     // commit hash back.
+    //
+    // Held to the end: the links made below are given to the user read here.
+    let _held = crate::services::site_user::hold(domain).await;
     hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await?;
     let user = crate::services::site_user::of_path(Path::new(&site_dir));
     if let Some(user) = &user {

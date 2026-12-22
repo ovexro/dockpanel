@@ -790,6 +790,7 @@ pub async fn apply_fix(fix_id: &str) -> Result<String, String> {
             }
 
             // Hand it to the site's user
+            let _held = crate::services::site_user::hold_path(std::path::Path::new(target)).await;
             if let Some(user) = crate::services::site_user::of_path(std::path::Path::new(target)) {
                 let out = safe_command("chown")
                     .args(["-R", &user.owner(), target])
