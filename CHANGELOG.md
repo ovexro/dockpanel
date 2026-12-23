@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.2]
+
 ### Security — app templates deployed vulnerable or abandoned images
 
 - Many one-click templates pointed at images with published critical vulnerabilities, or at release lines that no longer get updates. They now deploy maintained versions.
