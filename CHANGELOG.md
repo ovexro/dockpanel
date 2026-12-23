@@ -6,6 +6,79 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — app templates deployed vulnerable or abandoned images
+
+- Many one-click templates pointed at images with published critical vulnerabilities, or at release lines that no longer get updates. They now deploy maintained versions.
+- **Updating DockPanel does not change apps you already run.** On the Apps page, **Update** pulls the same tag again, so it does not move an app off a tag that is no longer built. Use **Version** and set the new tag.
+- **Back up first**, both the app's data (`/var/lib/dockpanel/apps/NAME`) and its database. Most of these apps convert their data when a new major version starts, and the old version cannot read it afterwards. Read the app's own upgrade notes before a major jump.
+
+| Template | Before | Now |
+|---|---|---|
+| Adminer | `4` | `6` |
+| Bazarr | `1.6.0` | `1.6.3` |
+| Directus | `11` | `12` |
+| Element Web | `v1.12.27` | `v1.12.38` |
+| Forgejo | `9` | `15` |
+| FreshRSS | `1.29.1` | `1.31.0` |
+| Gitea | `1` | `28` |
+| Graylog | `6.1` | `7.1` |
+| Jellyfin | `10` | `12` |
+| Langflow | `1.12.0` | `1.14.1` |
+| Mailpit | `v1.30` | `v1` |
+| Nextcloud | `30` | `34` |
+| NocoDB | `2026.08.2` | `2026.12.0` |
+| Outline | `1.9` | `1.14` |
+| pgAdmin | `8` | `9` |
+| Pi-hole | `2024.07.0` | `2026.12.0` |
+| Redash | `8.0.0.b32245` | `26.9.0` |
+| Docker Registry | `2` | `3` |
+| Rocket.Chat | `8.7.0` | `8.7.4` |
+| SeaweedFS | `4.45` | `4.59` |
+| SonarQube | `10-community` | `community` |
+| SurrealDB | `v3.2.4` | `v3.3` |
+| Tautulli | `2.18.1` | `2.19.1` |
+| Trilium | `triliumnext/notes:v0.95.0` | `triliumnext/trilium:v0.108.1` |
+| Typebot | `2` | `3` |
+| Umami | `postgresql-v2.15.1` | `3` |
+| WordPress (Docker) | `6-apache` | `7-apache` |
+
+The Authentik and Wazuh templates moved to newer tags too, but neither is a working one-click deploy.
+
+Steps that are particular to one app:
+
+- **Nextcloud** upgrades one major version at a time: use **Version** with `31`, wait until it answers, then `32`, `33` and `34`.
+- **Pi-hole** 6 reads the web password from `FTLCONF_webserver_api_password`, not `WEBPASSWORD`. Add it in the app's environment settings.
+- **Directus** 12 enforces its license: without a key it runs on the free Core tier.
+- **Trilium** moved to another image, and **Version** only changes the tag. Deploy a new Trilium app, **Stop** both, run `cp -a /var/lib/dockpanel/apps/OLD/home/node/trilium-data/. /var/lib/dockpanel/apps/NEW/home/node/trilium-data/` and **Start** the new one.
+- **Langflow**: do the steps below **before** anything that recreates the app, or its flows are lost.
+
+**Langflow deployed from the app template** (`NAME` is the app's name; run the commands as root on the server). Earlier releases left its database inside the container, so every **Update**, **Version** or environment edit erased it.
+
+1. On the Apps page, press **Stop**.
+2. Copy the database and key into the app's volume:
+
+   ```bash
+   for f in $(docker diff dockpanel-app-NAME | awk '/langflow\.db|\/secret_key$/{print $2}'); do
+     docker cp dockpanel-app-NAME:"$f" /var/lib/dockpanel/apps/NAME/app/langflow/
+   done
+   chown 1000 /var/lib/dockpanel/apps/NAME/app/langflow/*
+   ```
+
+3. In the app's environment settings, add `LANGFLOW_SUPERUSER_PASSWORD` if it is not there. Langflow 1.14 does not start without it.
+4. Press **Version**, set the tag to `1.14.1`, then **Start**.
+
+### Removed — MinIO, KeyDB and Focalboard templates
+
+- MinIO's images were removed from Docker Hub and quay.io; KeyDB and Focalboard have had no image since 2023. Apps already running from these templates keep running and are recreated as before.
+
+### Fixed — app templates that did not start
+
+- **pgAdmin** 9 listened on a port the panel did not publish.
+- **Outline** needs `UTILS_SECRET` and a 64-character hex `SECRET_KEY`. Both are now generated, and new apps use local file storage and a database connection without SSL (`PGSSLMODE`).
+- **Redash** needs `REDASH_COOKIE_SECRET` (now generated), its database tables, a worker and the scheduler. The app now creates or upgrades the tables when it starts and runs all three processes. It uses about 2 GB of memory.
+- **Langflow** needs a superuser password, which the deploy form now asks for, and keeps its database and key in the app's volume.
+- **SurrealDB** had no start command and only printed its help. It now stores its data in the app's volume.
+
 ### Fixed — Update, Version and environment edits no longer pin the old image's settings on the new one
 
 - A recreated app kept every environment variable of the old container, including the ones the old image had set itself. After **Version** or **Update**, a new image therefore ran with the old image's `PATH` and version variables: `postgres:17` started that way from a `postgres:16` app stops with `initdb: command not found`. Only the variables you or the template set are carried over now; the rest come from the new image. **Update** also no longer carries over the old image's command, entrypoint and working directory.
