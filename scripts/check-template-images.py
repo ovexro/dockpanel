@@ -16,6 +16,8 @@ limit; other registries through the v2 API.
     scripts/check-template-images.py [--self-test]
 """
 import datetime
+import http.client
+import io
 import json
 import re
 import sys
@@ -30,6 +32,8 @@ MOVING_DAYS = 120
 PINNED_DAYS = 365
 # The longest a registry may ask us to wait before the run reports it instead.
 MAX_WAIT_SECONDS = 300
+# How often a question that got no answer is asked before the run reports that.
+TRANSPORT_ATTEMPTS = 4
 
 # image reference -> why its age is not a fault
 ACCEPTED = {
@@ -74,16 +78,31 @@ def stated_wait(headers, now):
     return 60
 
 
+def no_answer(error):
+    """True when the registry never said anything about the image: the connection broke,
+    or a server error. A 404 or a 401 is an answer."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500
+    return isinstance(error, (OSError, http.client.HTTPException))
+
+
 def get(url, headers=None):
     request = urllib.request.Request(
         url, headers={"User-Agent": "template-image-check", **(headers or {})})
     waited = 0
+    unanswered = 0
     while True:
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
-        except urllib.error.HTTPError as error:
-            if error.code != 429:
+        except Exception as error:
+            if no_answer(error):
+                unanswered += 1
+                if unanswered >= TRANSPORT_ATTEMPTS:
+                    raise
+                time.sleep(2 ** unanswered)
+                continue
+            if not isinstance(error, urllib.error.HTTPError) or error.code != 429:
                 raise
             wait = max(stated_wait(error.headers, time.time()), 1)
             waited += wait
@@ -140,7 +159,9 @@ def check(ref):
         day = datetime.date.fromisoformat(last_push(ref)[:10])
     except Exception as error:  # an image we cannot date is a finding, never a skip
         limited = isinstance(error, urllib.error.HTTPError) and error.code == 429
-        what = "not checked, rate limited" if limited else "does not resolve"
+        what = ("not checked, rate limited" if limited
+                else "not checked, no answer" if no_answer(error)
+                else "does not resolve")
         return ref, f"{what}: {type(error).__name__}: {error}"[:160]
     return ref, fault(ref, (datetime.date.today() - day).days)
 
@@ -158,7 +179,40 @@ def self_test():
     assert stated_wait({"Retry-After": "7"}, 100) == 7
     assert stated_wait({"X-RateLimit-Reset": "130"}, 100) == 31
     assert stated_wait({}, 100) == 60
+    transport_self_test()
     print("self-test ok")
+
+
+def transport_self_test():
+    """A connection that breaks is asked again; an answer is not."""
+    real_urlopen, real_sleep = urllib.request.urlopen, time.sleep
+    calls = []
+
+    def against(*outcomes):
+        calls.clear()
+
+        def fake(request, timeout):
+            calls.append(request.full_url)
+            outcome = outcomes[min(len(calls), len(outcomes)) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return io.BytesIO(outcome)
+
+        urllib.request.urlopen = fake
+
+    reset = urllib.error.URLError(ConnectionResetError(104, "reset"))
+    gone = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+    try:
+        time.sleep = lambda _: None
+        against(TimeoutError("timed out"), reset, b"{}")
+        assert get("https://x/y") == {} and len(calls) == 3
+        against(gone)
+        assert check("ghcr.io/a/b:1")[1].startswith("does not resolve") and len(calls) == 1
+        against(reset)
+        assert check("ghcr.io/a/b:1")[1].startswith("not checked, no answer")
+        assert len(calls) == TRANSPORT_ATTEMPTS
+    finally:
+        urllib.request.urlopen, time.sleep = real_urlopen, real_sleep
 
 
 def main():
