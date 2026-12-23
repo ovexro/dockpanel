@@ -877,7 +877,10 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Ghost",
         description: "Professional publishing platform for blogs and newsletters",
         category: "CMS",
-        image: "ghost:5",
+        // 6, not 5: Ghost 5 is end of life and `ghost:5` stopped receiving images at
+        // 5.130.6, which has an unauthenticated SQL injection in the Content API
+        // (CVE-2026-26980, fixed only in 6.19.1).
+        image: "ghost:6",
         default_port: 2368,
         container_port: "2368/tcp",
         env_vars: &[
@@ -889,7 +892,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
                 secret: false,
             },
             // Without these two the container could never start, and nothing here
-            // said so. `ghost:5` sets NODE_ENV=production, and Ghost's production
+            // said so. The image sets NODE_ENV=production, and Ghost's production
             // default database client is MySQL — so a deploy dialled 127.0.0.1:3306
             // inside its own network namespace, got ECONNREFUSED, and exited 2. The
             // catalogue asked the operator for a Site URL and for nothing else, so
@@ -916,6 +919,18 @@ static TEMPLATES: &[AppTemplateDef] = &[
                 name: "database__connection__filename",
                 label: "SQLite Database File",
                 default: "/var/lib/ghost/content/data/ghost.db",
+                required: false,
+                secret: false,
+            },
+            // Ghost emails a code to any browser it has not seen before, and this
+            // template configures no mail: the sign-in answered 500 "Failed to
+            // send email" and the owner was locked out of their own site as soon
+            // as the setup session was gone. Measured on 5.130 and 6.85 alike.
+            // Set it to `true` after giving Ghost a working mail server.
+            EnvVarDef {
+                name: "security__staffDeviceVerification",
+                label: "Email a code on new-device sign-in (needs mail)",
+                default: "false",
                 required: false,
                 secret: false,
             },
@@ -6273,6 +6288,27 @@ mod tests {
         );
         assert!(out.contains(&"N8N_PROXY_HOPS=1".to_string()), "{out:?}");
         assert_eq!(out.len(), 4, "nothing else should be emitted: {out:?}");
+    }
+
+    #[test]
+    fn ghost_deployed_without_mail_does_not_ask_for_an_emailed_sign_in_code() {
+        let t = template_by_id("ghost");
+        let out = merge_deploy_env(t.env_vars, &env(&[]), &[]);
+        assert!(
+            out.contains(&"security__staffDeviceVerification=false".to_string()),
+            "{out:?}"
+        );
+
+        // An operator with a mail server turns the check back on.
+        let on = merge_deploy_env(
+            t.env_vars,
+            &env(&[("security__staffDeviceVerification", "true")]),
+            &[],
+        );
+        assert!(
+            on.contains(&"security__staffDeviceVerification=true".to_string()),
+            "{on:?}"
+        );
     }
 
     #[test]

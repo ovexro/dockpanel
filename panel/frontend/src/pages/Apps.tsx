@@ -1354,7 +1354,7 @@ volumes:
       services: 2,
       yaml: `services:
   ghost:
-    image: ghost:latest
+    image: ghost:6
     restart: unless-stopped
     ports: ["2368:2368"]
     environment:
@@ -1364,6 +1364,8 @@ volumes:
       database__connection__password: ghost_password
       database__connection__database: ghost
       url: http://localhost:2368
+      # No mail is configured here, so Ghost could not send its sign-in code.
+      security__staffDeviceVerification: "false"
     depends_on: [db]
   db:
     image: mysql:8

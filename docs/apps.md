@@ -55,7 +55,7 @@ A template starts one app container. Some apps also need a value from you, or a 
 | App | ID | Description | Image |
 |---|---|---|---|
 | Directus | `directus` | Open data platform — instant REST & GraphQL API for any SQL database | `directus/directus:11` |
-| Ghost | `ghost` | Professional publishing platform for blogs and newsletters | `ghost:5` |
+| Ghost | `ghost` | Professional publishing platform for blogs and newsletters | `ghost:6` |
 | Listmonk | `listmonk` | High-performance self-hosted newsletter and mailing list manager | `listmonk/listmonk:v6.2.0` |
 | WordPress (Docker) | `wordpress-docker` | World's most popular CMS as a Docker container with Apache and PHP | `wordpress:6-apache` |
 

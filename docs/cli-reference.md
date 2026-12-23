@@ -191,7 +191,7 @@ dockpanel apps
 
 ```
 NAME           IMAGE                   PORT    STATUS     DOMAIN
-ghost          ghost:5-alpine          2368    running    blog.example.com
+ghost          ghost:6-alpine          2368    running    blog.example.com
 grafana        grafana/grafana:latest  3000    running    metrics.example.com
 n8n            n8nio/n8n:latest        5678    running    —
 ```
@@ -240,7 +240,7 @@ dockpanel apps deploy ghost --name my-blog --port 2368 --domain blog.example.com
 
 ```
 Deploying ghost as "my-blog"...
-  Pulling image: ghost:5-alpine
+  Pulling image: ghost:6-alpine
   Starting container on port 2368
   Configuring reverse proxy: blog.example.com → localhost:2368
   Provisioning SSL for blog.example.com

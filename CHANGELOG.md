@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — the Ghost app template deployed a version with a known SQL injection
+
+- New Ghost apps are deployed from `ghost:6`. The template used `ghost:5`, a line that is no longer updated and whose last image, 5.130.6, has a critical SQL injection that needs no sign-in ([CVE-2026-26980](https://github.com/advisories/GHSA-w52v-v783-gw97), fixed only in 6.19.1). Thanks to the reporter who wrote to security@.
+- **If you already run Ghost from this template, do this yourself:** updating DockPanel does not change it, and **Update** on the app pulls the same `ghost:5` again. Back up the app's data, then use **Version** and set the tag to `6`. Ghost converts its database on start and 5 cannot read it afterwards.
+
+### Fixed
+
+- Ghost deployed from the template locked its owner out: at the first sign-in from a new browser it tried to email a code, no mail is configured, and the sign-in failed with "Failed to send email". New deploys set `security__staffDeviceVerification=false`. On an existing app, add that variable in the app's environment settings. The "Ghost + MySQL" stack template had the same problem and now pins `ghost:6` too.
+
 ## [2.273.0]
 
 ### Fixed — a link in one site could serve another site's file (#246)

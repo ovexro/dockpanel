@@ -28,10 +28,17 @@
           "name": "database__connection__filename",
           "required": false,
           "secret": false
+        },
+        {
+          "default": "false",
+          "label": "Email a code on new-device sign-in (needs mail)",
+          "name": "security__staffDeviceVerification",
+          "required": false,
+          "secret": false
         }
       ],
       "id": "ghost",
-      "image": "ghost:5",
+      "image": "ghost:6",
       "name": "Ghost",
       "volumes": [
         "/var/lib/ghost/content"
