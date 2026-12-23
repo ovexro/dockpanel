@@ -36,9 +36,11 @@
 #     POSITIVELY so a silent downgrade is caught in the loud direction too
 #     (lesson #384: an absence arm alone lets a third thing pass by being absent);
 #
-#   * the question "does every catalogue tag still resolve TODAY" belongs to
-#     `tests/live-surfaces-check.sh`, which asserts things about the world rather
-#     than about this commit, and runs daily from a GitHub runner.
+#   * the question "does every catalogue image still exist and is it still being
+#     built TODAY" belongs to `scripts/check-template-images.py`, which the
+#     Template Census workflow runs every week. This comment used to name a
+#     check that never looked at a single image, and MinIO's deleted repository
+#     went unnoticed.
 #
 # WRAP TOLERANCE. Arms that read the TEMPLATE_CMD table canonicalise it by
 # deleting whitespace before matching, and never spell a closing delimiter, so a
@@ -87,7 +89,6 @@ echo "§2 no reference measured UNPULLABLE at s341 is back"
 # fabricated control repo that returns the identical 401); 429 = inconclusive and
 # was re-run, never recorded as a negative.
 DEAD=(
-  'axllent/mailpit:v1'
   'bitnami/discourse:3'
   'calcom/cal.com:v4'
   'chatwoot/chatwoot:v3'
@@ -120,7 +121,7 @@ echo "§3 each replacement is present (the positive arm — a downgrade must fai
 
 # Each proven with an HTTP 200 manifest request at s341, against a control.
 declare -A LIVE=(
-  [mailpit]='axllent/mailpit:v1.30'
+  [mailpit]='axllent/mailpit:v1'
   [cal-com]='calcom/cal.com:v6.2.0'
   [chatwoot]='chatwoot/chatwoot:latest-ce'
   [code-server]='codercom/code-server:4.131.0'
@@ -128,11 +129,11 @@ declare -A LIVE=(
   [grafana]='grafana/grafana:13.1'
   [mattermost]='mattermost/mattermost-team-edition:release-11'
   [metabase]='metabase/metabase:v0.58-lts'
-  [outline]='outlinewiki/outline:1.9'
+  [outline]='outlinewiki/outline:1.14'
   [vaultwarden]='vaultwarden/server:1.37.1'
   [keycloak]='quay.io/keycloak/keycloak:26.7'
   [woodpecker]='woodpeckerci/woodpecker-server:v3'
-  [rocketchat]='rocketchat/rocket.chat:8.7.0'
+  [rocketchat]='rocketchat/rocket.chat:8.7.4'
 )
 missing=0
 for t in "${!LIVE[@]}"; do
@@ -144,7 +145,7 @@ done
 [ "$missing" -eq 0 ] && ok "all ${#LIVE[@]} replacement references are present"
 
 echo
-echo "§4 the five withdrawn templates stay withdrawn"
+echo "§4 withdrawn templates stay withdrawn"
 
 # Withdrawn rather than repointed: the only pullable candidates were a frozen
 # vendor archive (bitnamilegacy, unpatched), a personal-account rebuild, or an
@@ -159,8 +160,10 @@ echo "§4 the five withdrawn templates stay withdrawn"
 # a docker-socket-proxy sidecar that holds the real socket instead (§7 below)
 # — a read-only proxy suffices for it because listing containers and reading
 # logs is ALL it ever needed, unlike portainer's write-level requirements.
-for id in discourse zabbix strapi stable-diffusion-webui portainer; do
-  if grep -qF "id:\"$id\"" <<<"$FLAT"; then
+for id in discourse zabbix strapi stable-diffusion-webui portainer minio keydb focalboard; do
+  # A retired template keeps a RetiredTemplate row for apps already running, which
+  # spells the same `id:` without the comma-terminated AppTemplateDef opening.
+  if grep -qF "AppTemplateDef{id:\"$id\"" <<<"$FLAT"; then
     bad "template '$id' is back in the catalogue — it was withdrawn and should stay withdrawn"
   else
     ok "'$id' withdrawn"
@@ -170,7 +173,7 @@ done
 # A withdrawn template whose icon survives is a severed pair: dead code keyed by
 # an id nothing can render.
 orphan=0
-for id in strapi discourse portainer; do
+for id in strapi discourse portainer minio; do
   if [ -f "$ICONS" ] && grep -qE "^  $id: \(" "$ICONS"; then
     bad "$ICONS still carries an icon for the withdrawn '$id'"
     orphan=1
@@ -195,7 +198,6 @@ echo "§5 every start command established by running the image is still declared
 # `)`, so a rustfmt reflow — which both breaks lines and adds a trailing comma —
 # cannot make these arms silently blind.
 declare -A CMD=(
-  [minio]='("minio",&["server","/data","--console-address",":9001"'
   [cloudflared]='("cloudflared",&["tunnel","run"'
   [ntfy]='("ntfy",&["serve"'
   [trivy]='("trivy",&["server","--listen","0.0.0.0:8080"'
@@ -219,6 +221,13 @@ for id in $CMD_IDS; do
   grep -qF "id:\"$id\"" <<<"$FLAT" || { bad "TEMPLATE_CMD names '$id', which is not in the catalogue"; stray=1; }
 done
 [ "$stray" -eq 0 ] && ok "every TEMPLATE_CMD id exists in the catalogue"
+
+# MinIO is retired, and an app already running from it still needs its command on a recreate.
+if grep -qF 'id:"minio",cmd:&["server","/data","--console-address",":9001"' <<<"$FLAT"; then
+  ok "a recreated MinIO app still gets its server command"
+else
+  bad "the retired MinIO row lost its command — an existing app would exit after an update"
+fi
 
 echo
 echo "§6 the three templates a command cannot fix carry no command"
@@ -312,9 +321,9 @@ echo "§8 the 59 images re-pinned off :latest (s472) stay pinned"
 # withdrawn) would make `grep -qF "id:\"$id\""` fail to find a matching image
 # line at all, which is exactly what "still pinned" must mean for it.
 REPINNED_REPO=(
-  'minio/minio' 'nocodb/nocodb' 'photoprism/photoprism' 'ollama/ollama'
+  'nocodb/nocodb' 'photoprism/photoprism' 'ollama/ollama'
   'frooodle/s-pdf' 'actualbudget/actual-server' 'quay.io/hedgedoc/hedgedoc'
-  'vikunja/vikunja' 'triliumnext/notes' 'docuseal/docuseal' 'deluan/navidrome'
+  'vikunja/vikunja' 'triliumnext/trilium' 'docuseal/docuseal' 'deluan/navidrome'
   'lscr.io/linuxserver/calibre-web' 'jvmilazz0/kavita' 'lscr.io/linuxserver/plex'
   'freshrss/freshrss' 'ghcr.io/linkwarden/linkwarden' 'vabene1111/recipes'
   'ghcr.io/mealie-recipes/mealie' 'binwiederhier/ntfy' 'gotify/server'
@@ -339,6 +348,20 @@ for repo in "${REPINNED_REPO[@]}"; do
   fi
 done
 [ "$regressed" -eq 0 ] && ok "none of the ${#REPINNED_REPO[@]} re-pinned images regressed back to :latest"
+
+echo
+echo "§9 the image age check still tells a finding from a pass"
+
+if python3 -I scripts/check-template-images.py --self-test >/dev/null 2>&1; then
+  ok "check-template-images.py passes its own self-test"
+else
+  bad "scripts/check-template-images.py --self-test fails"
+fi
+if grep -qF 'scripts/check-template-images.py' .github/workflows/template-census.yml; then
+  ok "the Template Census workflow runs it"
+else
+  bad "no workflow runs scripts/check-template-images.py"
+fi
 
 echo
 printf 'passed: %d   failed: %d\n' "$PASS" "$FAIL"

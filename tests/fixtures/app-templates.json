@@ -1,6 +1,6 @@
 {
   "_generated": "Do not edit. Source of truth is TEMPLATES in panel/agent/src/services/docker_apps.rs. Regenerate with UPDATE_TEMPLATE_CATALOGUE=1 cargo test -p dockpanel-agent catalogue",
-  "count": 147,
+  "count": 144,
   "templates": [
     {
       "category": "CMS",
@@ -85,7 +85,7 @@
       "default_port": 8081,
       "env_vars": [],
       "id": "adminer",
-      "image": "adminer:4",
+      "image": "adminer:6",
       "name": "Adminer",
       "volumes": []
     },
@@ -122,7 +122,7 @@
       "default_port": 3000,
       "env_vars": [],
       "id": "gitea",
-      "image": "gitea/gitea:1",
+      "image": "gitea/gitea:28",
       "name": "Gitea",
       "volumes": [
         "/data",
@@ -291,7 +291,7 @@
         }
       ],
       "id": "directus",
-      "image": "directus/directus:11",
+      "image": "directus/directus:12",
       "name": "Directus",
       "volumes": [
         "/directus/uploads",
@@ -320,7 +320,7 @@
         }
       ],
       "id": "nextcloud",
-      "image": "nextcloud:30",
+      "image": "nextcloud:34",
       "name": "Nextcloud",
       "volumes": [
         "/var/www/html"
@@ -419,7 +419,7 @@
         }
       ],
       "id": "umami",
-      "image": "ghcr.io/umami-software/umami:postgresql-v2.15.1",
+      "image": "ghcr.io/umami-software/umami:3",
       "name": "Umami",
       "volumes": []
     },
@@ -458,43 +458,10 @@
         }
       ],
       "id": "pgadmin",
-      "image": "dpage/pgadmin4:8",
+      "image": "dpage/pgadmin4:9",
       "name": "pgAdmin",
       "volumes": [
         "/var/lib/pgadmin"
-      ]
-    },
-    {
-      "category": "Storage",
-      "cmd": [
-        "server",
-        "/data",
-        "--console-address",
-        ":9001"
-      ],
-      "container_port": "9000/tcp",
-      "default_port": 9000,
-      "env_vars": [
-        {
-          "default": "minioadmin",
-          "label": "Root User",
-          "name": "MINIO_ROOT_USER",
-          "required": true,
-          "secret": false
-        },
-        {
-          "default": "",
-          "label": "Root Password",
-          "name": "MINIO_ROOT_PASSWORD",
-          "required": true,
-          "secret": true
-        }
-      ],
-      "id": "minio",
-      "image": "minio/minio:RELEASE.2025-09-07T16-13-09Z",
-      "name": "MinIO",
-      "volumes": [
-        "/data"
       ]
     },
     {
@@ -559,7 +526,7 @@
       "default_port": 8085,
       "env_vars": [],
       "id": "nocodb",
-      "image": "nocodb/nocodb:2026.08.2",
+      "image": "nocodb/nocodb:2026.12.0",
       "name": "NocoDB",
       "volumes": [
         "/usr/app/data"
@@ -585,7 +552,7 @@
       "default_port": 8096,
       "env_vars": [],
       "id": "jellyfin",
-      "image": "jellyfin/jellyfin:10",
+      "image": "jellyfin/jellyfin:12",
       "name": "Jellyfin",
       "volumes": [
         "/config",
@@ -655,7 +622,7 @@
       "default_port": 5000,
       "env_vars": [],
       "id": "registry",
-      "image": "registry:2",
+      "image": "registry:3",
       "name": "Docker Registry",
       "volumes": [
         "/var/lib/registry"
@@ -668,7 +635,7 @@
       "default_port": 8025,
       "env_vars": [],
       "id": "mailpit",
-      "image": "axllent/mailpit:v1.30",
+      "image": "axllent/mailpit:v1",
       "name": "Mailpit",
       "volumes": []
     },
@@ -681,13 +648,13 @@
         {
           "default": "",
           "label": "Web Password",
-          "name": "WEBPASSWORD",
+          "name": "FTLCONF_webserver_api_password",
           "required": true,
           "secret": true
         }
       ],
       "id": "pihole",
-      "image": "pihole/pihole:2024.07.0",
+      "image": "pihole/pihole:2026.12.0",
       "name": "Pi-hole",
       "volumes": [
         "/etc/pihole",
@@ -813,7 +780,7 @@
         }
       ],
       "id": "outline",
-      "image": "outlinewiki/outline:1.9",
+      "image": "outlinewiki/outline:1.14",
       "name": "Outline",
       "volumes": [
         "/var/lib/outline/data"
@@ -864,7 +831,7 @@
         }
       ],
       "id": "rocketchat",
-      "image": "rocketchat/rocket.chat:8.7.0",
+      "image": "rocketchat/rocket.chat:8.7.4",
       "name": "Rocket.Chat",
       "volumes": [
         "/app/uploads"
@@ -984,7 +951,7 @@
         }
       ],
       "id": "authentik",
-      "image": "ghcr.io/goauthentik/server:2024.12",
+      "image": "ghcr.io/goauthentik/server:2026.8",
       "name": "Authentik",
       "volumes": [
         "/media",
@@ -1090,7 +1057,7 @@
         }
       ],
       "id": "sonarqube",
-      "image": "sonarqube:10-community",
+      "image": "sonarqube:community",
       "name": "SonarQube",
       "volumes": [
         "/opt/sonarqube/data",
@@ -1105,7 +1072,7 @@
       "default_port": 3009,
       "env_vars": [],
       "id": "forgejo",
-      "image": "codeberg.org/forgejo/forgejo:9",
+      "image": "codeberg.org/forgejo/forgejo:15",
       "name": "Forgejo",
       "volumes": [
         "/data",
@@ -1293,7 +1260,7 @@
         }
       ],
       "id": "typebot",
-      "image": "baptistearno/typebot-builder:2",
+      "image": "baptistearno/typebot-builder:3",
       "name": "Typebot",
       "volumes": []
     },
@@ -1537,7 +1504,7 @@
       "default_port": 8383,
       "env_vars": [],
       "id": "trilium",
-      "image": "triliumnext/notes:v0.95.0",
+      "image": "triliumnext/trilium:v0.108.1",
       "name": "Trilium Notes",
       "volumes": [
         "/home/node/trilium-data"
@@ -1673,7 +1640,7 @@
       "default_port": 8284,
       "env_vars": [],
       "id": "freshrss",
-      "image": "freshrss/freshrss:1.29.1",
+      "image": "freshrss/freshrss:1.31.0",
       "name": "FreshRSS",
       "volumes": [
         "/var/www/FreshRSS/data",
@@ -2226,7 +2193,7 @@
         }
       ],
       "id": "wordpress-docker",
-      "image": "wordpress:6-apache",
+      "image": "wordpress:7-apache",
       "name": "WordPress (Docker)",
       "volumes": [
         "/var/www/html"
@@ -2460,7 +2427,7 @@
         }
       ],
       "id": "langflow",
-      "image": "langflowai/langflow:1.12.0",
+      "image": "langflowai/langflow:1.14.1",
       "name": "Langflow",
       "volumes": [
         "/app/langflow"
@@ -2565,7 +2532,7 @@
         }
       ],
       "id": "surrealdb",
-      "image": "surrealdb/surrealdb:v3.2.4",
+      "image": "surrealdb/surrealdb:v3.3",
       "name": "SurrealDB",
       "volumes": [
         "/data"
@@ -2610,19 +2577,6 @@
       "name": "TimescaleDB",
       "volumes": [
         "/var/lib/postgresql/data"
-      ]
-    },
-    {
-      "category": "Database",
-      "cmd": null,
-      "container_port": "6379/tcp",
-      "default_port": 6381,
-      "env_vars": [],
-      "id": "keydb",
-      "image": "eqalpha/keydb:latest",
-      "name": "KeyDB",
-      "volumes": [
-        "/data"
       ]
     },
     {
@@ -2827,7 +2781,7 @@
         }
       ],
       "id": "bazarr",
-      "image": "lscr.io/linuxserver/bazarr:1.6.0",
+      "image": "lscr.io/linuxserver/bazarr:1.6.3",
       "name": "Bazarr",
       "volumes": [
         "/config",
@@ -2975,7 +2929,7 @@
         }
       ],
       "id": "tautulli",
-      "image": "lscr.io/linuxserver/tautulli:2.18.1",
+      "image": "lscr.io/linuxserver/tautulli:2.19.1",
       "name": "Tautulli",
       "volumes": [
         "/config"
@@ -3052,7 +3006,7 @@
         }
       ],
       "id": "graylog",
-      "image": "graylog/graylog:6.1",
+      "image": "graylog/graylog:7.1",
       "name": "Graylog",
       "volumes": [
         "/usr/share/graylog/data"
@@ -3113,19 +3067,6 @@
       "volumes": [
         "/var/www/html/public/userfiles",
         "/var/www/html/userfiles"
-      ]
-    },
-    {
-      "category": "Productivity",
-      "cmd": null,
-      "container_port": "8000/tcp",
-      "default_port": 8306,
-      "env_vars": [],
-      "id": "focalboard",
-      "image": "mattermost/focalboard:latest",
-      "name": "Focalboard",
-      "volumes": [
-        "/opt/focalboard/data"
       ]
     },
     {
@@ -3196,7 +3137,7 @@
       "default_port": 8307,
       "env_vars": [],
       "id": "element-web",
-      "image": "vectorim/element-web:v1.12.27",
+      "image": "vectorim/element-web:v1.12.38",
       "name": "Element Web",
       "volumes": []
     },
@@ -3329,7 +3270,7 @@
       "default_port": 9333,
       "env_vars": [],
       "id": "seaweedfs",
-      "image": "chrislusf/seaweedfs:4.45",
+      "image": "chrislusf/seaweedfs:4.59",
       "name": "SeaweedFS",
       "volumes": [
         "/data"
@@ -3342,7 +3283,7 @@
       "default_port": 1514,
       "env_vars": [],
       "id": "wazuh",
-      "image": "wazuh/wazuh-manager:4.9.2",
+      "image": "wazuh/wazuh-manager:4.14.8",
       "name": "Wazuh Manager",
       "volumes": [
         "/var/ossec/api/configuration",
@@ -3538,7 +3479,7 @@
         }
       ],
       "id": "redash",
-      "image": "redash/redash:8.0.0.b32245",
+      "image": "redash/redash:26.9.0",
       "name": "Redash",
       "volumes": []
     },

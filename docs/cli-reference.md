@@ -219,7 +219,7 @@ prometheus        monitoring    Prometheus       Metrics collection
 uptime-kuma       monitoring    Uptime Kuma      Uptime monitoring
 nextcloud         storage       Nextcloud        Self-hosted cloud storage
 ...
-(147 templates across 14 categories)
+(144 templates across 14 categories)
 ```
 
 #### `dockpanel apps deploy`

@@ -327,12 +327,6 @@ static GPU_RECOMMENDED_TEMPLATES: &[&str] = &[
 /// keep deciding its own startup, so upstream can change it without this catalogue
 /// silently overriding them.
 ///
-/// `minio` needs it because `minio/minio`'s default `CMD` is `["minio"]`, which
-/// prints usage and **exits 0**. Nothing here crashes — the container simply has no
-/// supervised process, so `unless-stopped` restarts it forever at `ExitCode: 0`
-/// (issue #101). `/data` is the path the template already mounts a volume at, so the
-/// served directory and the persisted directory are the same one; a `server` command
-/// pointed anywhere else would come up healthy and lose every object on restart.
 /// What a domain-derived env var should be filled in with.
 ///
 /// The variants are the shapes real apps ask for, and they are not
@@ -535,7 +529,6 @@ fn is_domain_derived(template_id: &str, name: &str) -> bool {
 }
 
 static TEMPLATE_CMD: &[(&str, &[&str])] = &[
-    ("minio", &["server", "/data", "--console-address", ":9001"]),
     // Each entry below was established by RUNNING the image and observing it
     // both ways: with no command it exits, with this command it stays up and
     // answers on its port. `cloudflared`'s own default Cmd is ["version"], so
@@ -578,7 +571,38 @@ fn template_cmd(id: &str) -> Option<Vec<String>> {
     TEMPLATE_CMD
         .iter()
         .find(|(template_id, _)| *template_id == id)
-        .map(|(_, args)| args.iter().map(|a| (*a).to_string()).collect())
+        .map(|(_, args)| *args)
+        .or_else(|| retired_template(id).map(|r| r.cmd))
+        .filter(|args| !args.is_empty())
+        .map(|args| args.iter().map(|a| (*a).to_string()).collect())
+}
+
+/// A template withdrawn from the catalogue whose containers may still be running.
+///
+/// A recreate asks the catalogue for the command to run and the paths that must survive, so
+/// dropping a row outright changes how an existing app is updated: MinIO would come back
+/// without `server /data`, print its usage and exit 0 (issue #101). Withdrawn means no new
+/// deploys; what is already running is recreated as before.
+struct RetiredTemplate {
+    id: &'static str,
+    cmd: &'static [&'static str],
+    volumes: &'static [&'static str],
+}
+
+/// MinIO's image was removed from Docker Hub and quay.io. KeyDB and Focalboard have had no
+/// image since 2023.
+static RETIRED_TEMPLATES: &[RetiredTemplate] = &[
+    RetiredTemplate {
+        id: "minio",
+        cmd: &["server", "/data", "--console-address", ":9001"],
+        volumes: &["/data"],
+    },
+    RetiredTemplate { id: "keydb", cmd: &[], volumes: &["/data"] },
+    RetiredTemplate { id: "focalboard", cmd: &[], volumes: &["/opt/focalboard/data"] },
+];
+
+fn retired_template(id: &str) -> Option<&'static RetiredTemplate> {
+    RETIRED_TEMPLATES.iter().find(|r| r.id == id)
 }
 
 /// `tecnativa/docker-socket-proxy`'s per-endpoint ACL, spelled out in full and
@@ -956,7 +980,7 @@ fn named_volumes_of(mounts: &[bollard::models::MountPoint]) -> Vec<String> {
 //     branch/commit-hash tag (`develop`, `master`, a bare `sha-*`), never a
 //     numbered release — pinning to one of those would look like a version
 //     and mean nothing.
-//   - activepieces, dashy, dify, flowise, focalboard, keydb, superset: no tag
+//   - activepieces, dashy, dify, flowise, superset: no tag
 //     in the registry (searched the 200 most-recently-pushed, or the full
 //     history for smaller repos) shares `:latest`'s digest at all.
 //   - audiobookshelf, changedetection, dragonflydb, homarr, homepage, huginn,
@@ -1080,7 +1104,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Adminer",
         description: "Lightweight database management UI supporting MySQL, PostgreSQL, SQLite",
         category: "Tools",
-        image: "adminer:4",
+        image: "adminer:6",
         default_port: 8081,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1131,7 +1155,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Gitea",
         description: "Lightweight self-hosted Git service with issues, pull requests, and CI/CD",
         category: "Development",
-        image: "gitea/gitea:1",
+        image: "gitea/gitea:28",
         default_port: 3000,
         container_port: "3000/tcp",
         env_vars: &[],
@@ -1201,9 +1225,9 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "directus",
         name: "Directus",
-        description: "Open data platform — instant REST & GraphQL API for any SQL database",
+        description: "Open data platform — instant REST & GraphQL API for any SQL database. Version 12 enforces its license: without a key it runs on the free Core tier",
         category: "CMS",
-        image: "directus/directus:11",
+        image: "directus/directus:12",
         default_port: 8055,
         container_port: "8055/tcp",
         env_vars: &[
@@ -1218,7 +1242,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Nextcloud",
         description: "Self-hosted productivity platform — files, calendar, contacts, and more",
         category: "Storage",
-        image: "nextcloud:30",
+        image: "nextcloud:34",
         default_port: 8082,
         container_port: "80/tcp",
         env_vars: &[
@@ -1288,7 +1312,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Umami",
         description: "Simple, privacy-focused website analytics",
         category: "Analytics",
-        image: "ghcr.io/umami-software/umami:postgresql-v2.15.1",
+        image: "ghcr.io/umami-software/umami:3",
         default_port: 3003,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1313,7 +1337,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "pgAdmin",
         description: "Web-based PostgreSQL management and administration tool",
         category: "Tools",
-        image: "dpage/pgadmin4:8",
+        image: "dpage/pgadmin4:9",
         default_port: 5050,
         container_port: "80/tcp",
         env_vars: &[
@@ -1321,20 +1345,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "PGADMIN_DEFAULT_PASSWORD", label: "Admin Password", default: "", required: true, secret: true },
         ],
         volumes: &["/var/lib/pgadmin"],
-    },
-    AppTemplateDef {
-        id: "minio",
-        name: "MinIO",
-        description: "High-performance S3-compatible object storage",
-        category: "Storage",
-        image: "minio/minio:RELEASE.2025-09-07T16-13-09Z",
-        default_port: 9000,
-        container_port: "9000/tcp",
-        env_vars: &[
-            EnvVarDef { name: "MINIO_ROOT_USER", label: "Root User", default: "minioadmin", required: true, secret: false },
-            EnvVarDef { name: "MINIO_ROOT_PASSWORD", label: "Root Password", default: "", required: true, secret: true },
-        ],
-        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "vaultwarden",
@@ -1379,7 +1389,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "NocoDB",
         description: "Open-source Airtable alternative — turn any database into a spreadsheet",
         category: "Tools",
-        image: "nocodb/nocodb:2026.08.2",
+        image: "nocodb/nocodb:2026.12.0",
         default_port: 8085,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1405,7 +1415,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Jellyfin",
         description: "Free media server for movies, TV shows, music, and photos",
         category: "Media",
-        image: "jellyfin/jellyfin:10",
+        image: "jellyfin/jellyfin:12",
         default_port: 8096,
         container_port: "8096/tcp",
         env_vars: &[],
@@ -1444,7 +1454,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Docker Registry",
         description: "Private Docker image registry for storing and distributing container images",
         category: "Development",
-        image: "registry:2",
+        image: "registry:3",
         default_port: 5000,
         container_port: "5000/tcp",
         env_vars: &[],
@@ -1455,7 +1465,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Mailpit",
         description: "Email testing tool — catches outgoing emails for dev/testing",
         category: "Development",
-        image: "axllent/mailpit:v1.30",
+        image: "axllent/mailpit:v1",
         default_port: 8025,
         container_port: "8025/tcp",
         env_vars: &[],
@@ -1466,11 +1476,11 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Pi-hole",
         description: "Network-wide ad blocker and DNS sinkhole",
         category: "Networking",
-        image: "pihole/pihole:2024.07.0",
+        image: "pihole/pihole:2026.12.0",
         default_port: 8088,
         container_port: "80/tcp",
         env_vars: &[
-            EnvVarDef { name: "WEBPASSWORD", label: "Web Password", default: "", required: true, secret: true },
+            EnvVarDef { name: "FTLCONF_webserver_api_password", label: "Web Password", default: "", required: true, secret: true },
         ],
         volumes: &["/etc/pihole", "/etc/dnsmasq.d"],
     },
@@ -1521,7 +1531,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Outline",
         description: "Team knowledge base and wiki with a fast, beautiful editor",
         category: "Tools",
-        image: "outlinewiki/outline:1.9",
+        image: "outlinewiki/outline:1.14",
         default_port: 3006,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1551,7 +1561,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Rocket.Chat",
         description: "Open-source team communication platform with channels, DMs, and video",
         category: "Tools",
-        image: "rocketchat/rocket.chat:8.7.0",
+        image: "rocketchat/rocket.chat:8.7.4",
         default_port: 3007,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1598,7 +1608,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Authentik",
         description: "Open-source identity provider with SSO, MFA, and user management",
         category: "Security",
-        image: "ghcr.io/goauthentik/server:2024.12",
+        image: "ghcr.io/goauthentik/server:2026.8",
         default_port: 9001,
         container_port: "9000/tcp",
         env_vars: &[
@@ -1647,7 +1657,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SonarQube",
         description: "Continuous code quality and security inspection platform",
         category: "Development",
-        image: "sonarqube:10-community",
+        image: "sonarqube:community",
         default_port: 9002,
         container_port: "9000/tcp",
         env_vars: &[
@@ -1662,7 +1672,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Forgejo",
         description: "Community-driven Git forge — lightweight Gitea fork with extra features",
         category: "Development",
-        image: "codeberg.org/forgejo/forgejo:9",
+        image: "codeberg.org/forgejo/forgejo:15",
         default_port: 3009,
         container_port: "3000/tcp",
         env_vars: &[],
@@ -1743,7 +1753,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Typebot",
         description: "Open-source chatbot builder with drag-and-drop visual editor",
         category: "Tools",
-        image: "baptistearno/typebot-builder:2",
+        image: "baptistearno/typebot-builder:3",
         default_port: 3012,
         container_port: "3000/tcp",
         env_vars: &[
@@ -1911,7 +1921,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Trilium Notes",
         description: "Hierarchical note-taking application with rich text, relations, and scripting",
         category: "Tools",
-        image: "triliumnext/notes:v0.95.0",
+        image: "triliumnext/trilium:v0.108.1",
         default_port: 8383,
         container_port: "8080/tcp",
         env_vars: &[],
@@ -1997,7 +2007,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "FreshRSS",
         description: "Self-hosted RSS feed aggregator with full-text search and mobile apps",
         category: "Tools",
-        image: "freshrss/freshrss:1.29.1",
+        image: "freshrss/freshrss:1.31.0",
         default_port: 8284,
         container_port: "80/tcp",
         env_vars: &[],
@@ -2344,7 +2354,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "WordPress (Docker)",
         description: "World's most popular CMS as a Docker container with Apache and PHP",
         category: "CMS",
-        image: "wordpress:6-apache",
+        image: "wordpress:7-apache",
         default_port: 8294,
         container_port: "80/tcp",
         env_vars: &[
@@ -2475,7 +2485,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Langflow",
         description: "Visual framework for building multi-agent and RAG applications",
         category: "AI",
-        image: "langflowai/langflow:1.12.0",
+        image: "langflowai/langflow:1.14.1",
         default_port: 7862,
         container_port: "7860/tcp",
         env_vars: &[
@@ -2520,7 +2530,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SurrealDB",
         description: "Multi-model database for web, mobile, serverless, and backend (SQL, graph, document)",
         category: "Database",
-        image: "surrealdb/surrealdb:v3.2.4",
+        image: "surrealdb/surrealdb:v3.3",
         default_port: 8300,
         container_port: "8000/tcp",
         env_vars: &[
@@ -2553,17 +2563,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "POSTGRES_PASSWORD", label: "Password", default: "", required: true, secret: true },
         ],
         volumes: &["/var/lib/postgresql/data"],
-    },
-    AppTemplateDef {
-        id: "keydb",
-        name: "KeyDB",
-        description: "Multi-threaded fork of Redis with active replication and flash storage support",
-        category: "Database",
-        image: "eqalpha/keydb:latest",
-        default_port: 6381,
-        container_port: "6379/tcp",
-        env_vars: &[],
-        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "dragonflydb",
@@ -2693,7 +2692,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Bazarr",
         description: "Companion app for Sonarr and Radarr to manage and download subtitles",
         category: "Media",
-        image: "lscr.io/linuxserver/bazarr:1.6.0",
+        image: "lscr.io/linuxserver/bazarr:1.6.3",
         default_port: 6767,
         container_port: "6767/tcp",
         env_vars: &[
@@ -2778,7 +2777,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Tautulli",
         description: "Monitoring and tracking tool for Plex Media Server usage and statistics",
         category: "Media",
-        image: "lscr.io/linuxserver/tautulli:2.18.1",
+        image: "lscr.io/linuxserver/tautulli:2.19.1",
         default_port: 8183,
         container_port: "8181/tcp",
         env_vars: &[
@@ -2807,7 +2806,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Graylog",
         description: "Centralized log management and analysis platform with alerting",
         category: "Monitoring",
-        image: "graylog/graylog:6.1",
+        image: "graylog/graylog:7.1",
         default_port: 9200,
         container_port: "9000/tcp",
         env_vars: &[
@@ -2848,17 +2847,6 @@ static TEMPLATES: &[AppTemplateDef] = &[
         volumes: &["/var/www/html/public/userfiles", "/var/www/html/userfiles"],
     },
     AppTemplateDef {
-        id: "focalboard",
-        name: "Focalboard",
-        description: "Open-source project management tool (Trello/Notion/Asana alternative by Mattermost)",
-        category: "Productivity",
-        image: "mattermost/focalboard:latest",
-        default_port: 8306,
-        container_port: "8000/tcp",
-        env_vars: &[],
-        volumes: &["/opt/focalboard/data"],
-    },
-    AppTemplateDef {
         id: "joplin-server",
         name: "Joplin Server",
         description: "Sync server for Joplin note-taking app with sharing and collaboration",
@@ -2883,7 +2871,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Element Web",
         description: "Feature-rich Matrix client for secure, decentralized communication",
         category: "Communication",
-        image: "vectorim/element-web:v1.12.27",
+        image: "vectorim/element-web:v1.12.38",
         default_port: 8307,
         container_port: "80/tcp",
         env_vars: &[],
@@ -2995,7 +2983,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "SeaweedFS",
         description: "Fast distributed storage system for billions of files with S3 API support",
         category: "Storage",
-        image: "chrislusf/seaweedfs:4.45",
+        image: "chrislusf/seaweedfs:4.59",
         default_port: 9333,
         container_port: "9333/tcp",
         env_vars: &[],
@@ -3007,7 +2995,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Wazuh Manager",
         description: "Open-source security platform for threat detection, compliance, and incident response",
         category: "Security",
-        image: "wazuh/wazuh-manager:4.9.2",
+        image: "wazuh/wazuh-manager:4.14.8",
         default_port: 1514,
         container_port: "1514/tcp",
         env_vars: &[],
@@ -3092,7 +3080,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         name: "Redash",
         description: "Connect to any data source, visualize, and share dashboards with your team",
         category: "Analytics",
-        image: "redash/redash:8.0.0.b32245",
+        image: "redash/redash:26.9.0",
         default_port: 5100,
         container_port: "5000/tcp",
         env_vars: &[
@@ -4865,7 +4853,7 @@ fn unmounted_declared_volumes(
 fn non_catalogue_volumes(template_id: &str) -> &'static [&'static str] {
     match template_id {
         "roundcube" => &["/var/roundcube/db"],
-        _ => &[],
+        _ => retired_template(template_id).map_or(&[], |r| r.volumes),
     }
 }
 
@@ -6226,34 +6214,32 @@ pub async fn remove_app(container_id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// `minio/minio`'s default `CMD` is `["minio"]`, which prints usage and exits
-    /// 0 — so the container restarts forever at `ExitCode: 0` rather than serving
-    /// (issue #101). Verified against the image s339: without these arguments the
-    /// container reached `restarting` with 7 restarts and exit 0; with them it ran
-    /// with 0 restarts and answered 200 on both the S3 port and the console.
+    /// A withdrawn template is gone from the deploy form and nowhere else: an app already
+    /// running from it must still get its command and keep its data when it is recreated.
     #[test]
-    fn minio_overrides_a_cmd_that_would_exit_instead_of_serving() {
-        let cmd = template_cmd("minio").expect("minio must carry startup arguments");
-        assert_eq!(cmd, vec!["server", "/data", "--console-address", ":9001"]);
-
-        // The served path must be the one the template persists, or the container
-        // comes up healthy and silently loses every object on restart.
-        let minio = TEMPLATES
-            .iter()
-            .find(|t| t.id == "minio")
-            .expect("the minio template must exist");
-        assert!(
-            minio.volumes.contains(&"/data"),
-            "minio serves /data but persists {:?}",
-            minio.volumes
+    fn a_retired_template_is_still_recreated_as_before() {
+        assert_eq!(
+            template_cmd("minio").expect("minio must carry startup arguments"),
+            vec!["server", "/data", "--console-address", ":9001"]
         );
+        assert_eq!(non_catalogue_volumes("minio"), ["/data"]);
+        assert_eq!(non_catalogue_volumes("keydb"), ["/data"]);
+        assert_eq!(non_catalogue_volumes("focalboard"), ["/opt/focalboard/data"]);
+        assert!(template_cmd("keydb").is_none());
+        for r in RETIRED_TEMPLATES {
+            assert!(
+                TEMPLATES.iter().all(|t| t.id != r.id),
+                "'{}' is both retired and in the catalogue",
+                r.id
+            );
+        }
     }
 
     /// Absence is the default for an image whose entrypoint already serves — but
     /// absence is NOT proof that a template is fine.
     ///
-    /// ⚠ **MinIO is not the only template in this class.** A catalogue audit found
-    /// at least seven more whose image cannot come up as shipped, verified from
+    /// ⚠ **MinIO (now retired) was not the only template in this class.** A catalogue
+    /// audit found at least seven more whose image cannot come up as shipped, verified from
     /// their image config: `cloudflared` (Cmd `["version"]` — prints a version and
     /// exits, every time, while the template collects a TUNNEL_TOKEN it has no way
     /// to use), `ntfy`, `trivy` and `surrealdb` (multi-command CLI entrypoints with
@@ -7934,6 +7920,56 @@ mod tests {
         t.env_vars.iter().any(|e| e.required && e.default.is_empty())
     }
 
+    /// Did the deploy fail because the registry would not hand over the image?
+    ///
+    /// Judged for every template, ahead of both exclusion rules: no operator value and no
+    /// recorded defect can make a missing image appear. MinIO's repository was deleted and
+    /// the census stayed green, reporting the refusal as `unjudged` because the template
+    /// asks for a password.
+    fn census_image_unpullable(outcome: &Result<(), String>) -> bool {
+        matches!(outcome, Err(e) if e.contains(IMAGE_PULL_FAILED))
+    }
+
+    #[test]
+    fn a_missing_image_is_not_excused_by_what_the_template_asks_for() {
+        let gone = Err(format!("deploy refused: {IMAGE_PULL_FAILED} 'a/b:1': 404"));
+        assert!(census_image_unpullable(&gone));
+        assert!(!census_image_unpullable(&Err("container is restarting".into())));
+        assert!(!census_image_unpullable(&Ok(())));
+    }
+
+    /// Real values for required fields, from `TEMPLATE_CENSUS_ENV_FILE`: one
+    /// `template NAME=value` per line. With databases standing next to it the census can
+    /// judge a template it could otherwise only report on.
+    fn census_supplied_env(text: &str, template_id: &str) -> HashMap<String, String> {
+        text.lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .filter(|(id, _)| *id == template_id)
+            .filter_map(|(_, pair)| pair.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// Is a value only a human can give still missing? Judged only when none is: with one
+    /// real value and one invented, a failure says nothing.
+    fn census_still_needs_input(t: &AppTemplateDef, supplied: &HashMap<String, String>) -> bool {
+        t.env_vars
+            .iter()
+            .any(|e| e.required && e.default.is_empty() && !supplied.contains_key(e.name))
+    }
+
+    #[test]
+    fn a_template_is_judged_only_when_every_required_value_is_real() {
+        let t = template_by_id("typebot");
+        let file = "typebot DATABASE_URL=postgres://u:p@h/db\nother NEXTAUTH_URL=x\n\
+                    typebot NEXTAUTH_URL=http://h:1/?a=b";
+        let some = census_supplied_env(file, "typebot");
+        assert_eq!(some["NEXTAUTH_URL"], "http://h:1/?a=b");
+        assert!(census_still_needs_input(t, &some));
+        let all = census_supplied_env(&format!("{file}\ntypebot ENCRYPTION_SECRET=s"), "typebot");
+        assert!(!census_still_needs_input(t, &all));
+    }
+
     /// Templates that genuinely do NOT work, are not fixed, and are recorded here
     /// rather than left to turn the census permanently red.
     ///
@@ -8204,6 +8240,11 @@ mod tests {
             TEMPLATES.len()
         );
 
+        let supplied_file = std::env::var("TEMPLATE_CENSUS_ENV_FILE")
+            .ok()
+            .map(|path| std::fs::read_to_string(&path).expect("TEMPLATE_CENSUS_ENV_FILE is readable"))
+            .unwrap_or_default();
+
         let docker = Docker::connect_with_local_defaults().expect("a Docker daemon");
         let mut broken: Vec<String> = Vec::new();
         let mut unexpectedly_fine: Vec<String> = Vec::new();
@@ -8219,6 +8260,8 @@ mod tests {
                     env.insert(ev.name.to_string(), census_synthetic_value(ev.name, port));
                 }
             }
+            let supplied = census_supplied_env(&supplied_file, t.id);
+            env.extend(supplied.clone());
 
             // Leave nothing behind from an interrupted earlier run.
             let _ = remove_app(&format!("{CONTAINER_NAME_PREFIX}{name}")).await;
@@ -8323,10 +8366,16 @@ mod tests {
                 }
             }
 
-            // The derived rule first: a template the operator must configure is one
+            if let (true, Err(e)) = (census_image_unpullable(&outcome), &outcome) {
+                println!("  BROKEN  {} — {e}", t.id);
+                broken.push(format!("{} — {e}", t.id));
+                continue;
+            }
+
+            // The derived rule next: a template the operator must configure is one
             // this run cannot judge in EITHER direction, so it is reported and
             // never asserted on.
-            if census_needs_operator_input(t) {
+            if census_still_needs_input(t, &supplied) {
                 match outcome {
                     Ok(()) => println!("  unjudged {} (serves anyway on a synthetic value)", t.id),
                     Err(e) => println!("  unjudged {} (needs operator input; {e})", t.id),

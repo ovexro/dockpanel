@@ -40,12 +40,27 @@ on:
       - 'panel/agent/src/services/docker_apps.rs'
       - 'tests/fixtures/app-templates.json'
       - '.github/workflows/template-census.yml'
+      - 'scripts/check-template-images.py'
 
 concurrency:
   group: template-census
   cancel-in-progress: false
 
 jobs:
+  # The census asks whether a template still serves; it cannot see that an image was
+  # deleted behind an operator-supplied value, or that its release line ended.
+  images:
+    name: Every catalogue image exists and is still built
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Ask the registries
+        run: python3 -I scripts/check-template-images.py
+
   census:
     name: Shard ${{ matrix.shard }} of 4 — the catalogue still deploys
     runs-on: ubuntu-latest

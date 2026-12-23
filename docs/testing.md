@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-ten suites, **5506 assertions**, all green at the current commit:
+survivable. Two-hundred-ten suites, **5512 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -482,7 +482,7 @@ survivable. Two-hundred-ten suites, **5506 assertions**, all green at the curren
 | `apt-lock-wait-pin-e2e.sh` | 11 |
 | `ufw-enable-ssh-pin-e2e.sh` | 11 |
 | `ship-gate-pin-e2e.sh` | 19 |
-| `app-template-images-pin-e2e.sh` | 20 |
+| `app-template-images-pin-e2e.sh` | 26 |
 | `app-volume-ownership-pin-e2e.sh` | 39 |
 | `theme-contrast-pin-e2e.sh` | 27 |
 | `db-schema-browser-pin-e2e.sh` | 23 |
