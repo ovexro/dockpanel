@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a failed image pull reported only "Docker stream error"
+
+- When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
+
 ## [2.273.2]
 
 ### Security — app templates deployed vulnerable or abandoned images

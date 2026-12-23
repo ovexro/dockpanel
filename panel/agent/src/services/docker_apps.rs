@@ -4159,6 +4159,16 @@ fn chown_root_owned_entries(
 
 /// Pull the image a new container is about to be created from.
 ///
+/// What an error from Docker actually says. bollard prints one that arrives inside a
+/// pull stream as the fixed sentence "Docker stream error" and keeps the daemon's own
+/// words (a rate limit, a dropped connection, a full disk) in a field.
+pub(crate) fn docker_error_text(e: &bollard::errors::Error) -> String {
+    match e {
+        bollard::errors::Error::DockerStreamError { error } => error.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The pull stream is the only place Docker says WHY it could not fetch an image: a
 /// rate limit, a tag that is gone, a refused login, a registry it cannot reach. A door
 /// that only logged that error went on to `create_container`, which answered "No such
@@ -4181,8 +4191,9 @@ pub(crate) async fn pull_for_create(
         );
         while let Some(result) = pull.next().await {
             if let Err(e) = result {
-                tracing::warn!("Image pull warning for {image}: {e}");
-                pull_error = Some(e.to_string());
+                let why = docker_error_text(&e);
+                tracing::warn!("Image pull warning for {image}: {why}");
+                pull_error = Some(why);
             }
         }
     })
@@ -5572,7 +5583,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     let mut pull_error: Option<String> = None;
     while let Some(result) = pull.next().await {
         if let Err(e) = result {
-            pull_error = Some(e.to_string());
+            pull_error = Some(docker_error_text(&e));
         }
     }
 
@@ -5861,7 +5872,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     let mut last_err: Option<String> = None;
     while let Some(result) = pull.next().await {
         if let Err(e) = result {
-            last_err = Some(e.to_string());
+            last_err = Some(docker_error_text(&e));
         }
     }
     if docker.inspect_image(new_image).await.is_err() {
@@ -7891,6 +7902,41 @@ mod tests {
             .expect_err("nothing to deploy from");
         assert!(err.starts_with(IMAGE_PULL_FAILED), "{err}");
         assert!(err.contains("lscr.io/linuxserver/x:1"), "{err}");
+        assert!(err.contains("toomanyrequests"), "{err}");
+    }
+
+    /// A daemon that accepts the pull and fails part way through it, which is how a
+    /// rate limit or a dropped registry connection on a layer arrives.
+    async fn daemon_that_fails_mid_pull() -> Docker {
+        use axum::{http::{StatusCode, Uri}, response::IntoResponse, Json, Router};
+        let app = Router::new().fallback(move |uri: Uri| async move {
+            match uri.path() {
+                "/images/create" => concat!(
+                    r#"{"status":"Pulling fs layer","id":"a1"}"#,
+                    "\r\n",
+                    r#"{"errorDetail":{"message":"toomanyrequests: rate limit"},"error":"toomanyrequests: rate limit"}"#,
+                    "\r\n",
+                )
+                .into_response(),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "message": "No such image" })),
+                )
+                    .into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_fails_part_way_says_why() {
+        let docker = daemon_that_fails_mid_pull().await;
+        let err = pull_for_create(&docker, "lscr.io/linuxserver/x:1", None)
+            .await
+            .expect_err("nothing to deploy from");
         assert!(err.contains("toomanyrequests"), "{err}");
     }
 

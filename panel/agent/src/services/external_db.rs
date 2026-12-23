@@ -386,7 +386,8 @@ pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
     let drain = async {
         while let Some(r) = pull.next().await {
             if let Err(e) = r {
-                return Err(format!("Could not pull the {image} client image: {e}"));
+                let why = crate::services::docker_apps::docker_error_text(&e);
+                return Err(format!("Could not pull the {image} client image: {why}"));
             }
         }
         Ok(())
