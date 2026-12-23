@@ -230,7 +230,7 @@ else
 fi
 
 echo
-echo "§6 the three templates a command cannot fix carry no command"
+echo "§6 which multi-command templates carry a command"
 
 # Adding one would be worse than the defect it appears to cure:
 #   authentik  — needs PostgreSQL and Redis. With `server` it runs happily and
@@ -239,17 +239,20 @@ echo "§6 the three templates a command cannot fix carry no command"
 #   vllm       — takes its model as a command-line argument, but TEMPLATE_CMD is a
 #                static &[&str] and cannot interpolate the MODEL the template
 #                collects.
-#   surrealdb  — needs a datastore path AND a writable volume. It runs as
-#                `nonroot` while the agent creates volume dirs root-owned, so it
-#                cannot write /data; without the path it silently keeps everything
-#                in memory and loses it on restart.
-for id in authentik vllm surrealdb; do
+for id in authentik vllm; do
   if grep -qF "(\"$id\"," <<<"$FLAT"; then
     bad "TEMPLATE_CMD declares '$id' — see this section's comment; that command cannot work"
   else
     ok "'$id' carries no command"
   fi
 done
+# surrealdb was on that list while its volume was root-owned. It runs as `nonroot`
+# and the agent now gives it the volume; the path is what keeps data on disk.
+if grep -qF '("surrealdb",&["start","rocksdb:/data/database"])' <<<"$FLAT"; then
+  ok "'surrealdb' starts with its datastore on the volume"
+else
+  bad "'surrealdb' has no datastore path — it prints help, or keeps everything in memory"
+fi
 
 echo
 echo "§7 dozzle's reinstated socket access is proxied, never mounted directly"

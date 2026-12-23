@@ -35,7 +35,7 @@ A template starts one app container. Some apps also need a value from you, or a 
 | Metabase | `metabase` | Business intelligence and analytics dashboard builder | `metabase/metabase:v0.58-lts` |
 | Plausible Analytics | `plausible` | Privacy-friendly alternative to Google Analytics | `ghcr.io/plausible/community-edition:v3.2.1` |
 | PostHog | `posthog` | Open-source product analytics with session recording, feature flags, and A/B testing | `posthog/posthog:latest` |
-| Redash | `redash` | Connect to any data source, visualize, and share dashboards with your team | `redash/redash:26.9.0` |
+| Redash | `redash` | Connect to any data source, visualize, and share dashboards (needs PostgreSQL, Redis and about 2 GB of RAM) | `redash/redash:26.9.0` |
 | Shynet | `shynet` | Privacy-friendly web analytics without cookies or JavaScript | `milesmcc/shynet:v0.13.1` |
 | Umami | `umami` | Simple, privacy-focused website analytics | `ghcr.io/umami-software/umami:3` |
 
@@ -213,7 +213,7 @@ A template starts one app container. Some apps also need a value from you, or a 
 | Memos | `memos` | Privacy-first lightweight note-taking service (Google Keep alternative) | `neosmemo/memos:stable` |
 | NocoDB | `nocodb` | Open-source Airtable alternative — turn any database into a spreadsheet | `nocodb/nocodb:2026.12.0` |
 | ntfy | `ntfy` | Simple push notification service using HTTP PUT/POST (UnifiedPush compatible) | `binwiederhier/ntfy:v2.28.0` |
-| Outline | `outline` | Team knowledge base and wiki with a fast, beautiful editor | `outlinewiki/outline:1.14` |
+| Outline | `outline` | Team knowledge base and wiki (needs PostgreSQL and Redis; signing in again needs SMTP or OIDC) | `outlinewiki/outline:1.14` |
 | Paperless-ngx | `paperless-ngx` | Document management system that transforms physical documents into searchable archive | `ghcr.io/paperless-ngx/paperless-ngx:latest` |
 | pgAdmin | `pgadmin` | Web-based PostgreSQL management and administration tool | `dpage/pgadmin4:9` |
 | Rocket.Chat | `rocketchat` | Open-source team communication platform with channels, DMs, and video | `rocketchat/rocket.chat:8.7.4` |

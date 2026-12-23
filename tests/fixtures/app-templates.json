@@ -752,9 +752,9 @@
       "env_vars": [
         {
           "default": "",
-          "label": "Secret Key",
+          "label": "Secret Key (64 hex characters; empty = generated)",
           "name": "SECRET_KEY",
-          "required": true,
+          "required": false,
           "secret": true
         },
         {
@@ -775,6 +775,20 @@
           "default": "redis://localhost:6379",
           "label": "Redis URL",
           "name": "REDIS_URL",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "disable",
+          "label": "Database SSL mode",
+          "name": "PGSSLMODE",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "local",
+          "label": "File storage (local or s3)",
+          "name": "FILE_STORAGE",
           "required": false,
           "secret": false
         }
@@ -2424,6 +2438,20 @@
           "name": "LANGFLOW_AUTO_LOGIN",
           "required": false,
           "secret": false
+        },
+        {
+          "default": "langflow",
+          "label": "Admin Username",
+          "name": "LANGFLOW_SUPERUSER",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "",
+          "label": "Admin Password",
+          "name": "LANGFLOW_SUPERUSER_PASSWORD",
+          "required": true,
+          "secret": true
         }
       ],
       "id": "langflow",
@@ -2512,7 +2540,10 @@
     },
     {
       "category": "Database",
-      "cmd": null,
+      "cmd": [
+        "start",
+        "rocksdb:/data/database"
+      ],
       "container_port": "8000/tcp",
       "default_port": 8300,
       "env_vars": [
@@ -3452,7 +3483,11 @@
     },
     {
       "category": "Analytics",
-      "cmd": null,
+      "cmd": [
+        "bash",
+        "-c",
+        "/app/manage.py database create_tables && /app/manage.py db upgrade || exit 1; trap 'kill $(jobs -p); wait; exit 0' TERM INT; /app/bin/docker-entrypoint scheduler & /app/bin/docker-entrypoint worker & /app/bin/docker-entrypoint server & wait -n; exit 1"
+      ],
       "container_port": "5000/tcp",
       "default_port": 5100,
       "env_vars": [

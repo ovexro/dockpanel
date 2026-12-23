@@ -440,24 +440,54 @@ fn domain_env_for(template_id: &str, domain: &str) -> Vec<(&'static str, String)
 }
 
 /// Variables an image refuses to start without, whose value only has to be random:
-/// 32 bytes written as 64 hex characters, made once at deploy.
+/// 32 bytes written as 64 hex characters.
 ///
-/// Not an [`EnvVarDef`], because the operator has nothing to decide here and the
-/// form's generator makes 24 non-hex characters. Every recreate path starts from
-/// the container's own env, so the value outlives updates. That matters: Homarr
-/// encrypts stored integration credentials with it.
-static TEMPLATE_GENERATED_HEX_ENV: &[(&str, &str)] = &[("homarr", "SECRET_ENCRYPTION_KEY")];
+/// Not an [`EnvVarDef`] the operator must fill, because there is nothing to decide and the
+/// form's generator makes 24 non-hex characters. Made at deploy, and by a recreate that
+/// finds it missing (a tag change can reach a release that newly demands it). Every
+/// recreate starts from the container's own env, so a value outlives updates. That
+/// matters: Homarr encrypts stored integration credentials with it.
+static TEMPLATE_GENERATED_HEX_ENV: &[(&str, &str)] = &[
+    ("homarr", "SECRET_ENCRYPTION_KEY"),
+    ("outline", "SECRET_KEY"),
+    ("outline", "UTILS_SECRET"),
+    ("redash", "REDASH_COOKIE_SECRET"),
+];
 
-/// Append this template's generated variables, unless the deploy already set one.
-fn add_generated_env(template_id: &str, env_list: &mut Vec<String>) {
-    for (_, name) in TEMPLATE_GENERATED_HEX_ENV
+/// Variables the way the panel runs a template makes necessary. Added like the generated
+/// ones, to a deploy and to a recreate that lacks them.
+///
+/// pgAdmin 9 sees `no-new-privileges` and moves to port 8080, which nothing publishes.
+/// Langflow keeps its database and key in the container's own layer, which a recreate
+/// discards; these put both in the template's volume.
+static TEMPLATE_FIXED_ENV: &[(&str, &str, &str)] = &[
+    ("pgadmin", "PGADMIN_LISTEN_PORT", "80"),
+    ("langflow", "LANGFLOW_CONFIG_DIR", "/app/langflow"),
+    ("langflow", "LANGFLOW_SAVE_DB_IN_CONFIG_DIR", "true"),
+];
+
+/// Append this template's fixed and generated variables, unless already set.
+fn add_catalogue_env(template_id: &str, env_list: &mut Vec<String>) {
+    let fixed = TEMPLATE_FIXED_ENV
+        .iter()
+        .filter(|(id, ..)| *id == template_id)
+        .map(|(_, name, value)| (*name, value.to_string()));
+    let generated = TEMPLATE_GENERATED_HEX_ENV
         .iter()
         .filter(|(id, _)| *id == template_id)
-    {
+        .map(|(_, name)| (*name, hex::encode(rand::random::<[u8; 32]>())));
+    for (name, value) in fixed.chain(generated) {
         let prefix = format!("{name}=");
         if !env_list.iter().any(|e| e.starts_with(&prefix)) {
-            env_list.push(format!("{prefix}{}", hex::encode(rand::random::<[u8; 32]>())));
+            env_list.push(format!("{prefix}{value}"));
         }
+    }
+}
+
+/// [`add_catalogue_env`] for a recreate, which knows the template only by its label.
+fn add_catalogue_env_for(labels: Option<&HashMap<String, String>>, env_list: &mut Vec<String>) {
+    if let Some(template_id) = labels.and_then(|l| l.get("dockpanel.app.template")) {
+        add_catalogue_env(template_id, env_list);
     }
 }
 
@@ -538,6 +568,9 @@ static TEMPLATE_CMD: &[(&str, &[&str])] = &[
     ("cloudflared", &["tunnel", "run"]),
     ("ntfy", &["serve"]),
     ("trivy", &["server", "--listen", "0.0.0.0:8080"]),
+    // Without a path it keeps everything in memory. The agent gives the volume to the
+    // image's `nonroot` user, so it can write there.
+    ("surrealdb", &["start", "rocksdb:/data/database"]),
     ("keycloak", &["start-dev"]),
     // Plausible's image entrypoint does not migrate. Upstream's own compose file
     // supplies this exact chain, and without it the app meets an empty schema on
@@ -549,6 +582,20 @@ static TEMPLATE_CMD: &[(&str, &[&str])] = &[
             "sh",
             "-c",
             "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run",
+        ],
+    ),
+    // The image's default `server` creates no tables (the sign-in page answers 500) and
+    // runs no queries: those need a worker and the scheduler beside it. Any of the three
+    // exiting ends the container, so the restart policy brings all of them back.
+    (
+        "redash",
+        &[
+            "bash",
+            "-c",
+            "/app/manage.py database create_tables && /app/manage.py db upgrade || exit 1; \
+             trap 'kill $(jobs -p); wait; exit 0' TERM INT; \
+             /app/bin/docker-entrypoint scheduler & /app/bin/docker-entrypoint worker & \
+             /app/bin/docker-entrypoint server & wait -n; exit 1",
         ],
     ),
 ];
@@ -1529,16 +1576,18 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "outline",
         name: "Outline",
-        description: "Team knowledge base and wiki with a fast, beautiful editor",
+        description: "Team knowledge base and wiki (needs PostgreSQL and Redis; signing in again needs SMTP or OIDC)",
         category: "Tools",
         image: "outlinewiki/outline:1.14",
         default_port: 3006,
         container_port: "3000/tcp",
         env_vars: &[
-            EnvVarDef { name: "SECRET_KEY", label: "Secret Key", default: "", required: true, secret: true },
+            EnvVarDef { name: "SECRET_KEY", label: "Secret Key (64 hex characters; empty = generated)", default: "", required: false, secret: true },
             EnvVarDef { name: "URL", label: "Application URL", default: "", required: true, secret: false },
             EnvVarDef { name: "DATABASE_URL", label: "Database URL", default: "", required: true, secret: false },
             EnvVarDef { name: "REDIS_URL", label: "Redis URL", default: "redis://localhost:6379", required: false, secret: false },
+            EnvVarDef { name: "PGSSLMODE", label: "Database SSL mode", default: "disable", required: false, secret: false },
+            EnvVarDef { name: "FILE_STORAGE", label: "File storage (local or s3)", default: "local", required: false, secret: false },
         ],
         volumes: &["/var/lib/outline/data"],
     },
@@ -2490,6 +2539,8 @@ static TEMPLATES: &[AppTemplateDef] = &[
         container_port: "7860/tcp",
         env_vars: &[
             EnvVarDef { name: "LANGFLOW_AUTO_LOGIN", label: "Auto Login", default: "false", required: false, secret: false },
+            EnvVarDef { name: "LANGFLOW_SUPERUSER", label: "Admin Username", default: "langflow", required: false, secret: false },
+            EnvVarDef { name: "LANGFLOW_SUPERUSER_PASSWORD", label: "Admin Password", default: "", required: true, secret: true },
         ],
         volumes: &["/app/langflow"],
     },
@@ -3078,7 +3129,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "redash",
         name: "Redash",
-        description: "Connect to any data source, visualize, and share dashboards with your team",
+        description: "Connect to any data source, visualize, and share dashboards (needs PostgreSQL, Redis and about 2 GB of RAM)",
         category: "Analytics",
         image: "redash/redash:26.9.0",
         default_port: 5100,
@@ -4196,7 +4247,7 @@ pub async fn deploy_app(
 
     // Build environment variables: merge template defaults with user-supplied values
     let mut env_list = merge_deploy_env(template.env_vars, &env, &derived);
-    add_generated_env(template.id, &mut env_list);
+    add_catalogue_env(template.id, &mut env_list);
     // Reasserted, not merely defaulted — see `SidecarDef::client_env_entry`.
     if let Some(sc) = sidecar {
         env_list.retain(|e| !e.starts_with(&format!("{}=", sc.client_env_var)));
@@ -5120,6 +5171,7 @@ async fn blue_green_update(
     // the sidecar and its network are the app's, unaffected by the swap.
     let app_name = app_data_name(config.labels.as_ref(), name);
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     let new_config = Config {
@@ -5644,6 +5696,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     let new_config = Config {
@@ -5852,6 +5905,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
     let mut env_list = config.env.clone().unwrap_or_default();
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     // Recreate with the SAME hardening/networking/limits and everything asked for.
@@ -6128,6 +6182,7 @@ pub async fn update_env(
         .await
         .map_err(|e| format!("Failed to remove old container: {e}"))?;
 
+    add_catalogue_env_for(config.labels.as_ref(), &mut env_list);
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
     // Recreate with new env
@@ -6251,8 +6306,8 @@ mod tests {
     /// reported, reproduced and fixed; the rest are unfixed" — had been false for
     /// several releases when it was finally noticed.** Four of the seven
     /// (`cloudflared`, `ntfy`, `trivy`, `keycloak`) carry start commands in the
-    /// table above and have for some time. The three genuinely still without one
-    /// are `surrealdb`, `authentik` and `vllm`, and §6 of
+    /// table above and have for some time, as does `surrealdb`. The two genuinely
+    /// still without one are `authentik` and `vllm`, and §6 of
     /// `app-template-images-pin-e2e.sh` explains for each why a command is the
     /// wrong instrument rather than a missing one. A comment stating what is and
     /// is not fixed is a specification, and this one went on being read as current
@@ -8543,7 +8598,7 @@ mod tests {
     fn generated_env_gives_homarr_its_own_hex_key() {
         let make = || {
             let mut env = Vec::new();
-            add_generated_env("homarr", &mut env);
+            add_catalogue_env("homarr", &mut env);
             env
         };
         let (first, second) = (make(), make());
@@ -8559,16 +8614,65 @@ mod tests {
     #[test]
     fn generated_env_keeps_the_operators_value_and_skips_other_templates() {
         let mut env = vec!["SECRET_ENCRYPTION_KEY=mine".to_string()];
-        add_generated_env("homarr", &mut env);
+        add_catalogue_env("homarr", &mut env);
         assert_eq!(env, ["SECRET_ENCRYPTION_KEY=mine"]);
 
         let mut other = Vec::new();
-        add_generated_env("ghost", &mut other);
+        add_catalogue_env("ghost", &mut other);
         assert!(other.is_empty());
 
-        for (id, _) in TEMPLATE_GENERATED_HEX_ENV {
+        let generated = TEMPLATE_GENERATED_HEX_ENV.iter().map(|(id, _)| id);
+        for id in generated.chain(TEMPLATE_FIXED_ENV.iter().map(|(id, ..)| id)) {
             assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
         }
+    }
+
+    /// pgAdmin 9 moves to 8080 under `no-new-privileges`; the published port is 80.
+    #[test]
+    fn pgadmin_listens_on_the_port_the_template_publishes() {
+        let port = template_by_id("pgadmin").container_port.trim_end_matches("/tcp");
+        let mut env = Vec::new();
+        add_catalogue_env("pgadmin", &mut env);
+        assert_eq!(env, [format!("PGADMIN_LISTEN_PORT={port}")]);
+    }
+
+    /// An app recreated on a newer image gets what that image newly demands, and keeps
+    /// every value it already had.
+    #[test]
+    fn a_recreate_fills_only_what_the_template_needs_and_the_app_lacks() {
+        let labels = HashMap::from([("dockpanel.app.template".to_string(), "redash".to_string())]);
+        let mut env = vec!["REDASH_SECRET_KEY=mine".to_string()];
+        add_catalogue_env_for(Some(&labels), &mut env);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[0], "REDASH_SECRET_KEY=mine");
+        assert!(env[1].starts_with("REDASH_COOKIE_SECRET="), "{env:?}");
+
+        let once = env.clone();
+        add_catalogue_env_for(Some(&labels), &mut env);
+        assert_eq!(env, once, "a second recreate must not roll the secret");
+
+        let mut unlabelled = Vec::new();
+        add_catalogue_env_for(None, &mut unlabelled);
+        assert!(unlabelled.is_empty());
+    }
+
+    /// Outline rejects a SECRET_KEY that is not 64 hex characters, which the deploy
+    /// form cannot generate.
+    #[test]
+    fn outline_left_alone_gets_both_of_its_secrets() {
+        let t = template_by_id("outline");
+        let mut env = merge_deploy_env(t.env_vars, &HashMap::new(), &[]);
+        add_catalogue_env("outline", &mut env);
+        for name in ["SECRET_KEY", "UTILS_SECRET"] {
+            let value = env
+                .iter()
+                .find_map(|e| e.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} missing: {env:?}"));
+            assert_eq!(value.len(), 64);
+            assert!(value.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert!(env.contains(&"PGSSLMODE=disable".to_string()), "{env:?}");
+        assert!(env.contains(&"FILE_STORAGE=local".to_string()), "{env:?}");
     }
 
     #[test]
