@@ -5,9 +5,10 @@ use bollard::container::{
     RenameContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
+use bollard::models::{ContainerConfig, ImageConfig};
 use bollard::Docker;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio_stream::StreamExt;
 
 /// Where a template app's persistent volumes are bind-mounted from.
@@ -701,6 +702,99 @@ fn reattach_sidecar_if_any(
     env_list.retain(|e| !e.starts_with(&format!("{}=", sidecar.client_env_var)));
     env_list.push(sidecar.client_env_entry());
     Some(app_sidecar::attach_config(app_name))
+}
+
+/// Label naming the variables a deploy was asked to set, so that a recreate can tell
+/// them from the ones the image brought with it.
+pub(crate) const DECLARED_ENV_LABEL: &str = "dockpanel.env.declared";
+
+/// The value of [`DECLARED_ENV_LABEL`] for a container created with `env`.
+pub(crate) fn declared_env_label(env: &[String]) -> String {
+    env.iter().map(|e| env_name(e)).collect::<Vec<_>>().join(",")
+}
+
+fn env_name(entry: &str) -> &str {
+    entry.split_once('=').map_or(entry, |(name, _)| name)
+}
+
+/// Names somebody asked for: the deploy's own record, plus the template's variables
+/// for containers created before that record existed.
+fn declared_env_names(labels: Option<&HashMap<String, String>>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Some(labels) = labels else {
+        return names;
+    };
+    if let Some(recorded) = labels.get(DECLARED_ENV_LABEL) {
+        names.extend(recorded.split(',').map(str::to_string));
+    }
+    if let Some(template) = labels
+        .get("dockpanel.app.template")
+        .and_then(|id| TEMPLATES.iter().find(|t| t.id == id))
+    {
+        names.extend(template.env_vars.iter().map(|v| v.name.to_string()));
+    }
+    names
+}
+
+/// Remove the variables that are only there because `image` set them.
+fn drop_image_env(env: &mut Vec<String>, image: &ImageConfig, declared: &HashSet<String>) {
+    let Some(image_env) = image.env.as_ref() else {
+        return;
+    };
+    env.retain(|e| declared.contains(env_name(e)) || !image_env.contains(e));
+}
+
+/// Reduce a container's config to what was asked for on top of its image.
+///
+/// `inspect` reports the two merged. Handing all of it to a newer image pins the old
+/// image's values over the new one's: a `postgres:16` container carries a `PATH` that
+/// points at 16's binaries, and `postgres:17` started with it exits 127. What is left
+/// unset here, Docker fills from the image the new container runs.
+fn drop_image_defaults(config: &mut ContainerConfig, image: &ImageConfig) {
+    let declared = declared_env_names(config.labels.as_ref());
+    if let Some(env) = config.env.as_mut() {
+        drop_image_env(env, image, &declared);
+    }
+
+    // Docker spells "unset" as either a missing field or an empty one.
+    fn set(v: &Option<Vec<String>>) -> Option<&Vec<String>> {
+        v.as_ref().filter(|v| !v.is_empty())
+    }
+    // An overridden entrypoint makes Docker ignore the image's command, so the
+    // command can only be left to the image when the entrypoint is too.
+    if set(&config.entrypoint) == set(&image.entrypoint) {
+        config.entrypoint = None;
+        if set(&config.cmd) == set(&image.cmd) {
+            config.cmd = None;
+        }
+    }
+    if config.working_dir.as_deref().unwrap_or_default()
+        == image.working_dir.as_deref().unwrap_or_default()
+    {
+        config.working_dir = None;
+    }
+
+    if let (Some(labels), Some(image_labels)) = (config.labels.as_mut(), image.labels.as_ref()) {
+        labels.retain(|k, v| k.starts_with("dockpanel.") || image_labels.get(k) != Some(v));
+    }
+}
+
+/// The config of the image a container was created from, by ID: the tag may have moved.
+///
+/// `None` leaves the recreate carrying everything over, which is better than refusing
+/// to recreate a container because its old image was removed by hand.
+async fn image_config(docker: &Docker, image_id: Option<&str>, name: &str) -> Option<ImageConfig> {
+    let found = match image_id {
+        Some(id) => docker.inspect_image(id).await.ok().and_then(|i| i.config),
+        None => None,
+    };
+    if found.is_none() {
+        tracing::warn!(
+            "{name}: the image this container was created from cannot be inspected, so its \
+             environment and command are carried over as they are"
+        );
+    }
+    found
 }
 
 /// Additional Linux capabilities granted to specific templates on top of the
@@ -4276,6 +4370,8 @@ pub async fn deploy_app(
     let mut exposed_ports = HashMap::new();
     exposed_ports.insert(template.container_port.to_string(), HashMap::new());
 
+    let declared_env = declared_env_label(&env_list);
+
     let config = Config {
         image: Some(template.image.to_string()),
         // None for all but one template, which leaves the image's own CMD in charge.
@@ -4303,6 +4399,7 @@ pub async fn deploy_app(
                     template.id.to_string(),
                 ),
                 ("dockpanel.app.name".to_string(), name.to_string()),
+                (DECLARED_ENV_LABEL.to_string(), declared_env),
             ]);
             if let Some(domain) = domain {
                 labels.insert("dockpanel.app.domain".to_string(), domain.to_string());
@@ -5389,7 +5486,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     // the tag resolves to locally.
     let running_image = info.image.clone();
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5469,6 +5566,10 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
                  and was left untouched. Pull error: {pull_failure}"
             ));
         }
+    }
+
+    if let Some(old) = image_config(&docker, running_image.as_deref(), &name).await {
+        drop_image_defaults(&mut config, &old);
     }
 
     // Try blue-green if app has a domain and a known port — and only if running two
@@ -5635,7 +5736,8 @@ pub const IMAGE_PULL_FAILED: &str = "Failed to pull image";
 /// vars, and the `dockpanel.managed` labels (so the container vanished from the panel).
 /// This inspects the existing container and recreates it with the same `host_config`
 /// (caps, security_opt, port bindings, restart, resource limits, GPU device requests, binds),
-/// `labels`, `env`, and `exposed_ports`, only swapping the image.
+/// `labels`, `env`, and `exposed_ports`, only swapping the image. What the old image
+/// itself put in `env` and `labels` is left to the new one: see [`drop_image_defaults`].
 ///
 /// The new image's own entrypoint and working dir apply, because a tag bump may legitimately
 /// change them and `deploy_app` never overrode either. **Its command is a different case and
@@ -5669,7 +5771,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         Some(bollard::models::ContainerStateStatusEnum::RUNNING)
     );
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5686,6 +5788,16 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     // resolved Cmd forward: the resolved one may be the OLD image's default, and pinning
     // that onto a new image is the very thing this path deliberately avoids.
     let catalogue_cmd = catalogue_cmd_for(config.labels.as_ref());
+    if let Some(old) = image_config(&docker, info.image.as_deref(), &name).await {
+        drop_image_defaults(&mut config, &old);
+    }
+    // A compose service's `command:` is its author's, not the image's, so it stays.
+    // Nothing else in the panel sets one outside the catalogue.
+    let compose_cmd = config
+        .labels
+        .as_ref()
+        .filter(|l| l.contains_key("dockpanel.compose.service"))
+        .and(config.cmd.take());
 
     // Pull the new image. create_image's stream may emit non-fatal warnings, so verify the
     // image exists locally afterwards rather than trusting the stream's per-chunk results.
@@ -5754,7 +5866,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     let mut env_list = config.env.clone().unwrap_or_default();
     let networking_config = reattach_sidecar_if_any(config.labels.as_ref(), &app_name, &mut env_list);
 
-    // Recreate with the SAME hardening/networking/limits/labels/env, only the image changes.
+    // Recreate with the SAME hardening/networking/limits and everything asked for.
     let new_config = Config {
         image: Some(new_image.to_string()),
         env: if env_list.is_empty() { None } else { Some(env_list) },
@@ -5762,7 +5874,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
         labels: config.labels,
         host_config: Some(host_config),
         networking_config,
-        cmd: catalogue_cmd,
+        cmd: catalogue_cmd.or(compose_cmd),
         ..Default::default()
     };
 
@@ -5960,7 +6072,7 @@ pub async fn update_env(
         Some(bollard::models::ContainerStateStatusEnum::RUNNING)
     );
 
-    let config = info.config.ok_or("No container config found")?;
+    let mut config = info.config.ok_or("No container config found")?;
     let mut host_config = info.host_config.ok_or("No host config found")?;
     let name = info
         .name
@@ -5980,6 +6092,13 @@ pub async fn update_env(
             kept.len(),
             kept.join(", ")
         );
+    }
+
+    // The editor was shown the image's variables beside the operator's, and sends
+    // both back.
+    if let Some(old) = image_config(&docker, info.image.as_deref(), &name).await {
+        drop_image_env(&mut env_list, &old, &declared_env_names(config.labels.as_ref()));
+        drop_image_defaults(&mut config, &old);
     }
 
     // Stop, migrate anything living in the writable layer, then remove.
@@ -6753,6 +6872,137 @@ mod tests {
                  UPDATE_TEMPLATE_CATALOGUE=1 cargo test -p dockpanel-agent catalogue"
             );
         }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn labels(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn pg16_image() -> ImageConfig {
+        ImageConfig {
+            env: Some(strings(&["PATH=/usr/bin:/usr/lib/postgresql/16/bin", "PG_MAJOR=16", "PGDATA=/data"])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            working_dir: Some(String::new()),
+            labels: Some(labels(&[("org.opencontainers.image.version", "16")])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_recreate_leaves_the_images_own_values_to_the_next_image() {
+        let mut config = ContainerConfig {
+            env: Some(strings(&[
+                "PATH=/usr/bin:/usr/lib/postgresql/16/bin",
+                "PG_MAJOR=16",
+                "PGDATA=/data",
+                "POSTGRES_PASSWORD=x",
+                "TZ=UTC",
+            ])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            working_dir: Some(String::new()),
+            labels: Some(labels(&[
+                ("org.opencontainers.image.version", "16"),
+                ("dockpanel.managed", "true"),
+            ])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.env, Some(strings(&["POSTGRES_PASSWORD=x", "TZ=UTC"])));
+        assert_eq!((config.entrypoint, config.cmd, config.working_dir), (None, None, None));
+        assert_eq!(config.labels, Some(labels(&[("dockpanel.managed", "true")])));
+    }
+
+    #[test]
+    fn a_recreate_keeps_what_was_asked_for() {
+        let mut config = ContainerConfig {
+            // PGDATA equals the image's, and is kept because the deploy recorded it.
+            env: Some(strings(&["PATH=/opt/bin", "PG_MAJOR=16", "PGDATA=/data"])),
+            entrypoint: Some(strings(&["docker-entrypoint.sh"])),
+            cmd: Some(strings(&["postgres", "-c", "max_connections=200"])),
+            working_dir: Some("/srv".to_string()),
+            labels: Some(labels(&[(DECLARED_ENV_LABEL, "PGDATA")])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.env, Some(strings(&["PATH=/opt/bin", "PGDATA=/data"])));
+        assert_eq!(config.entrypoint, None);
+        assert_eq!(config.cmd, Some(strings(&["postgres", "-c", "max_connections=200"])));
+        assert_eq!(config.working_dir, Some("/srv".to_string()));
+
+        // An overridden entrypoint keeps the command even when it matches the image's.
+        let mut config = ContainerConfig {
+            entrypoint: Some(strings(&["/wrapper.sh"])),
+            cmd: Some(strings(&["postgres"])),
+            ..Default::default()
+        };
+        drop_image_defaults(&mut config, &pg16_image());
+        assert_eq!(config.entrypoint, Some(strings(&["/wrapper.sh"])));
+        assert_eq!(config.cmd, Some(strings(&["postgres"])));
+    }
+
+    /// Every door that recreates a container, on the local daemon. Run with:
+    ///   cargo test -p dockpanel-agent version_change_takes -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "creates real containers from postgres:16 and postgres:17"]
+    async fn version_change_takes_the_new_images_environment() {
+        let docker = Docker::connect_with_unix_defaults().expect("docker");
+        let name = "dockpanel-test-recreate";
+        let env = strings(&["POSTGRES_PASSWORD=x"]);
+        let config = Config {
+            image: Some("postgres:16".to_string()),
+            env: Some(env.clone()),
+            // In place of the image's VOLUME, so no anonymous volume is left behind.
+            host_config: Some(bollard::service::HostConfig {
+                tmpfs: Some(labels(&[("/var/lib/postgresql/data", "")])),
+                ..Default::default()
+            }),
+            labels: Some(labels(&[
+                ("dockpanel.managed", "true"),
+                (DECLARED_ENV_LABEL, &declared_env_label(&env)),
+            ])),
+            ..Default::default()
+        };
+        let old = docker
+            .create_container(Some(CreateContainerOptions { name, platform: None }), config)
+            .await
+            .expect("create");
+        docker
+            .start_container(&old.id, None::<StartContainerOptions<String>>)
+            .await
+            .expect("start");
+
+        // The editor sends back everything it was shown, the image's variables included.
+        let mut edited: HashMap<String, String> =
+            get_app_env(&old.id).await.expect("env").into_iter().collect();
+        edited.insert("EXTRA".to_string(), "1".to_string());
+        let id = update_env(&old.id, edited).await.expect("edit env");
+        let id = change_container_image(&id, "postgres:17").await.expect("change");
+        let new_id = update_app(&id).await.expect("update").container_id;
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let info = docker.inspect_container(&new_id, None).await.expect("inspect");
+        docker
+            .remove_container(
+                &new_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove");
+
+        let env = info.config.expect("config").env.expect("env");
+        assert!(env.contains(&"PG_MAJOR=17".to_string()), "{env:?}");
+        assert!(env.contains(&"POSTGRES_PASSWORD=x".to_string()), "{env:?}");
+        assert!(env.contains(&"EXTRA=1".to_string()), "{env:?}");
+        assert_eq!(info.state.and_then(|s| s.running), Some(true));
     }
 
     /// Hits the local Docker daemon and the two images the fix was proven on, so

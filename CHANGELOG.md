@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — Update, Version and environment edits no longer pin the old image's settings on the new one
+
+- A recreated app kept every environment variable of the old container, including the ones the old image had set itself. After **Version** or **Update**, a new image therefore ran with the old image's `PATH` and version variables: `postgres:17` started that way from a `postgres:16` app stops with `initdb: command not found`. Only the variables you or the template set are carried over now; the rest come from the new image. **Update** also no longer carries over the old image's command, entrypoint and working directory.
+- **Version** on a container deployed from a compose file keeps the service's `command:`.
+- An app already recreated by an earlier release still holds the old values. In its environment settings, remove the variables you did not set yourself (such as `PATH`) and save.
+
 ## [2.273.1]
 
 ### Security — the Ghost app template deployed a version with a known SQL injection

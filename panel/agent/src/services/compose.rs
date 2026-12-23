@@ -963,6 +963,8 @@ async fn deploy_service(
         },
     );
 
+    let declared_env = super::docker_apps::declared_env_label(&env_list);
+
     let config = Config {
         image: Some(svc.image.clone()),
         cmd: svc.command.clone(),
@@ -989,6 +991,7 @@ async fn deploy_service(
                 ("dockpanel.app.template".to_string(), "compose".to_string()),
                 ("dockpanel.app.name".to_string(), svc.name.clone()),
                 ("dockpanel.compose.service".to_string(), svc.key.clone()),
+                (super::docker_apps::DECLARED_ENV_LABEL.to_string(), declared_env),
             ]);
             if let Some(sid) = stack_id {
                 labels.insert("dockpanel.stack_id".to_string(), sid.to_string());
