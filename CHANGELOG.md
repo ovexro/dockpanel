@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
 
+### Added — deploy a Git Deploy from GitHub Actions with OIDC, no stored secret
+
+- A new **GitHub Actions (OIDC)** panel on a Git Deploy sets a trust policy: the repository (`owner/repo`), the ref (the deployment's branch by default, a full ref, or a prefix such as `refs/tags/v*`), an optional GitHub environment, and the token audience (the panel's `BASE_URL` by default). A workflow with `permissions: id-token: write` can then deploy it with the `dockpanel/deploy-action@v1` action, whose source is in `integrations/github-action`. The panel shows a ready-made workflow once the policy is saved. API: `GET`/`PUT`/`DELETE /api/git-deploys/{id}/oidc`, `POST /api/oidc/github/git-deploys/{id}/deploy` and `GET /api/oidc/github/git-deploys/{id}/deploys/{deploy_id}`.
+- The token is checked against GitHub's signing keys, issuer and audience. Each token can start one deploy, and the repository's numeric ID is pinned on first use so a re-created repository with the same name is refused. The job sees which step ran and how it ended, not its output, which can contain credentials; a failed post-deploy hook fails the job. Deployments that require another admin's approval are refused, as are deploys while a monitor on the deployment's domain has an open critical or major incident. The deploy builds the head of the configured branch. History records it as `github-oidc`, and the activity log records it as `git_deploy.oidc_deploy`, with the run's repository, ref, commit, actor and workflow.
+
 ## [2.273.2]
 
 ### Security — app templates deployed vulnerable or abandoned images

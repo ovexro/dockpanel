@@ -5,6 +5,7 @@
 Git Deploy lets you push code to a Git repository and have DockPanel automatically build and deploy it. The pipeline supports:
 
 - **Webhook-triggered deploys** from GitHub, GitLab, or any Git provider
+- **GitHub Actions deploys** with a short-lived OIDC token, no stored secret
 - **Nixpacks auto-detection** for 30+ languages (no Dockerfile needed)
 - **Blue-green zero-downtime deployments** with automatic traffic switching
 - **Preview environments** with TTL-based auto-cleanup
@@ -109,6 +110,98 @@ Webhooks trigger automatic deploys when you push to your repository.
 4. Click **Add webhook**
 
 Now every push to the configured branch triggers a build and deploy.
+
+## Deploy from GitHub Actions (OIDC)
+
+A GitHub Actions workflow can deploy a Git Deploy itself, after its own tests pass,
+without any secret stored in GitHub. The job asks GitHub for a short-lived OIDC token
+naming the repository, ref and environment it runs in; DockPanel checks the token's
+signature against GitHub's published keys and its claims against a **trust policy** you
+set on the deployment, then deploys.
+
+### 1. Trust the repository
+
+Open the deployment under **Git Deploys** and find the **GitHub Actions (OIDC)** panel.
+Only an administrator who owns the deployment can see or change it.
+
+- **Repository** — `owner/repo` (compared case-insensitively). Required.
+- **Ref** — blank means this deployment's own branch (`refs/heads/<branch>`). Otherwise a
+  full ref such as `refs/heads/main`, or a prefix ending in one `*` such as `refs/tags/v*`.
+  `refs/*` is refused.
+- **Environment** (optional) — when set, only jobs running in that GitHub environment may
+  deploy. Pair it with required reviewers on the environment if a person should sign off.
+- **Audience** — the `aud` the token must carry. Left blank in the panel, it is saved
+  as the address you opened the panel at, which is what the action sends by default.
+  (Through the API, an omitted audience means `BASE_URL` without a trailing slash, or
+  `dockpanel` when `BASE_URL` is empty.)
+- **Enabled** — untick to suspend the trust without deleting it.
+
+Save, and the panel shows a ready-made workflow to copy. The same policy can be set
+through `PUT /api/git-deploys/{id}/oidc` (see the API reference).
+
+### 2. Add the workflow
+
+```yaml
+name: Deploy
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write   # lets the job request an OIDC token
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # environment: production   # if the trust policy names an environment
+    steps:
+      - uses: dockpanel/deploy-action@v1
+        with:
+          panel-url: https://panel.example.com
+          deploy-id: 00000000-0000-0000-0000-000000000000   # the Git Deploy's ID
+```
+
+| Input | Default | Meaning |
+|-------|---------|---------|
+| `panel-url` | — (required) | Base URL of the panel; GitHub's runners must be able to reach it |
+| `deploy-id` | — (required) | ID (UUID) of the Git Deploy |
+| `audience` | origin of `panel-url` | Must equal the trust policy's audience |
+| `wait` | `true` | Wait for the deploy to finish and fail the step if it fails |
+| `timeout` | `900` | Seconds to wait |
+| `poll-interval` | `5` | Seconds between status checks |
+
+The action's outputs are `deploy-id`, `state` (`succeeded`, `failed`, `running` or
+`unknown`) and `commit`. If you set a custom audience on the trust, or the
+`panel-url` you give the action differs from the address the trust was saved from, pass
+the trust's audience as `audience`.
+
+### What to know
+
+- **It deploys the head of the configured branch**, as the Deploy button does, not the
+  exact commit the workflow ran on. If another push lands in between, the newer commit is
+  deployed. The commit actually built is reported back in the action's `commit` output.
+- **Each token starts one deploy.** A token that has already started a deploy is refused
+  if replayed (its `jti` is remembered until it expires). Tokens may be up to 60 seconds
+  out on clock skew.
+- **The repository's numeric ID is pinned on the first deploy.** A repository deleted
+  and re-created under the same name has a new ID and is refused. Changing the trusted
+  repository clears the pin.
+- **Deployments that require another admin's approval are refused** (`409`). A CI job
+  cannot approve its own deploy; use a GitHub environment with required reviewers
+  instead and name it in the policy.
+- Deploys are also refused while a monitor on this deployment's domain has an open critical or major incident, or when a build
+  is already running.
+- **Step output is not sent to GitHub.** Git, build and hook output can contain credentials
+  and workflow logs can be public, so the job shows which step failed and the output stays
+  in the deployment's history. A post-deploy hook's output is not kept in the history.
+- **A failed post-deploy hook fails the job.** The new container is already running by then;
+  the job is red so that a migration that did not run is not missed. History still records
+  the deploy itself as successful.
+- History records these deploys as triggered by `github-oidc`, and the activity log
+  records `git_deploy.oidc_deploy` with the repository, ref, commit, actor, event,
+  run ID, workflow and environment from the token. Setting the policy is also written
+  to the security audit log.
 
 ## Deploy Keys (Private Repositories)
 
@@ -336,7 +429,8 @@ Notes worth knowing before you rely on it:
   only way out — a deployment may have just one request waiting at a time.
 - **It covers the Deploy button only.** Webhook deploys, scheduled (cron and one-time)
   deploys, and rollbacks all still deploy without approval. If you need those covered,
-  turn them off on the deployment as well.
+  turn them off on the deployment as well. Deploys from GitHub Actions (OIDC) are refused
+  outright on a protected deployment.
 - **The deployment's owner can switch the setting off** — the administrator it constrains,
   and no other: editing a deployment is scoped to the account that owns it, so a second
   administrator cannot clear the flag on someone else's. Doing so cancels whatever was

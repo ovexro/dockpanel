@@ -25,7 +25,7 @@
 | **Public Status Page** | Customizable status page with component groups, incident history, subscriber notifications, overall status | `routes/incidents.rs` | — | `PublicStatusPage.tsx` | `status_page_config`, `status_page_components`, `status_page_subscribers` |
 | **Cron Jobs** | Cron scheduling with manual execution and history | `routes/crons.rs` | `crons.rs` | `Crons.tsx` | (via agent crontab) |
 | **Docker Apps** | 144 templates across 14 categories, Compose stacks, container lifecycle, registry, image tag change, live resource limits, GPU passthrough | `routes/docker_apps.rs`, `stacks.rs` | `docker_apps.rs` | `Apps.tsx` | `docker_stacks` |
-| **Git Deploy** | Push-to-deploy, blue-green (auto-refused whenever persistent volumes are declared), Nixpacks (30+ langs), preview envs (never inherit volumes, GitHub commit status posted at every outcome — pending/success/failure), one-time scheduled deploys, two-person deploy approval, HTTPS via Let's Encrypt or a registered certificate, persistent volumes (container-path only, host side managed, existing writable-layer data migrated on the deploy that adds one), **AI-assisted failure diagnosis (BYO API key: Anthropic/OpenAI/Gemini/Grok, default off, manual per-failure trigger, output redacted for secrets before it leaves the box)** | `routes/git_deploys.rs`, `services/ai_diagnosis.rs` | `git_build.rs` | `GitDeploys.tsx` | `git_deploys`, `git_deploy_history`, `git_previews`, `deploy_approvals` |
+| **Git Deploy** | Push-to-deploy, blue-green (auto-refused whenever persistent volumes are declared), Nixpacks (30+ langs), preview envs (never inherit volumes, GitHub commit status posted at every outcome — pending/success/failure), one-time scheduled deploys, two-person deploy approval, deploy from GitHub Actions via OIDC (trust policy per deployment: repository, ref, environment, audience; no stored secret; companion `dockpanel/deploy-action`), HTTPS via Let's Encrypt or a registered certificate, persistent volumes (container-path only, host side managed, existing writable-layer data migrated on the deploy that adds one), **AI-assisted failure diagnosis (BYO API key: Anthropic/OpenAI/Gemini/Grok, default off, manual per-failure trigger, output redacted for secrets before it leaves the box)** | `routes/git_deploys.rs`, `routes/oidc_deploy.rs`, `services/ai_diagnosis.rs` | `git_build.rs` | `GitDeploys.tsx`, `GithubOidcTrust.tsx` | `git_deploys`, `git_deploy_history`, `git_previews`, `deploy_approvals`, `git_deploy_oidc_trusts` |
 | **WordPress Toolkit** | Multi-site dashboard, vuln scanning (14 known), hardening (7 checks), bulk updates, scheduled background rescans with critical/high alerting (direct peer of Image Vulnerability Scanning below). Defaults off. | `routes/wordpress.rs`, `services/wp_vuln_scanner.rs` | `wordpress.rs`, `wp_vulnerability.rs` | `WordPressToolkit.tsx`, `WordPress.tsx`, `Settings.tsx` (WpVulnScanSettings) | `wp_vuln_scans`, `wp_hardening` |
 | **Migration Wizard** | Import from cPanel/HestiaCP — sites and databases. Mail accounts are listed (cPanel only), not migrated. Plesk (beta). Backup archive can be fetched by URL (SSRF-guarded, size-capped) instead of requiring an SFTP upload first | `routes/migration.rs` | `migration.rs` | `Migration.tsx` | `migrations` |
 | **Staging** | Clone site to staging, sync to/from production | `routes/staging.rs` | `staging.rs` | (in SiteDetail) | `sites.parent_site_id` |
@@ -243,10 +243,10 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 144 | derived | every commit |
-| HTTP routes | 855 (552 backend + 303 agent) | derived | every commit |
-| Regression-pin assertions | 5512 (210 suites) | derived | every commit |
+| HTTP routes | 858 (555 backend + 303 agent) | derived | every commit |
+| Regression-pin assertions | 5515 (210 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 150 | derived | every commit |
+| DB migrations | 151 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of

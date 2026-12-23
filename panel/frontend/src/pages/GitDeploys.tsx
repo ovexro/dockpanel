@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { api } from "../api";
 import ProvisionLog from "../components/ProvisionLog";
 import ConfirmDialog from "../components/ConfirmDialog";
+import GithubOidcTrust from "../components/GithubOidcTrust";
 
 /**
  * Hide credentials embedded in a repository URL before it reaches the screen.
@@ -1022,6 +1023,9 @@ export default function GitDeploys() {
               </div>
             </div>
           )}
+
+          {/* GitHub Actions (OIDC) */}
+          <GithubOidcTrust deployId={selected.id} deployName={selected.name} branch={selected.branch} />
 
           {/* Deploy History */}
           {history.length > 0 && (

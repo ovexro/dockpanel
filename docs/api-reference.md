@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 855 REST endpoints (552 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 858 REST endpoints (555 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -379,7 +379,7 @@ beside the per-domain tree; the panel keeps the alias and the metadata. Administ
 
 ---
 
-## Git Deploy (16 endpoints)
+## Git Deploy (19 endpoints)
 
 ### `POST /api/git-deploys`
 Create a git deployment.
@@ -430,6 +430,61 @@ rather than queueing a second.
 | POST | `/api/git-deploys/{id}/restart` | Restart |
 | GET | `/api/git-deploys/{id}/previews` | Preview environments |
 | DELETE | `/api/git-deploys/{id}/previews/{preview_id}` | Delete preview |
+| GET | `/api/git-deploys/{id}/oidc` | GitHub Actions trust policy (admin, owner) — `{trust, issuer, default_audience}`, `trust` is `null` when none |
+| PUT | `/api/git-deploys/{id}/oidc` | Create or replace the trust policy (admin, owner) |
+| DELETE | `/api/git-deploys/{id}/oidc` | Remove the trust policy (admin, owner) |
+| POST | `/api/oidc/github/git-deploys/{id}/deploy` | Start a deploy — `Authorization: Bearer <GitHub OIDC token>` |
+| GET | `/api/oidc/github/git-deploys/{id}/deploys/{deploy_id}` | Progress of that deploy — same bearer token |
+
+### GitHub Actions OIDC deploys
+
+`PUT /api/git-deploys/{id}/oidc`:
+
+```json
+{
+  "repository": "acme/web",
+  "ref_pattern": null,
+  "environment": "production",
+  "audience": null,
+  "enabled": true
+}
+```
+
+`repository` is required (`owner/repo`). `ref_pattern` `null` or blank means
+`refs/heads/<deploy branch>`; otherwise a full ref or a prefix ending in `*`
+(`refs/tags/v*`, never `refs/*`). `environment` is optional; when set, the token's
+`environment` claim must equal it. `audience` defaults to `BASE_URL` without a trailing
+slash, or `dockpanel` when that is empty. `enabled` defaults to `true`. The response
+also carries `repository_id` (pinned by the first deploy, cleared when `repository`
+changes) and `last_used_at`.
+
+The two `/api/oidc/github/…` routes take no panel credentials: the bearer is a GitHub
+Actions OIDC token, checked for an RS256 signature by GitHub's JWKS, issuer
+`https://token.actions.githubusercontent.com`, the policy's audience and its lifetime
+(60 s leeway), then against the policy. `POST …/deploy` answers `202`:
+
+```json
+{ "deploy_id": "…", "name": "my-app", "branch": "main",
+  "status_url": "/api/oidc/github/git-deploys/{id}/deploys/{deploy_id}",
+  "message": "Deployment started" }
+```
+
+Send an `Idempotency-Key` header (up to 128 characters) to make a retry safe: a repeat with
+the same key answers with the deploy the first request started.
+
+The status route answers `{deploy_id, state, steps, commit, commit_message}` with
+`state` one of `running`, `succeeded`, `failed`, or `unknown` (the panel restarted
+mid-deploy). Each step is `{step, label, status}`; its output is left out, because workflow
+logs can be public, and stays in the deployment's history. Deploys started this way can be
+looked up for two hours.
+
+| Code | When |
+|---|---|
+| `401` | missing, malformed, expired or wrongly signed token; wrong audience; no `jti`, or a `jti` that already started a deploy |
+| `403` | the token's repository, repository ID, ref or environment does not satisfy the policy |
+| `404` | no enabled trust policy for this deployment (the same answer whether or not the deployment exists) |
+| `409` | the deployment requires approval, a critical/major incident is open on a monitor of this deployment's domain, or a deploy is already in progress |
+| `502` | GitHub's signing keys could not be fetched, or the target server is unreachable |
 
 ---
 
