@@ -637,7 +637,9 @@
       "id": "mailpit",
       "image": "axllent/mailpit:v1",
       "name": "Mailpit",
-      "volumes": []
+      "volumes": [
+        "/data"
+      ]
     },
     {
       "category": "Networking",
@@ -1271,6 +1273,48 @@
           "name": "ENCRYPTION_SECRET",
           "required": true,
           "secret": true
+        },
+        {
+          "default": "",
+          "label": "Viewer URL (where published bots are served)",
+          "name": "NEXT_PUBLIC_VIEWER_URL",
+          "required": true,
+          "secret": false
+        },
+        {
+          "default": "",
+          "label": "SMTP host (needed to sign in by email)",
+          "name": "SMTP_HOST",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "",
+          "label": "SMTP port",
+          "name": "SMTP_PORT",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "",
+          "label": "SMTP username",
+          "name": "SMTP_USERNAME",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "",
+          "label": "SMTP password",
+          "name": "SMTP_PASSWORD",
+          "required": false,
+          "secret": true
+        },
+        {
+          "default": "",
+          "label": "Sender address for sign-in emails",
+          "name": "NEXT_PUBLIC_SMTP_FROM",
+          "required": false,
+          "secret": false
         }
       ],
       "id": "typebot",

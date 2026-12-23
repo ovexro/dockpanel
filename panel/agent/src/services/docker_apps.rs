@@ -459,11 +459,13 @@ static TEMPLATE_GENERATED_HEX_ENV: &[(&str, &str)] = &[
 ///
 /// pgAdmin 9 sees `no-new-privileges` and moves to port 8080, which nothing publishes.
 /// Langflow keeps its database and key in the container's own layer, which a recreate
-/// discards; these put both in the template's volume.
+/// discards; these put both in the template's volume. Mailpit's default database is a
+/// temporary file in that layer too.
 static TEMPLATE_FIXED_ENV: &[(&str, &str, &str)] = &[
     ("pgadmin", "PGADMIN_LISTEN_PORT", "80"),
     ("langflow", "LANGFLOW_CONFIG_DIR", "/app/langflow"),
     ("langflow", "LANGFLOW_SAVE_DB_IN_CONFIG_DIR", "true"),
+    ("mailpit", "MP_DATABASE", "/data/mailpit.db"),
 ];
 
 /// Append this template's fixed and generated variables, unless already set.
@@ -1516,7 +1518,7 @@ static TEMPLATES: &[AppTemplateDef] = &[
         default_port: 8025,
         container_port: "8025/tcp",
         env_vars: &[],
-        volumes: &[],
+        volumes: &["/data"],
     },
     AppTemplateDef {
         id: "pihole",
@@ -1809,6 +1811,12 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "DATABASE_URL", label: "Database URL", default: "", required: true, secret: false },
             EnvVarDef { name: "NEXTAUTH_URL", label: "NextAuth URL", default: "", required: true, secret: false },
             EnvVarDef { name: "ENCRYPTION_SECRET", label: "Encryption Secret", default: "", required: true, secret: true },
+            EnvVarDef { name: "NEXT_PUBLIC_VIEWER_URL", label: "Viewer URL (where published bots are served)", default: "", required: true, secret: false },
+            EnvVarDef { name: "SMTP_HOST", label: "SMTP host (needed to sign in by email)", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_PORT", label: "SMTP port", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_USERNAME", label: "SMTP username", default: "", required: false, secret: false },
+            EnvVarDef { name: "SMTP_PASSWORD", label: "SMTP password", default: "", required: false, secret: true },
+            EnvVarDef { name: "NEXT_PUBLIC_SMTP_FROM", label: "Sender address for sign-in emails", default: "", required: false, secret: false },
         ],
         volumes: &[],
     },
@@ -8021,7 +8029,10 @@ mod tests {
         let some = census_supplied_env(file, "typebot");
         assert_eq!(some["NEXTAUTH_URL"], "http://h:1/?a=b");
         assert!(census_still_needs_input(t, &some));
-        let all = census_supplied_env(&format!("{file}\ntypebot ENCRYPTION_SECRET=s"), "typebot");
+        let all = census_supplied_env(
+            &format!("{file}\ntypebot ENCRYPTION_SECRET=s\ntypebot NEXT_PUBLIC_VIEWER_URL=http://h:1"),
+            "typebot",
+        );
         assert!(!census_still_needs_input(t, &all));
     }
 
@@ -8625,6 +8636,41 @@ mod tests {
         for id in generated.chain(TEMPLATE_FIXED_ENV.iter().map(|(id, ..)| id)) {
             assert!(TEMPLATES.iter().any(|t| t.id == *id), "unknown template {id}");
         }
+    }
+
+    /// A fixed variable that names a path exists to move data off the container's own
+    /// layer, so the path must lie in a volume the template declares.
+    #[test]
+    fn a_fixed_data_path_lies_inside_a_template_volume() {
+        for (id, name, value) in TEMPLATE_FIXED_ENV.iter().filter(|(_, _, v)| v.starts_with('/')) {
+            let inside = template_by_id(id)
+                .volumes
+                .iter()
+                .any(|vol| std::path::Path::new(value).starts_with(vol));
+            assert!(inside, "{id}: {name}={value} is outside the template's volumes");
+        }
+    }
+
+    /// Mailpit's default database is a temporary file, discarded with the container.
+    #[test]
+    fn mailpit_keeps_its_messages_in_its_volume() {
+        let mut env = Vec::new();
+        add_catalogue_env("mailpit", &mut env);
+        assert_eq!(env, ["MP_DATABASE=/data/mailpit.db"]);
+        assert_eq!(template_by_id("mailpit").volumes, ["/data"]);
+    }
+
+    /// The builder answers 500 without a viewer URL, and nobody can sign in without an
+    /// auth provider. Email is the one that needs no third-party account.
+    #[test]
+    fn typebot_asks_for_what_it_needs_to_be_signed_in_to() {
+        let vars = template_by_id("typebot").env_vars;
+        let var = |name: &str| vars.iter().find(|v| v.name == name);
+        assert!(var("NEXT_PUBLIC_VIEWER_URL").is_some_and(|v| v.required));
+        for name in ["SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "NEXT_PUBLIC_SMTP_FROM"] {
+            assert!(var(name).is_some_and(|v| !v.required && v.default.is_empty()), "{name}");
+        }
+        assert!(var("SMTP_PASSWORD").is_some_and(|v| v.secret));
     }
 
     /// pgAdmin 9 moves to 8080 under `no-new-privileges`; the published port is 80.

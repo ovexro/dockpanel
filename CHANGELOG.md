@@ -78,6 +78,11 @@ Steps that are particular to one app:
 - **Redash** needs `REDASH_COOKIE_SECRET` (now generated), its database tables, a worker and the scheduler. The app now creates or upgrades the tables when it starts and runs all three processes. It uses about 2 GB of memory.
 - **Langflow** needs a superuser password, which the deploy form now asks for, and keeps its database and key in the app's volume.
 - **SurrealDB** had no start command and only printed its help. It now stores its data in the app's volume.
+- **Typebot** answered with an error on every page: it needs a viewer URL, which the deploy form now asks for. Signing in also needs a mail server, so the form has optional SMTP fields. For a Typebot you already run, add `NEXT_PUBLIC_VIEWER_URL` and the SMTP settings in its environment settings. The template runs the builder only; published bots need Typebot's separate viewer.
+
+### Fixed — Mailpit lost its messages on every Update
+
+- Mailpit kept its database inside the container, so **Update**, **Version** and environment edits emptied the inbox. It now keeps it in the app's volume. An app you already run moves to the volume at its next such change; the messages it holds at that moment are still discarded.
 
 ### Fixed — Update, Version and environment edits no longer pin the old image's settings on the new one
 
