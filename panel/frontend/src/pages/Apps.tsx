@@ -1366,6 +1366,8 @@ volumes:
       url: http://localhost:2368
       # No mail is configured here, so Ghost could not send its sign-in code.
       security__staffDeviceVerification: "false"
+    # Uploaded images and themes. Without this they are lost when the stack is edited.
+    volumes: [ghost_content:/var/lib/ghost/content]
     depends_on: [db]
   db:
     image: mysql:8
@@ -1377,6 +1379,7 @@ volumes:
       MYSQL_PASSWORD: ghost_password
     volumes: [ghost_mysql:/var/lib/mysql]
 volumes:
+  ghost_content:
   ghost_mysql:`,
     },
     {
