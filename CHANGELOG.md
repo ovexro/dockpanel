@@ -6,14 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.1]
+
 ### Security — the Ghost app template deployed a version with a known SQL injection
 
 - New Ghost apps are deployed from `ghost:6`. The template used `ghost:5`, a line that is no longer updated and whose last image, 5.130.6, has a critical SQL injection that needs no sign-in ([CVE-2026-26980](https://github.com/advisories/GHSA-w52v-v783-gw97), fixed only in 6.19.1). Thanks to the reporter who wrote to security@.
-- **If you already run Ghost from this template, do this yourself:** updating DockPanel does not change it, and **Update** on the app pulls the same `ghost:5` again. Back up the app's data, then use **Version** and set the tag to `6`. Ghost converts its database on start and 5 cannot read it afterwards.
+- **Updating DockPanel does not change a Ghost you already run.** Do the steps below yourself. Ghost converts its database when it first starts on 6, and 5 cannot read it afterwards, so take the backup first. Scheduled backups do not include template app data.
+
+**Ghost deployed from the app template** (`NAME` is the app's name; run the commands as root on the server):
+
+1. On the Apps page, press **Stop**.
+2. `tar -C /var/lib/dockpanel/apps -czf /root/NAME-before-ghost6.tar.gz NAME`
+3. Press **Start**, then **Version**, and set the tag to `6`. **Update** is not enough: it pulls the same `ghost:5` again.
+4. In the app's environment settings, add `security__staffDeviceVerification` = `false` (see Fixed below).
+
+To go back (this also goes back to the vulnerable version, and loses what was written on 6): **Stop**, `mv /var/lib/dockpanel/apps/NAME /root/NAME-ghost6`, `tar -C /var/lib/dockpanel/apps -xzf /root/NAME-before-ghost6.tar.gz`, **Version** `5`, then **Start** (a stopped app stays stopped).
+
+**Ghost deployed from the "Ghost + MySQL" stack template.** That template used `ghost:latest` and gave the `ghost` service no volume, so **editing the stack deletes uploaded images and themes** unless you copy them out first. `GHOST` and `DB` are the two container names (`docker ps`):
+
+1. `docker exec DB sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --no-tablespaces ghost' > /root/ghost-before-6.sql`
+2. `docker cp GHOST:/var/lib/ghost/content /root/ghost-content`
+3. On the Stacks page, edit the stack: set `image: ghost:6`, add `security__staffDeviceVerification: "false"` under the `ghost` service's `environment`, add `volumes: [ghost_content:/var/lib/ghost/content]` to that service, and add `ghost_content:` under the top-level `volumes`. Save.
+4. Copy the files back: `for d in images media files; do docker cp /root/ghost-content/$d/. GHOST:/var/lib/ghost/content/$d/; done`
+5. `docker exec GHOST chown -R node:node /var/lib/ghost/content`
+6. A custom theme is not copied back: upload it again in Ghost's admin.
 
 ### Fixed
 
-- Ghost deployed from the template locked its owner out: at the first sign-in from a new browser it tried to email a code, no mail is configured, and the sign-in failed with "Failed to send email". New deploys set `security__staffDeviceVerification=false`. On an existing app, add that variable in the app's environment settings. The "Ghost + MySQL" stack template had the same problem and now pins `ghost:6` too.
+- Ghost deployed from the template locked its owner out. After the first sign-in, signing in from any other browser made Ghost email a code; no mail is configured, so the sign-in hung or failed with "Failed to send email". New deploys set `security__staffDeviceVerification=false`. On an existing app, add that variable in the app's environment settings.
+- The "Ghost + MySQL" stack template now pins `ghost:6`, sets the same variable, and keeps Ghost's uploaded images and themes in a volume. Without it they were deleted whenever the stack was edited.
 
 ## [2.273.0]
 
