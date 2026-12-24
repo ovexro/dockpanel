@@ -3453,13 +3453,20 @@
     {
       "category": "Automation",
       "cmd": null,
-      "container_port": "8233/tcp",
+      "container_port": "7233/tcp",
       "default_port": 8315,
       "env_vars": [
         {
-          "default": "postgresql",
+          "default": "postgres12",
           "label": "Database Type",
           "name": "DB",
+          "required": false,
+          "secret": false
+        },
+        {
+          "default": "5432",
+          "label": "PostgreSQL Port",
+          "name": "DB_PORT",
           "required": false,
           "secret": false
         },
@@ -3472,7 +3479,7 @@
         },
         {
           "default": "temporal",
-          "label": "PostgreSQL User",
+          "label": "PostgreSQL User (may create databases)",
           "name": "POSTGRES_USER",
           "required": true,
           "secret": false

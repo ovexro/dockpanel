@@ -3105,15 +3105,16 @@ static TEMPLATES: &[AppTemplateDef] = &[
     AppTemplateDef {
         id: "temporal",
         name: "Temporal Server",
-        description: "Durable execution platform for reliable microservices and workflows",
+        description: "Durable workflow execution: gRPC API for SDK workers, no web UI. Needs a PostgreSQL user that may create databases",
         category: "Automation",
         image: "temporalio/auto-setup:1.29.3",
         default_port: 8315,
-        container_port: "8233/tcp",
+        container_port: "7233/tcp",
         env_vars: &[
-            EnvVarDef { name: "DB", label: "Database Type", default: "postgresql", required: false, secret: false },
+            EnvVarDef { name: "DB", label: "Database Type", default: "postgres12", required: false, secret: false },
+            EnvVarDef { name: "DB_PORT", label: "PostgreSQL Port", default: "5432", required: false, secret: false },
             EnvVarDef { name: "POSTGRES_SEEDS", label: "PostgreSQL Host", default: "", required: true, secret: false },
-            EnvVarDef { name: "POSTGRES_USER", label: "PostgreSQL User", default: "temporal", required: true, secret: false },
+            EnvVarDef { name: "POSTGRES_USER", label: "PostgreSQL User (may create databases)", default: "temporal", required: true, secret: false },
             EnvVarDef { name: "POSTGRES_PWD", label: "PostgreSQL Password", default: "", required: true, secret: true },
         ],
         volumes: &[],
@@ -4169,6 +4170,85 @@ pub(crate) fn docker_error_text(e: &bollard::errors::Error) -> String {
     }
 }
 
+/// How often a pull is tried again when the registry asks for a wait.
+const PULL_RETRIES: u32 = 5;
+
+/// A registry that asks for more than this is not waited for: the operator is told.
+const PULL_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The wait a registry's refusal asks for, in Docker's words: `retry-after: 368.416µs,
+/// allowed: 44000/minute`. The figure is a Go duration (`1.5s`, `1m30s`).
+fn retry_after_in(message: &str) -> Option<std::time::Duration> {
+    let (_, after) = message.split_once("retry-after:")?;
+    let mut rest = after.trim_start().split([',', ' ']).next()?;
+    let mut seconds = 0.0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let number: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let letters = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        let unit = match &rest[..letters] {
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        seconds += number * unit;
+        rest = &rest[letters..];
+    }
+    std::time::Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// How long to wait before trying a refused pull again, or `None` to give up.
+///
+/// The figure asked for can be microseconds (many hosts behind one address draining a
+/// per-minute allowance), so the wait also doubles from one second.
+fn pull_retry_wait(message: &str, retries_done: u32) -> Option<std::time::Duration> {
+    let asked = retry_after_in(message)?;
+    if retries_done >= PULL_RETRIES || asked > PULL_MAX_WAIT {
+        return None;
+    }
+    Some(asked.max(std::time::Duration::from_secs(1 << retries_done)))
+}
+
+/// Pull `image`, waiting out a registry that limits the rate. Returns what Docker said
+/// about the attempt that was given up on, or `None` when a pull went through.
+pub(crate) async fn pull_image(
+    docker: &Docker,
+    image: &str,
+    credentials: Option<bollard::auth::DockerCredentials>,
+) -> Option<String> {
+    let mut retries = 0;
+    loop {
+        let mut pull = docker.create_image(
+            Some(CreateImageOptions {
+                from_image: image,
+                ..Default::default()
+            }),
+            None,
+            credentials.clone(),
+        );
+        let mut error: Option<String> = None;
+        while let Some(result) = pull.next().await {
+            if let Err(e) = result {
+                let why = docker_error_text(&e);
+                tracing::warn!("Image pull warning for {image}: {why}");
+                error = Some(why);
+            }
+        }
+        let why = error?;
+        let Some(wait) = pull_retry_wait(&why, retries) else {
+            return Some(why);
+        };
+        retries += 1;
+        tracing::info!("Registry limits the pull of {image}: trying again in {wait:?}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// The pull stream is the only place Docker says WHY it could not fetch an image: a
 /// rate limit, a tag that is gone, a refused login, a registry it cannot reach. A door
 /// that only logged that error went on to `create_container`, which answered "No such
@@ -4179,26 +4259,9 @@ pub(crate) async fn pull_for_create(
     image: &str,
     credentials: Option<bollard::auth::DockerCredentials>,
 ) -> Result<(), String> {
-    let mut pull_error: Option<String> = None;
-    tokio::time::timeout(PULL_TIMEOUT, async {
-        let mut pull = docker.create_image(
-            Some(CreateImageOptions {
-                from_image: image,
-                ..Default::default()
-            }),
-            None,
-            credentials,
-        );
-        while let Some(result) = pull.next().await {
-            if let Err(e) = result {
-                let why = docker_error_text(&e);
-                tracing::warn!("Image pull warning for {image}: {why}");
-                pull_error = Some(why);
-            }
-        }
-    })
-    .await
-    .map_err(|_| format!("Image pull timed out for {image}"))?;
+    let pull_error = tokio::time::timeout(PULL_TIMEOUT, pull_image(docker, image, credentials))
+        .await
+        .map_err(|_| format!("Image pull timed out for {image}"))?;
 
     match pull_error {
         Some(e) if docker.inspect_image(image).await.is_err() => {
@@ -5572,20 +5635,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
 
     // Pull the latest image
     tracing::info!("Updating app {name}: pulling {image}");
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image.as_str(),
-            ..Default::default()
-        }),
-        None,
-        registry_credentials_for(&image),
-    );
-    let mut pull_error: Option<String> = None;
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            pull_error = Some(docker_error_text(&e));
-        }
-    }
+    let pull_error = pull_image(&docker, &image, registry_credentials_for(&image)).await;
 
     // A failed pull used to be one line in the agent's log and nothing more, so
     // the recreate below ran regardless: stop, migrate, remove, create. When the
@@ -5861,20 +5911,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
 
     // Pull the new image. create_image's stream may emit non-fatal warnings, so verify the
     // image exists locally afterwards rather than trusting the stream's per-chunk results.
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: new_image,
-            ..Default::default()
-        }),
-        None,
-        registry_credentials_for(new_image),
-    );
-    let mut last_err: Option<String> = None;
-    while let Some(result) = pull.next().await {
-        if let Err(e) = result {
-            last_err = Some(docker_error_text(&e));
-        }
-    }
+    let last_err = pull_image(&docker, new_image, registry_credentials_for(new_image)).await;
     if docker.inspect_image(new_image).await.is_err() {
         return Err(format!(
             "{IMAGE_PULL_FAILED} '{new_image}': {}",
@@ -7892,6 +7929,75 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    /// A registry that refuses the first `refusals` pulls with `message`, then serves.
+    async fn daemon_with_a_rate_limit(
+        refusals: usize,
+        message: &'static str,
+    ) -> (Docker, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pulls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = pulls.clone();
+        let app = axum::Router::new().fallback(move || {
+            let seen = seen.clone();
+            async move {
+                if seen.fetch_add(1, Ordering::SeqCst) < refusals {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "message": message })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "status": "Pull complete" })),
+                    )
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let docker = Docker::connect_with_http(&addr.to_string(), 5, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+        (docker, pulls)
+    }
+
+    const LIMITED: &str =
+        "error from registry: retry-after: 368.416µs, allowed: 44000/minute";
+
+    #[tokio::test]
+    async fn a_rate_limited_pull_is_tried_again() {
+        let (docker, pulls) = daemon_with_a_rate_limit(2, LIMITED).await;
+        assert_eq!(pull_image(&docker, "lscr.io/linuxserver/x:1", None).await, None);
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_asks_for_no_wait_is_reported_at_once() {
+        for message in [
+            "manifest unknown",
+            "toomanyrequests: You have reached your pull rate limit",
+            "error from registry: retry-after: 6h0m0s, allowed: 100/21600s",
+        ] {
+            let (docker, pulls) = daemon_with_a_rate_limit(1, message).await;
+            let why = pull_image(&docker, "lscr.io/linuxserver/x:1", None).await;
+            assert!(why.is_some_and(|w| w.contains(message)));
+            assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn the_wait_doubles_from_a_second_and_ends() {
+        let secs = std::time::Duration::from_secs;
+        let waits: Vec<_> = (0..6).map(|n| pull_retry_wait(LIMITED, n)).collect();
+        assert_eq!(
+            waits,
+            [Some(secs(1)), Some(secs(2)), Some(secs(4)), Some(secs(8)), Some(secs(16)), None]
+        );
+        assert_eq!(pull_retry_wait("retry-after: 45s, allowed: 1/m", 0), Some(secs(45)));
+        assert_eq!(retry_after_in("retry-after: 1m30.5s"), Some(secs(90) + std::time::Duration::from_millis(500)));
+        assert_eq!(retry_after_in("retry-after: soon"), None);
     }
 
     #[tokio::test]

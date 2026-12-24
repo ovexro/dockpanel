@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a registry that limits the pull rate failed the deploy at once
+
+- When a registry answers with a wait (`retry-after`), the agent now waits and pulls again, up to five times over about half a minute, before it reports the failure. A registry that asks for more than a minute, or names no wait, is reported at once as before.
+
+### Fixed — the Temporal Server template never started
+
+- It asked the image for a database driver it does not know (`postgresql`), left the database port at MySQL's `3306`, and published port `8233`, where nothing listens. It now uses `postgres12` on port `5432` and publishes the gRPC port `7233` that SDK workers connect to. The image has no web UI.
+- Temporal needs a PostgreSQL user that may create databases. A database made on the Databases page does not allow that.
+- A Temporal app deployed from the old template cannot be repaired by editing its settings, because its published port is wrong too. Delete it and deploy it again; it never ran, so there is nothing in it to lose.
+
 ### Fixed — a failed image pull reported only "Docker stream error"
 
 - When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.

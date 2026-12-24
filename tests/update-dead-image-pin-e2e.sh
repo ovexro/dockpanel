@@ -64,7 +64,7 @@ fi
 
 # A3: the pull error is carried to the decision rather than logged and dropped.
 eq "A3 update_app captures the pull error" \
-   "$(printf '%s' "$UPDATE_BODY" | $G -c 'pull_error = Some(')" "1"
+   "$(printf '%s' "$UPDATE_BODY" | $G -c 'let pull_error = pull_image(')" "1"
 
 # A4: ABSENCE arm — the discarded-warning shape is gone from this door.
 eq "A4 update_app no longer swallows the pull error" \
