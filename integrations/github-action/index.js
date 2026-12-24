@@ -270,7 +270,8 @@ function readContext(env) {
   if (parsed.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
     log.warning('panel-url uses plain http; the OIDC token will travel unencrypted. Use https.');
   }
-  const panelUrl = rawUrl.replace(/\/+$/, '');
+  let panelUrl = rawUrl;
+  while (panelUrl.endsWith('/')) panelUrl = panelUrl.slice(0, -1);
   const pollS = parseSeconds(getInput(env, 'poll-interval'), 'poll-interval', 5);
   return {
     panelUrl,
@@ -284,7 +285,7 @@ function readContext(env) {
 }
 
 function summaryTable(rows) {
-  const esc = (v) => String(v == null || v === '' ? '-' : v).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  const esc = (v) => String(v == null || v === '' ? '-' : v).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, ' ');
   return ['| | |', '|---|---|', ...rows.map(([k, v]) => `| ${k} | ${esc(v)} |`)].join('\n');
 }
 
