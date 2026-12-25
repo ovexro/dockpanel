@@ -22,6 +22,7 @@ pub mod extensions;
 pub mod files;
 pub mod incidents;
 pub mod git_deploys;
+pub mod oidc_deploy;
 pub mod logs;
 pub mod mail;
 pub mod metrics;
@@ -1286,6 +1287,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/git-deploys/{id}/schedule", post(git_deploys::schedule_deploy).delete(git_deploys::cancel_scheduled_deploy))
         .route("/api/git-deploys/deploy/{deploy_id}/log", get(git_deploys::deploy_log))
         .route("/api/webhooks/git/{id}/{secret}", post(git_deploys::webhook))
+        // GitHub Actions OIDC: the trust policy (admin) and the token-authenticated deploy routes
+        .route("/api/git-deploys/{id}/oidc", get(oidc_deploy::get_trust).put(oidc_deploy::put_trust).delete(oidc_deploy::delete_trust))
+        .route("/api/oidc/github/git-deploys/{id}/deploy", post(oidc_deploy::trigger))
+        .route("/api/oidc/github/git-deploys/{id}/deploys/{deploy_id}", get(oidc_deploy::status))
         // Deploy Approvals
         .route("/api/deploy-approvals", get(git_deploys::list_approvals))
         .route("/api/deploy-approvals/{id}/approve", post(git_deploys::approve_deploy))
