@@ -3478,6 +3478,13 @@
           "secret": false
         },
         {
+          "default": "temporal_server",
+          "label": "Database Name (created if missing, not the user name)",
+          "name": "DBNAME",
+          "required": false,
+          "secret": false
+        },
+        {
           "default": "temporal",
           "label": "PostgreSQL User (may create databases)",
           "name": "POSTGRES_USER",
