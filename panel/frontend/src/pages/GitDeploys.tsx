@@ -1025,7 +1025,8 @@ export default function GitDeploys() {
           )}
 
           {/* GitHub Actions (OIDC) */}
-          <GithubOidcTrust deployId={selected.id} deployName={selected.name} branch={selected.branch} />
+          {/* Keyed, so a save still in flight cannot fill another deployment's form. */}
+          <GithubOidcTrust key={selected.id} deployId={selected.id} deployName={selected.name} branch={selected.branch} />
 
           {/* Deploy History */}
           {history.length > 0 && (

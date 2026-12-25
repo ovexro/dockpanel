@@ -21,3 +21,13 @@ CREATE TABLE IF NOT EXISTS git_deploy_oidc_trusts (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Tokens that have started a deploy, by `jti`, so that each starts only one even
+-- across a panel restart. Not tied to a deployment: deleting one must not make its
+-- tokens usable again on another that trusts the same repository.
+CREATE TABLE IF NOT EXISTS git_deploy_oidc_spent_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_git_deploy_oidc_spent_tokens_expires_at
+    ON git_deploy_oidc_spent_tokens (expires_at);

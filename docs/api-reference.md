@@ -430,7 +430,7 @@ rather than queueing a second.
 | POST | `/api/git-deploys/{id}/restart` | Restart |
 | GET | `/api/git-deploys/{id}/previews` | Preview environments |
 | DELETE | `/api/git-deploys/{id}/previews/{preview_id}` | Delete preview |
-| GET | `/api/git-deploys/{id}/oidc` | GitHub Actions trust policy (admin, owner) — `{trust, issuer, default_audience}`, `trust` is `null` when none |
+| GET | `/api/git-deploys/{id}/oidc` | GitHub Actions trust policy (admin, owner) — `{trust, action, issuer, default_audience}`, `trust` is `null` when none, `action` is what a workflow's `uses:` names |
 | PUT | `/api/git-deploys/{id}/oidc` | Create or replace the trust policy (admin, owner) |
 | DELETE | `/api/git-deploys/{id}/oidc` | Remove the trust policy (admin, owner) |
 | POST | `/api/oidc/github/git-deploys/{id}/deploy` | Start a deploy — `Authorization: Bearer <GitHub OIDC token>` |
@@ -470,11 +470,13 @@ Actions OIDC token, checked for an RS256 signature by GitHub's JWKS, issuer
 ```
 
 Send an `Idempotency-Key` header (up to 128 characters) to make a retry safe: a repeat with
-the same key answers with the deploy the first request started.
+the same key answers with the deploy the first request started, also when it carries the same
+token. A token is used up only when a deploy starts, not by a refused request.
 
 The status route answers `{deploy_id, state, steps, commit, commit_message}` with
 `state` one of `running`, `succeeded`, `failed`, or `unknown` (the panel restarted
-mid-deploy). Each step is `{step, label, status}`; its output is left out, because workflow
+mid-deploy, or the step log is gone and a post-deploy hook was configured, whose result
+history does not record). Each step is `{step, label, status}`; its output is left out, because workflow
 logs can be public, and stays in the deployment's history. Deploys started this way can be
 looked up for two hours.
 

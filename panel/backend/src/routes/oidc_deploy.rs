@@ -38,10 +38,12 @@ const JWKS_TTL: Duration = Duration::from_secs(3600);
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
 /// Keys older than this are not used at all until a fetch succeeds.
 const JWKS_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
-/// Clock skew tolerated on `exp`/`nbf`/`iat`.
+/// Clock skew tolerated on `exp` and `nbf`.
 const LEEWAY_SECS: u64 = 60;
 /// How long a started deploy can still be looked up through the status route.
 const RUN_RETENTION: Duration = Duration::from_secs(2 * 3600);
+/// The action as a workflow should reference it: the copy released with this panel.
+const ACTION: &str = concat!("ovexro/dockpanel/integrations/github-action@v", env!("CARGO_PKG_VERSION"));
 /// What `git_deploy_history.triggered_by` says for these deploys.
 const TRIGGERED_BY: &str = "github-oidc";
 
@@ -147,6 +149,7 @@ pub async fn get_trust(
         .map_err(|e| internal_error("oidc trust", e))?;
     Ok(Json(serde_json::json!({
         "trust": trust,
+        "action": ACTION,
         "issuer": GITHUB_ISSUER,
         "default_audience": default_audience(&state.config.base_url),
     })))
@@ -363,7 +366,9 @@ async fn github_key(kid: &str) -> Result<DecodingKey, ApiError> {
             jwk
         }
         None => {
-            refresh_jwks().await;
+            // In a task, so a caller that hangs up does not cancel a fetch that has
+            // already counted against `JWKS_MIN_REFRESH`.
+            let _ = tokio::spawn(refresh_jwks()).await;
             match cached_key(kid) {
                 Some((jwk, _)) => jwk,
                 None => {
@@ -390,6 +395,7 @@ pub(crate) fn decode_claims(token: &str, key: &DecodingKey, audience: &str) -> R
     v.set_issuer(&[GITHUB_ISSUER]);
     v.set_audience(&[audience]);
     v.leeway = LEEWAY_SECS;
+    v.validate_nbf = true; // off by default
     v.set_required_spec_claims(&["exp", "iss", "aud"]);
     jsonwebtoken::decode::<GithubClaims>(token, key, &v)
         .map(|d| d.claims)
@@ -398,6 +404,7 @@ pub(crate) fn decode_claims(token: &str, key: &DecodingKey, audience: &str) -> R
                 format!("token audience does not match '{audience}' — set the action's `audience` input to it")
             }
             jsonwebtoken::errors::ErrorKind::ExpiredSignature => "token has expired".into(),
+            jsonwebtoken::errors::ErrorKind::ImmatureSignature => "token is not valid yet (check the panel's clock)".into(),
             jsonwebtoken::errors::ErrorKind::InvalidIssuer => "token was not issued by GitHub Actions".into(),
             jsonwebtoken::errors::ErrorKind::InvalidSignature => "token signature is invalid".into(),
             _ => format!("token is invalid: {e}"),
@@ -410,19 +417,27 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token.trim())
 }
 
-/// `jti`s already spent on a deploy, with their expiry. A token starts one
-/// deploy; a captured one cannot be replayed for another within its lifetime.
-static SPENT_JTI: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
-
-fn spend_jti(jti: &str, exp: i64) -> bool {
-    let now = chrono::Utc::now().timestamp();
-    let mut m = SPENT_JTI.lock().unwrap_or_else(|e| e.into_inner());
-    m.retain(|_, e| *e + LEEWAY_SECS as i64 >= now);
-    if m.contains_key(jti) {
-        return false;
-    }
-    m.insert(jti.to_string(), exp);
-    true
+/// Spend a token: true once per `jti`, across panel restarts.
+///
+/// Runs inside the transaction that takes the deploy lock, so a token is spent
+/// exactly when a deploy starts: a refused request rolls it back, and a concurrent
+/// replay waits on the unique `jti` until the first one has decided.
+async fn spend_jti(conn: &mut sqlx::PgConnection, jti: &str, exp: i64) -> Result<bool, sqlx::Error> {
+    // An hour past expiry, so a database clock that runs ahead of this one cannot
+    // drop a token that is still accepted.
+    sqlx::query("DELETE FROM git_deploy_oidc_spent_tokens WHERE expires_at < NOW() - INTERVAL '1 hour'")
+        .execute(&mut *conn)
+        .await?;
+    let expires_at = chrono::DateTime::from_timestamp(exp.saturating_add(LEEWAY_SECS as i64), 0)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let r = sqlx::query(
+        "INSERT INTO git_deploy_oidc_spent_tokens (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(jti)
+    .bind(expires_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(r.rows_affected() == 1)
 }
 
 /// Everything a verified request is allowed to act on.
@@ -496,6 +511,9 @@ struct Run {
 /// Deploys started through this route, by deploy_id.
 static RUNS: LazyLock<Mutex<HashMap<Uuid, Run>>> = LazyLock::new(Default::default);
 
+/// Held from the last look at `RUNS` until the new deploy is in it.
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn started_with_key(id: Uuid, key: &str) -> Option<Uuid> {
     let runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     runs.iter()
@@ -525,14 +543,29 @@ pub async fn trigger(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let Verified { deploy, trust, claims } = verify(&state, &headers, id).await?;
+    let verified = verify(&state, &headers, id).await?;
 
-    match claims.jti.as_deref() {
-        Some(jti) if spend_jti(jti, claims.exp) => {}
-        Some(_) => return Err(err(StatusCode::UNAUTHORIZED, "Rejected: this token has already started a deploy")),
-        None => return Err(err(StatusCode::UNAUTHORIZED, "Rejected: token has no jti")),
-    }
+    // In a task of its own: a caller that hangs up cancels this handler, and a
+    // deploy must not be left locked with nothing building it, or running with no
+    // activity-log entry.
+    tokio::spawn(start(state, headers, id, verified))
+        .await
+        .map_err(|e| internal_error("oidc deploy", e))?
+}
 
+/// Start the deploy a verified token asks for.
+async fn start(
+    state: AppState,
+    headers: HeaderMap,
+    id: Uuid,
+    Verified { deploy, trust, claims }: Verified,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let Some(jti) = claims.jti.as_deref() else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Rejected: token has no jti"));
+    };
+
+    // Before anything that can refuse: a repeat asks about a deploy that already
+    // started, and may well carry the token that started it.
     let key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -585,22 +618,32 @@ pub async fn trigger(
         .flatten()
         .unwrap_or_default();
 
-    match sqlx::query(
+    // One start at a time, so that a repeat racing the first request finds its
+    // deploy here instead of a 409.
+    let starting = STARTING.lock().await;
+    if let Some(deploy_id) = key.as_deref().and_then(|k| started_with_key(id, k)) {
+        return Ok(accepted(id, deploy_id, &deploy.name, &deploy.branch));
+    }
+
+    // The token is spent and the deployment locked together, or neither is. An
+    // early return drops the transaction, which rolls it back.
+    let mut tx = state.db.begin().await.map_err(|e| internal_error("oidc deploy lock", e))?;
+    if !spend_jti(&mut tx, jti, claims.exp).await.map_err(|e| internal_error("oidc deploy lock", e))? {
+        return Err(err(StatusCode::UNAUTHORIZED, "Rejected: this token has already started a deploy"));
+    }
+    let locked = sqlx::query(
         "UPDATE git_deploys SET status = 'building', updated_at = NOW() \
          WHERE id = $1 AND (status IS DISTINCT FROM 'building' OR updated_at < NOW() - INTERVAL '30 minutes')",
     )
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    {
-        Ok(r) if r.rows_affected() == 0 => return Err(err(StatusCode::CONFLICT, "Deploy already in progress")),
-        Ok(_) => {}
-        Err(e) => return Err(internal_error("oidc deploy lock", e)),
+    .map_err(|e| internal_error("oidc deploy lock", e))?;
+    if locked.rows_affected() == 0 {
+        return Err(err(StatusCode::CONFLICT, "Deploy already in progress"));
     }
+    tx.commit().await.map_err(|e| internal_error("oidc deploy lock", e))?;
 
-    // No await between the lock above and the spawn: a caller that hangs up cancels
-    // this handler at an await, which would leave the deployment locked as
-    // 'building' with nothing building it.
     let deploy_id = Uuid::new_v4();
     crate::helpers::register_provision_log(&state.provision_logs, &state.deploy_owners, deploy_id, deploy.user_id, 32);
     {
@@ -614,6 +657,8 @@ pub async fn trigger(
             has_hook: deploy.post_deploy_cmd.as_deref().is_some_and(|c| !c.trim().is_empty()),
         });
     }
+
+    drop(starting);
 
     let name = deploy.name.clone();
     let branch = deploy.branch.clone();
@@ -662,6 +707,22 @@ pub(crate) fn state_from_steps(steps: &[crate::routes::sites::ProvisionStep], ha
         Some("done") => "succeeded",
         Some("error") => "failed",
         _ => "running",
+    }
+}
+
+/// The live state while there is a step log, the history row's once it is gone.
+pub(crate) fn overall_state(live: Option<&'static str>, recorded: Option<&str>, has_hook: bool) -> &'static str {
+    match (live, recorded) {
+        // Succeeded, but the row that carries the commit is still being written.
+        (Some("succeeded"), None) => "running",
+        (Some(live), _) => live,
+        // The row is written before the hook runs, so it cannot say how that ended.
+        (None, Some("success")) if has_hook => "unknown",
+        (None, Some("success")) => "succeeded",
+        (None, Some(_)) => "failed",
+        // The step log is gone and nothing was recorded: the panel restarted
+        // mid-deploy, or the record failed to write.
+        (None, None) => "unknown",
     }
 }
 
@@ -718,17 +779,11 @@ pub async fn status(
     .await
     .map_err(|e| internal_error("oidc status", e))?;
 
-    let state_str = match (steps.as_deref().map(|s| state_from_steps(s, has_hook)), &history) {
-        (Some("failed"), _) => "failed",
-        // Succeeded, but the row that carries the commit is still being written.
-        (Some("succeeded"), None) => "running",
-        (Some(live), _) => live,
-        (None, Some((st, _, _))) if st == "success" => "succeeded",
-        (None, Some(_)) => "failed",
-        // The step log is gone and nothing was recorded: the panel restarted
-        // mid-deploy, or the record failed to write.
-        (None, None) => "unknown",
-    };
+    let state_str = overall_state(
+        steps.as_deref().map(|s| state_from_steps(s, has_hook)),
+        history.as_ref().map(|h| h.0.as_str()),
+        has_hook,
+    );
 
     Ok(Json(serde_json::json!({
         "deploy_id": deploy_id,
@@ -843,10 +898,14 @@ mod tests {
     }
 
     #[test]
-    fn jti_is_single_use() {
-        let exp = chrono::Utc::now().timestamp() + 300;
-        assert!(spend_jti("test-jti-single-use", exp));
-        assert!(!spend_jti("test-jti-single-use", exp));
+    fn a_hook_leaves_the_history_row_undecided() {
+        assert_eq!(overall_state(None, Some("success"), false), "succeeded");
+        assert_eq!(overall_state(None, Some("success"), true), "unknown");
+        assert_eq!(overall_state(None, Some("failed"), true), "failed");
+        assert_eq!(overall_state(None, None, false), "unknown");
+        assert_eq!(overall_state(Some("succeeded"), None, false), "running");
+        assert_eq!(overall_state(Some("succeeded"), Some("success"), true), "succeeded");
+        assert_eq!(overall_state(Some("failed"), Some("success"), true), "failed");
     }
 
     #[test]
@@ -927,6 +986,10 @@ mod tests {
         let mut expired = base();
         expired["exp"] = (chrono::Utc::now().timestamp() - 3600).into();
         assert!(decode_claims(&sign(expired), &key, aud).is_err());
+
+        let mut early = base();
+        early["nbf"] = (chrono::Utc::now().timestamp() + 200).into();
+        assert!(decode_claims(&sign(early), &key, aud).unwrap_err().contains("not valid yet"));
 
         // Tampered payload, original signature.
         let tok = sign(base());

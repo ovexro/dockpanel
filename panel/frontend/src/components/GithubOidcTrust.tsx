@@ -18,27 +18,41 @@ interface OidcTrust {
 interface OidcResponse {
   trust: OidcTrust | null;
   issuer: string;
+  /** What a workflow's `uses:` names: the action released with this panel. */
+  action: string;
   default_audience: string;
 }
 
 const INPUT_CLASS =
   "w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 outline-none";
 
-/** The push filter that produces refs the trust policy accepts. */
-function pushFilter(refPattern: string | null, branch: string): string {
+/** A double-quoted YAML scalar: `prod #1` unquoted would be read as `prod`. */
+const quote = (s: string) => JSON.stringify(s);
+
+/** The `on:` trigger whose refs the trust policy accepts, or null when no event has any. */
+function trigger(refPattern: string | null, branch: string): string[] | null {
   const ref = refPattern ?? `refs/heads/${branch}`;
-  const glob = (s: string) => (s.endsWith("*") ? `"${s}"` : s);
-  if (ref.startsWith("refs/tags/")) return `    tags: [${glob(ref.slice("refs/tags/".length))}]`;
-  if (ref.startsWith("refs/heads/")) return `    branches: [${glob(ref.slice("refs/heads/".length))}]`;
-  return `    branches: [${branch}]`;
+  const isPrefix = ref.endsWith("*");
+  const covers = (space: string) => ref.startsWith(space) || (isPrefix && space.startsWith(ref.slice(0, -1)));
+  const filter = (space: string) => {
+    if (!ref.startsWith(space)) return quote("**");
+    // `+` and a leading `!` are operators in a filter. The policy's `*` also matches `/`, which is `**` there.
+    const name = ref.slice(space.length, isPrefix ? -1 : undefined).replace(/\+|^!/g, "\\$&");
+    return quote(isPrefix ? `${name}**` : name);
+  };
+  if (covers("refs/tags/")) return ["  push:", `    tags: [${filter("refs/tags/")}]`];
+  if (covers("refs/heads/")) return ["  push:", `    branches: [${filter("refs/heads/")}]`];
+  if (covers("refs/pull/")) return ["  pull_request:"];
+  return null;
 }
 
-function buildWorkflow(trust: OidcTrust, deployId: string, branch: string, origin: string): string {
+function buildWorkflow(trust: OidcTrust, action: string, branch: string, origin: string): string | null {
+  const on = trigger(trust.ref_pattern, branch);
+  if (!on) return null;
   const lines = [
     "name: Deploy",
     "on:",
-    "  push:",
-    pushFilter(trust.ref_pattern, branch),
+    ...on,
     "permissions:",
     "  id-token: write",
     "  contents: read",
@@ -46,15 +60,15 @@ function buildWorkflow(trust: OidcTrust, deployId: string, branch: string, origi
     "  deploy:",
     "    runs-on: ubuntu-latest",
   ];
-  if (trust.environment) lines.push(`    environment: ${trust.environment}`);
+  if (trust.environment) lines.push(`    environment: ${quote(trust.environment)}`);
   lines.push(
     "    steps:",
-    "      - uses: dockpanel/deploy-action@v1",
+    `      - uses: ${action}`,
     "        with:",
-    `          panel-url: ${origin}`,
-    `          deploy-id: ${deployId}`,
+    `          panel-url: ${quote(origin)}`,
+    `          deploy-id: ${quote(trust.git_deploy_id)}`,
   );
-  if (trust.audience && trust.audience !== origin) lines.push(`          audience: ${trust.audience}`);
+  if (trust.audience && trust.audience !== origin) lines.push(`          audience: ${quote(trust.audience)}`);
   return lines.join("\n") + "\n";
 }
 
@@ -167,7 +181,7 @@ export default function GithubOidcTrust({
 
   const trust = data?.trust ?? null;
   const origin = window.location.origin;
-  const workflow = trust ? buildWorkflow(trust, deployId, branch, origin) : "";
+  const workflow = data && trust ? buildWorkflow(trust, data.action, branch, origin) : null;
 
   return (
     <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
@@ -299,7 +313,14 @@ export default function GithubOidcTrust({
               )}
             </div>
 
-            {trust && (
+            {trust && !workflow && (
+              <p className="text-xs text-dark-300">
+                No GitHub event runs on <code className="font-mono">{trust.ref_pattern}</code>, so there is no workflow to suggest.
+                Use a ref under <code className="font-mono">refs/heads/</code> or <code className="font-mono">refs/tags/</code>.
+              </p>
+            )}
+
+            {trust && workflow && (
               <div>
                 <p className="text-sm font-medium text-dark-100 mb-1">Workflow</p>
                 <p className="text-xs text-dark-300 mb-2">Save as <code className="font-mono">.github/workflows/deploy.yml</code> in {trust.repository}.</p>

@@ -1,13 +1,15 @@
 # DockPanel deploy action
 
-Deploy a [DockPanel](https://github.com/dockpanel/dockpanel) git deployment from GitHub Actions, authenticated with GitHub's OIDC token. No secrets are stored in GitHub or in the panel.
+Deploy a [DockPanel](https://github.com/ovexro/dockpanel) git deployment from GitHub Actions, authenticated with GitHub's OIDC token. No secrets are stored in GitHub or in the panel.
 
 ```yaml
-- uses: dockpanel/deploy-action@v1
+- uses: ovexro/dockpanel/integrations/github-action@<release tag>
   with:
     panel-url: https://panel.example.com
     deploy-id: 3f2c9a7e-1b4d-4e8f-9c21-7a5d0e6b8f13
 ```
+
+Replace `<release tag>` with a [DockPanel release](https://github.com/ovexro/dockpanel/releases) such as the one your panel runs. The panel prints the finished line for you.
 
 The action asks GitHub for a short-lived OIDC token, sends it to your panel to start the deployment, then follows the deployment step by step. The step fails if the deployment fails.
 
@@ -49,7 +51,7 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: dockpanel/deploy-action@v1
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
         with:
           panel-url: https://panel.example.com
           deploy-id: 3f2c9a7e-1b4d-4e8f-9c21-7a5d0e6b8f13
@@ -88,7 +90,7 @@ jobs:
       id-token: write
     steps:
       - id: deploy
-        uses: dockpanel/deploy-action@v1
+        uses: ovexro/dockpanel/integrations/github-action@<release tag>
         with:
           panel-url: ${{ vars.DOCKPANEL_URL }}
           deploy-id: ${{ vars.DOCKPANEL_DEPLOY_ID }}
@@ -117,7 +119,7 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: dockpanel/deploy-action@v1
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
         with:
           panel-url: https://panel.example.com
           deploy-id: 3f2c9a7e-1b4d-4e8f-9c21-7a5d0e6b8f13
@@ -128,7 +130,7 @@ The trust decides who may trigger a deploy. What gets deployed is always the hea
 ### Start a deploy without waiting
 
 ```yaml
-      - uses: dockpanel/deploy-action@v1
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
         with:
           panel-url: https://panel.example.com
           deploy-id: 3f2c9a7e-1b4d-4e8f-9c21-7a5d0e6b8f13
@@ -172,7 +174,7 @@ DockPanel deploys the head of the branch configured on the git deployment. It do
 | HTTP 409 `active critical/major incident` | A monitor on this deployment's domain has an open critical or major incident, and DockPanel blocks the deploy until it is resolved. |
 | HTTP 409 `requires approval from another admin` | The deployment has approval turned on, and CI can't approve itself. Turn approval off in DockPanel and add required reviewers to a GitHub environment instead. |
 | HTTP 502 | The panel couldn't reach GitHub's signing keys or the deploy target server. The action retries once. |
-| State `unknown` | The panel lost track of the deploy, usually because it restarted during the deploy. Check the deployment's history in DockPanel. |
+| State `unknown` | The panel lost track of the deploy, usually because it restarted during the deploy, or can no longer say how the post-deploy command ended. Check the deployment's history in DockPanel. |
 | Timed out | The deploy took longer than `timeout`. It may still finish, so check the panel, then raise `timeout`. |
 
 For one deploy at a time per deployment:
@@ -187,7 +189,7 @@ concurrency:
 
 - **Step output stays in the panel.** Git, build and hook output can contain credentials, and workflow logs are public for public repositories, so the panel only tells the action which step ran and how it ended. Read the output in the deployment's history in DockPanel. The exception is a post-deploy hook, whose output DockPanel doesn't keep.
 - **Repository ID pinning.** On the first accepted token, DockPanel records the repository's numeric ID, and later tokens must carry that same ID. If someone deletes the repository and creates another one with the same name, its tokens are refused. If you change the trust to a different repository, the pin is cleared and set again on the next deploy.
-- **Single-use tokens.** A token can start one deploy only. The action requests a new token for every request, and tokens expire after a few minutes.
+- **Single-use tokens.** A token can start one deploy only, also across a panel restart. A request that is refused, for example because a deploy is already running, doesn't use the token up. The action requests a new token for every request, and tokens expire after a few minutes.
 - **Approval-protected deployments are refused.** A deployment that needs a second admin's approval can't be started from CI, since a workflow can't approve itself. Use required reviewers on a GitHub environment, and restrict the trust to that environment.
 - **Use HTTPS.** The token is a bearer credential until it expires. The action warns if `panel-url` uses plain `http` to anything other than localhost.
 - The token is masked in the logs.
@@ -202,18 +204,9 @@ npm test
 
 The tests start a local server that stands in for GitHub's token endpoint and the DockPanel API, and run `index.js` as a child process the same way the Actions runner does.
 
-## Versioning and publishing
+## Versioning
 
-Releases follow semantic versioning. The `v1` tag always points at the latest `v1.x.y` release, so workflows can use `dockpanel/deploy-action@v1`.
-
-```sh
-git tag -a v1.0.0 -m "v1.0.0"
-git push origin v1.0.0
-git tag -f v1 v1.0.0
-git push -f origin v1
-```
-
-To publish to the GitHub Marketplace, create a release from the `v1.0.0` tag and select **Publish this Action to the GitHub Marketplace**. For security-sensitive workflows, pin to a full commit SHA instead of a tag.
+The action lives in the DockPanel repository and is released with it, so `@v…` is a DockPanel release tag. Use the tag of the version your panel runs; the **GitHub Actions (OIDC)** card prints it. For security-sensitive workflows, pin to the full commit SHA of that release instead.
 
 ## License
 

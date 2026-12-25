@@ -156,11 +156,14 @@ jobs:
     runs-on: ubuntu-latest
     # environment: production   # if the trust policy names an environment
     steps:
-      - uses: dockpanel/deploy-action@v1
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
         with:
           panel-url: https://panel.example.com
           deploy-id: 00000000-0000-0000-0000-000000000000   # the Git Deploy's ID
 ```
+
+`<release tag>` is the DockPanel version your panel runs, such as `v2.265.3`; the workflow
+the panel shows has it filled in.
 
 | Input | Default | Meaning |
 |-------|---------|---------|
@@ -182,7 +185,8 @@ the trust's audience as `audience`.
   exact commit the workflow ran on. If another push lands in between, the newer commit is
   deployed. The commit actually built is reported back in the action's `commit` output.
 - **Each token starts one deploy.** A token that has already started a deploy is refused
-  if replayed (its `jti` is remembered until it expires). Tokens may be up to 60 seconds
+  if replayed (its `jti` is stored until it expires, so a panel restart does not
+  change that). A request that is refused does not use the token up. Tokens may be up to 60 seconds
   out on clock skew.
 - **The repository's numeric ID is pinned on the first deploy.** A repository deleted
   and re-created under the same name has a new ID and is refused. Changing the trusted
