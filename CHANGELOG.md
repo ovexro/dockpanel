@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed — the Temporal Server template never started
 
 - It asked the image for a database driver it does not know (`postgresql`), left the database port at MySQL's `3306`, and published port `8233`, where nothing listens. It now uses `postgres12` on port `5432` and publishes the gRPC port `7233` that SDK workers connect to. The image has no web UI.
+- The database is now named `temporal_server`. The image does not create a database whose name is the user's name, so with the user `temporal` and its default database `temporal` it restarted forever on a server where nobody had made that database.
 - Temporal needs a PostgreSQL user that may create databases. A database made on the Databases page does not allow that.
 - A Temporal app deployed from the old template cannot be repaired by editing its settings, because its published port is wrong too. Delete it and deploy it again; it never ran, so there is nothing in it to lose.
 

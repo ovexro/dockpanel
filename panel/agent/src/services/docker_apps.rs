@@ -3114,6 +3114,9 @@ static TEMPLATES: &[AppTemplateDef] = &[
             EnvVarDef { name: "DB", label: "Database Type", default: "postgres12", required: false, secret: false },
             EnvVarDef { name: "DB_PORT", label: "PostgreSQL Port", default: "5432", required: false, secret: false },
             EnvVarDef { name: "POSTGRES_SEEDS", label: "PostgreSQL Host", default: "", required: true, secret: false },
+            // The image skips creating the database when DBNAME equals the user (it expects
+            // a Postgres container to have made it), and DBNAME defaults to "temporal".
+            EnvVarDef { name: "DBNAME", label: "Database Name (created if missing, not the user name)", default: "temporal_server", required: false, secret: false },
             EnvVarDef { name: "POSTGRES_USER", label: "PostgreSQL User (may create databases)", default: "temporal", required: true, secret: false },
             EnvVarDef { name: "POSTGRES_PWD", label: "PostgreSQL Password", default: "", required: true, secret: true },
         ],
@@ -6602,6 +6605,18 @@ mod tests {
         let hosts: Vec<_> = out.iter().filter(|e| e.starts_with("N8N_HOST=")).collect();
         assert_eq!(hosts.len(), 1, "{out:?}");
         assert_eq!(hosts[0], "N8N_HOST=manual.example.com");
+    }
+
+    #[test]
+    fn temporal_asks_for_a_database_the_image_will_create() {
+        // auto-setup.sh creates DBNAME (default "temporal") only when it differs from
+        // POSTGRES_USER. With both at "temporal" nothing creates it on a real server
+        // and the container restarts forever.
+        let t = template_by_id("temporal");
+        let default_of = |name: &str| t.env_vars.iter().find(|e| e.name == name).map(|e| e.default);
+        let database = default_of("DBNAME").expect("DBNAME must be set, or the image uses \"temporal\"");
+        assert!(!database.is_empty());
+        assert_ne!(Some(database), default_of("POSTGRES_USER"));
     }
 
     #[test]
