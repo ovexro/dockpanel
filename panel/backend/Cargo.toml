@@ -1,6 +1,6 @@
 [package]
 name = "dockpanel-api"
-version = "2.273.2"
+version = "2.273.3"
 license = "AGPL-3.0-only"
 edition = "2024"
 

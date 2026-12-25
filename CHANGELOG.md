@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.3]
+
 ### Fixed — a registry that limits the pull rate failed the deploy at once
 
 - When a registry answers with a wait (`retry-after`), the agent now waits and pulls again, up to five times over about half a minute, before it reports the failure. A registry that asks for more than a minute, or names no wait, is reported at once as before.
