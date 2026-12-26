@@ -2962,11 +2962,11 @@ export default function SiteDetail() {
               setRenaming(true);
               setRenameMsg("");
               try {
-                const r = await api.put<{ ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
+                const r = await api.put<{ new_domain: string; ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
                 setRenameNotice(r?.ssl_reissue_needed
-                  ? `Domain renamed to ${newDomain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one on the Domains & SSL tab.`
-                  : `Domain renamed to ${newDomain}.`);
-                setSite(s => s ? { ...s, domain: newDomain } : s);
+                  ? `Domain renamed to ${r.new_domain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one on the Domains & SSL tab.`
+                  : `Domain renamed to ${r.new_domain}.`);
+                setSite(s => s ? { ...s, domain: r.new_domain } : s);
                 setShowRename(false);
               } catch (e) { setRenameMsg(e instanceof Error ? e.message : "Rename failed"); }
               finally { setRenaming(false); }
