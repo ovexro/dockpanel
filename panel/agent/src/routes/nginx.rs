@@ -2365,7 +2365,10 @@ async fn site_analytics_delta(
     if !super::is_valid_domain(&domain) {
         return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
     }
-    services::geoip::ensure_fresh().await;
+    // Normally a few seconds, so a first collection already has countries. Where
+    // db-ip.com is slow or blocked, collect without them; the download goes on.
+    let geoip = tokio::spawn(services::geoip::ensure_fresh());
+    tokio::time::timeout(std::time::Duration::from_secs(10), geoip).await.ok();
     tokio::task::spawn_blocking(move || {
         let vhost = std::fs::read_to_string(services::nginx::vhost_target(&domain).path()).unwrap_or_default();
         let mut hosts = services::nginx::server_aliases_in(&vhost, &domain);

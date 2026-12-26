@@ -47,7 +47,7 @@ echo "── B: a chunk is stored whole or not at all ──"
 STORE=$(fn_body "$COLLECTOR" store)
 has "$STORE" "pool.begin()" "store() opens a transaction"
 has "$STORE" "INSERT INTO site_analytics_offsets" "the checkpoint is written there"
-has "$STORE" "roll_up(&mut tx" "the daily sums are written there"
+has "$STORE" "rollup_from = LEAST(t.rollup_from" "days whose sums fall behind are marked there"
 lacks "$STORE" ".execute(pool)" "nothing in store() bypasses the transaction"
 
 echo "── C: bandwidth quotas do not depend on analytics ──"

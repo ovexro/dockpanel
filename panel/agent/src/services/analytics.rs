@@ -192,12 +192,15 @@ fn classify_referrer(host: &str, own_hosts: &[String]) -> Option<String> {
     if own { None } else { Some(strip_www(&host).to_string()) }
 }
 
-/// The host of a `Referer` header, or `""` when there is none to speak of.
+/// The host of a `Referer` header, or `""` when there is none to speak of. The
+/// client writes it, and the panel indexes it: a host longer than DNS allows
+/// would be refused by the index, and the whole chunk with it.
 fn referrer_host(raw: &str) -> String {
     url::Url::parse(raw)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https" | "android-app"))
         .and_then(|u| u.host_str().map(str::to_string))
+        .filter(|h| h.len() <= MAX_HOST_CHARS)
         .unwrap_or_default()
 }
 
@@ -216,6 +219,10 @@ const NON_PAGE_PATHS: &[&str] = &[
 
 fn is_page_request(line: &Line<'_>) -> bool {
     if line.method != "GET" || !(200..300).contains(&line.status) && line.status != 304 {
+        return false;
+    }
+    // The bot-protection challenge, answered in place of the page.
+    if line.status == 202 {
         return false;
     }
     // A React Server Components fetch asks for the same path as the page.
@@ -357,10 +364,11 @@ impl Context<'_> {
                 if line.method != "GET" || line.status != 200 {
                     return None;
                 }
-                let path = clean_text(query_param(line.target, "p")?, false, MAX_PATH_CHARS);
                 // Visitors write this query string, so take a path and a host
-                // out of it and nothing else.
-                let path = path.split(['?', '#']).next()?.to_string();
+                // out of it and nothing else. The path is encoded twice: by the
+                // browser in `location.pathname`, then by the snippet.
+                let path = clean_text(query_param(line.target, "p")?, false, usize::MAX);
+                let path = clean_text(path.split(['?', '#']).next()?, false, MAX_PATH_CHARS);
                 let host = clean_text(query_param(line.target, "r").unwrap_or(""), false, MAX_HOST_CHARS);
                 (path, referrer_host(&format!("https://{host}/")))
             }
@@ -407,7 +415,7 @@ impl Context<'_> {
 /// The complete lines of `path` from byte `from`, at most `limit` bytes, and the
 /// offset after them, and whether the limit cut the read short. A line still
 /// being written stays for the next call.
-fn read_chunk(path: &str, from: u64, limit: u64) -> std::io::Result<(String, u64, bool)> {
+fn read_chunk(path: impl AsRef<std::path::Path>, from: u64, limit: u64) -> std::io::Result<(String, u64, bool)> {
     let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut buf = Vec::new();
@@ -423,29 +431,49 @@ fn read_chunk(path: &str, from: u64, limit: u64) -> std::io::Result<(String, u64
     Ok((String::from_utf8_lossy(&buf[..end]).into_owned(), from + end as u64, cut))
 }
 
+/// The rotated log to read: the one the checkpoint is in, else the newest.
+/// logrotate names it `{log}.1`, or `{log}-YYYYMMDD` with `dateext`, the default
+/// on RHEL. Compressed ones are left alone.
+fn rotated_log(log: &str, checkpoint: Option<u64>) -> Option<(std::path::PathBuf, std::fs::Metadata)> {
+    let log = std::path::Path::new(log);
+    let name = log.file_name()?.to_str()?;
+    std::fs::read_dir(log.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|f| {
+            f.file_name().to_str().and_then(|n| n.strip_prefix(name)).is_some_and(|rest| {
+                rest == ".1"
+                    || rest.strip_prefix('-').is_some_and(|d| {
+                        d.len() >= 8 && d.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    })
+            })
+        })
+        .filter_map(|f| Some((f.path(), f.metadata().ok()?)))
+        .max_by_key(|(_, m)| (Some(m.ino()) == checkpoint, m.mtime()))
+}
+
 fn collect_chunk(log: &str, req: &DeltaRequest, ctx: &Context<'_>, limit: u64, now: i64) -> std::io::Result<Delta> {
-    let rotated = format!("{log}.1");
     let current_meta = std::fs::metadata(log).ok();
-    let rotated_meta = std::fs::metadata(&rotated).ok();
+    let rotated = rotated_log(log, req.inode);
     let current_inode = current_meta.as_ref().map(|m| m.ino());
 
-    // Which file, and from where. `.1` is read when the checkpoint is in it, or
+    // Which file, and from where. The rotated one is read when the checkpoint is in it, or
     // when it holds lines nobody has read (a first call, or a rotation the
     // panel slept through). An unknown inode alone does not prove the latter:
-    // the log may have been deleted, so `.1`'s last write has to be news.
+    // the log may have been deleted, so its last write has to be news.
     let resume = req.inode.zip(req.offset);
-    let in_rotated = match (resume, &rotated_meta) {
+    let in_rotated = match (resume, &rotated) {
         (_, None) => None,
-        (Some((inode, offset)), Some(m)) if inode == m.ino() => Some((m, offset)),
+        (Some((inode, offset)), Some((p, m))) if inode == m.ino() => Some((p, m, offset)),
         (Some((inode, _)), _) if Some(inode) == current_inode => None,
-        (_, Some(m)) => (m.mtime() > req.read_until.unwrap_or(i64::MIN)).then_some((m, 0)),
+        (_, Some((p, m))) => (m.mtime() > req.read_until.unwrap_or(i64::MIN)).then_some((p, m, 0)),
     };
 
     let mut out = Delta { read_until: req.read_until.unwrap_or(0), ..Default::default() };
     let mut hours = BTreeMap::new();
 
-    if let Some((meta, offset)) = in_rotated {
-        let (text, next, cut) = read_chunk(&rotated, offset.min(meta.len()), limit)?;
+    if let Some((path, meta, offset)) = in_rotated {
+        let (text, next, cut) = read_chunk(path, offset.min(meta.len()), limit)?;
         out.inode = meta.ino();
         out.offset = next;
         out.read_until = out.read_until.max(meta.mtime());
@@ -594,6 +622,53 @@ mod tests {
         assert!(is_page("/", 304));
         assert!(!is_page("/", 301));
         assert!(!is_page("/", 404));
+    }
+
+    #[test]
+    fn a_challenge_is_not_a_page() {
+        assert!(!is_page("/", 202));
+    }
+
+    #[test]
+    fn a_referrer_too_long_for_a_host_is_dropped() {
+        let host = |n: usize| format!("https://{}.example/", "a".repeat(n));
+        assert_eq!(referrer_host(&host(5000)), "");
+        assert_eq!(referrer_host(&host(40)), format!("{}.example", "a".repeat(40)));
+    }
+
+    #[test]
+    fn both_sources_store_a_path_the_same_way() {
+        let dir = Dir::new("encoded");
+        append(&dir.log(), &line("/caf%C3%A9", 200, "-", CHROME));
+        assert_eq!(run(&dir.log(), &request(Source::Log), 1 << 20, 0).pageviews[0].path, "/café");
+        let dir = Dir::new("encoded-script");
+        append(&dir.log(), &line("/_dockpanel/e?p=%2Fcaf%25C3%25A9&r=", 200, "-", CHROME));
+        assert_eq!(run(&dir.log(), &request(Source::Script), 1 << 20, 0).pageviews[0].path, "/café");
+    }
+
+    #[test]
+    fn follows_a_rotation_that_names_files_by_date() {
+        let dir = Dir::new("dateext");
+        let log = dir.log();
+        append(&log, &line("/one", 200, "-", CHROME));
+        let mut req = request(Source::Log);
+        let now = Utc::now().timestamp();
+        let d = run(&log, &req, 1 << 20, now);
+        resume(&mut req, &d);
+
+        append(&log, &line("/two", 200, "-", CHROME));
+        std::fs::rename(&log, format!("{log}-20261227")).unwrap();
+        append(&format!("{log}-20261220.gz"), "not a log");
+        append(&log, &line("/three", 200, "-", CHROME));
+
+        let d = run(&log, &req, 1 << 20, now + 600);
+        assert_eq!(d.pageviews.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/two"]);
+        assert!(d.more);
+        resume(&mut req, &d);
+        let d = run(&log, &req, 1 << 20, now + 600);
+        assert_eq!(d.pageviews.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/three"]);
+        resume(&mut req, &d);
+        assert!(run(&log, &req, 1 << 20, now + 600).pageviews.is_empty());
     }
 
     #[test]

@@ -56,13 +56,14 @@ fn is_fresh() -> bool {
         .is_some_and(|age| age < MAX_AGE)
 }
 
-/// Fetch the database when it is missing or a month old. The first caller waits,
-/// so a site's first collection already has countries.
+/// Fetch the database when it is missing or a month old. May take two minutes:
+/// run it detached, or a caller that gives up takes the download with it.
 pub async fn ensure_fresh() {
     if is_fresh() {
         return;
     }
-    let mut last = LAST_ATTEMPT.lock().await;
+    // Held for the whole download: someone else is on it.
+    let Ok(mut last) = LAST_ATTEMPT.try_lock() else { return };
     if is_fresh() || last.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
         return;
     }

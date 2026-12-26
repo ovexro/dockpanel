@@ -4,10 +4,11 @@
 //! The logs live on the server that owns the site, so this takes the registry,
 //! like `traffic_accounting_scheduler`. Each site is independent.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use futures::StreamExt;
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -19,6 +20,9 @@ const HOURLY_RETENTION_MONTHS: i32 = 13;
 /// Chunks (4 MB of log each) per site, source and tick: a busy site catches up
 /// over several ticks instead of holding up the rest.
 const MAX_CHUNKS: usize = 16;
+const SERVERS_AT_ONCE: usize = 8;
+/// Calls in a row a server may leave unanswered before its tick is over.
+const UNANSWERED_LIMIT: u32 = 2;
 const PRUNE_BATCH: i64 = 20_000;
 
 #[derive(sqlx::FromRow)]
@@ -101,18 +105,45 @@ async fn collect_all(pool: &PgPool, agents: &AgentRegistry) {
             return;
         }
     };
+    let mut by_server: HashMap<Uuid, Vec<CollectSite>> = HashMap::new();
+    for site in sites {
+        by_server.entry(site.server_id).or_default().push(site);
+    }
+    futures::stream::iter(by_server.into_values())
+        .for_each_concurrent(SERVERS_AT_ONCE, |sites| collect_server(pool, agents, sites))
+        .await;
+}
+
+/// One server's sites, in turn. A server that does not answer costs a full
+/// timeout per call, so its remaining sites wait for the next tick.
+async fn collect_server(pool: &PgPool, agents: &AgentRegistry, sites: Vec<CollectSite>) {
+    let mut unanswered = 0;
     for site in &sites {
         for source in ["log", "script"] {
             if source == "script" && !site.analytics_script_enabled {
                 continue;
             }
-            let Err(e) = collect_one(pool, agents, site, source).await else { continue };
-            let problem = match &e {
-                // The handler never answers 404, so this is an agent without it.
-                CollectError::Agent(AgentError::Status(404, _)) => "agent_outdated",
-                _ => {
-                    tracing::warn!("Analytics: collecting {} ({source}) failed: {e}", site.domain);
-                    "unavailable"
+            let problem = if unanswered >= UNANSWERED_LIMIT {
+                "unavailable"
+            } else {
+                let result = collect_one(pool, agents, site, source).await;
+                if let Err(e) = roll_up_pending(pool, site.id, source).await {
+                    tracing::warn!("Analytics: daily sums of {} ({source}) failed: {e}", site.domain);
+                }
+                match result {
+                    Ok(()) => {
+                        unanswered = 0;
+                        continue;
+                    }
+                    // The handler never answers 404, so this is an agent without it.
+                    Err(CollectError::Agent(AgentError::Status(404, _))) => "agent_outdated",
+                    Err(e) => {
+                        if matches!(e, CollectError::Agent(AgentError::Connection(_) | AgentError::Request(_))) {
+                            unanswered += 1;
+                        }
+                        tracing::warn!("Analytics: collecting {} ({source}) failed: {e}", site.domain);
+                        "unavailable"
+                    }
                 }
             };
             sqlx::query(
@@ -231,11 +262,6 @@ async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Res
         .bind(v.iter().map(|p| p.country.as_deref()).collect::<Vec<_>>())
         .execute(&mut *tx)
         .await?;
-
-        let days: BTreeSet<NaiveDate> = v.iter().map(|p| time(p.ts).date_naive()).collect();
-        for day in days {
-            roll_up(&mut tx, site_id, source, day).await?;
-        }
     }
 
     for h in &delta.hours {
@@ -261,17 +287,21 @@ async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Res
 
     // Inode 0: there is no log yet, so there is no place to keep.
     let found = delta.inode != 0;
+    let first_day = delta.pageviews.iter().map(|p| time(p.ts).date_naive()).min();
     sqlx::query(
-        "INSERT INTO site_analytics_offsets (site_id, source, log_inode, log_offset, read_until, collected_at) \
-         VALUES ($1, $2, $3, $4, $5, NOW()) \
+        "INSERT INTO site_analytics_offsets AS t (site_id, source, log_inode, log_offset, read_until, collected_at, rollup_from) \
+         VALUES ($1, $2, $3, $4, $5, NOW(), $6) \
          ON CONFLICT (site_id, source) DO UPDATE SET \
-            log_inode = $3, log_offset = $4, read_until = $5, collected_at = NOW(), problem = NULL",
+            log_inode = $3, log_offset = $4, read_until = $5, collected_at = NOW(), problem = NULL, \
+            since = CASE WHEN t.collected_at IS NULL THEN NOW() ELSE t.since END, \
+            rollup_from = LEAST(t.rollup_from, $6)",
     )
     .bind(site_id)
     .bind(source)
     .bind(found.then_some(delta.inode))
     .bind(found.then_some(delta.offset))
     .bind(found.then_some(delta.read_until))
+    .bind(first_day)
     .execute(&mut *tx)
     .await?;
 
@@ -279,31 +309,48 @@ async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Res
     Ok(())
 }
 
-/// Rewrite one day's sums from its rows. Distinct visitors cannot be added to,
-/// so the day is counted again rather than incremented.
-async fn roll_up(tx: &mut sqlx::PgConnection, site_id: Uuid, source: &str, day: NaiveDate) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM site_pageviews_daily WHERE site_id = $1 AND source = $2 AND day = $3")
+/// Rewrite the daily sums that `store` marked as behind. Distinct visitors
+/// cannot be added to, so those days are counted again; once per tick, because
+/// that reads every row of the day. A crash before this leaves the mark.
+async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let from: Option<NaiveDate> = sqlx::query_scalar(
+        "SELECT rollup_from FROM site_analytics_offsets WHERE site_id = $1 AND source = $2 FOR UPDATE",
+    )
+    .bind(site_id)
+    .bind(source)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    let Some(from) = from else { return Ok(()) };
+
+    sqlx::query("DELETE FROM site_pageviews_daily WHERE site_id = $1 AND source = $2 AND day >= $3")
         .bind(site_id)
         .bind(source)
-        .bind(day)
+        .bind(from)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
         "INSERT INTO site_pageviews_daily (site_id, source, day, dimension, value, visitors, views) \
-         SELECT $1, $2, $3, d.dimension, d.value, COUNT(DISTINCT p.visitor), COUNT(*) \
+         SELECT $1, $2, (p.ts AT TIME ZONE 'UTC')::date, d.dimension, d.value, COUNT(DISTINCT p.visitor), COUNT(*) \
          FROM site_pageviews p, LATERAL (VALUES \
             ('total', ''), ('path', p.path), ('referrer', p.referrer), ('country', COALESCE(p.country, '')), \
             ('browser', p.browser), ('os', p.os), ('device', p.device)) AS d(dimension, value) \
          WHERE p.site_id = $1 AND p.source = $2 AND d.value IS NOT NULL \
-           AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' AND p.ts < ($3::date + 1)::timestamp AT TIME ZONE 'UTC' \
-         GROUP BY d.dimension, d.value",
+           AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' \
+         GROUP BY 3, d.dimension, d.value",
     )
     .bind(site_id)
     .bind(source)
-    .bind(day)
+    .bind(from)
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    sqlx::query("UPDATE site_analytics_offsets SET rollup_from = NULL WHERE site_id = $1 AND source = $2")
+        .bind(site_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 async fn prune(pool: &PgPool) -> Result<(), sqlx::Error> {

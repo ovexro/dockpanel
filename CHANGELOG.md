@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - An optional tracking script, served from the site's own domain and without cookies, also counts page changes inside single-page apps and pages served from a cache. Turn it on in the tab, or with `PUT /api/sites/{id}/analytics/script`.
 - Visitor addresses are not stored: a visitor is a hash under a key that is deleted within two days. Countries are looked up on the site's own server with the DB-IP Lite database, which each server downloads monthly from `download.db-ip.com`.
 - Remote servers need their agent updated before their sites have analytics.
+- The page shown by the **JS Challenge** bot protection is now sent with status 202 instead of 200, so that analytics do not count it as a page view. A site that already uses it needs its bot protection saved once more; until then its challenge pages are counted.
 
 ### Changed — the site page is divided into tabs
 

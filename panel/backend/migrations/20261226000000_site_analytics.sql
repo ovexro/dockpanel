@@ -28,7 +28,8 @@ CREATE INDEX IF NOT EXISTS idx_site_pageviews_ts ON site_pageviews USING brin (t
 
 -- site_pageviews summed per UTC day and dimension ('total' has value ''). Exact
 -- when added up over days, because a visitor's hash never spans two of them.
--- Rewritten in the transaction that adds a day's rows; kept as long as they are.
+-- Rewritten after a day gets new rows (site_analytics_offsets.rollup_from); kept
+-- as long as they are.
 CREATE TABLE IF NOT EXISTS site_pageviews_daily (
     site_id   UUID NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
     source    TEXT NOT NULL,
@@ -61,11 +62,13 @@ CREATE TABLE IF NOT EXISTS site_analytics_offsets (
     log_inode    BIGINT,
     log_offset   BIGINT,
     read_until   BIGINT,
-    -- When collection began: a period before this cannot be compared against.
+    -- When collection first succeeded: a period before this cannot be compared against.
     since        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     collected_at TIMESTAMPTZ,
     -- 'agent_outdated' or 'unavailable'; NULL after a successful collection.
     problem      TEXT,
+    -- First day whose site_pageviews_daily rows are behind; NULL when none are.
+    rollup_from  DATE,
     PRIMARY KEY (site_id, source)
 );
 

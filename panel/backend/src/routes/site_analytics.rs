@@ -297,7 +297,7 @@ pub async fn get_analytics(
     let source = match q.source.as_deref() {
         Some("log") => "log",
         Some("script") => "script",
-        None if script_last_seen.is_some_and(|t| t >= period.start) => "script",
+        None if script_enabled && script_last_seen.is_some_and(|t| t >= period.start) => "script",
         None => "log",
         Some(_) => return Err(err(StatusCode::BAD_REQUEST, "source must be log or script")),
     };
