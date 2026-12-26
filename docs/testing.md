@@ -408,6 +408,7 @@ survivable. Two-hundred-eleven suites, **5536 assertions**, all green at the cur
 | `external-db-servers-pin-e2e.sh` | 62 |
 | `sftp-accounts-pin-e2e.sh` | 111 |
 | `bandwidth-quota-pin-e2e.sh` | 31 |
+| `site-analytics-pin-e2e.sh` | 14 |
 | `ai-diagnosis-pin-e2e.sh` | 29 |
 | `resource-mutation-audit-log-pin-e2e.sh` | 48 |
 | `carry-sweep-pin-e2e.sh` | 89 |

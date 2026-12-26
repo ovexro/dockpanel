@@ -603,6 +603,12 @@ body {
   border-radius: var(--radius-lg);
 }
 
+/* Site page: a bottom border alone is a divider line: rounding would bend its ends */
+[data-theme="clean"] main .dp-site [class*="border-b "][class*="border-dark-"]:not([class*="rounded"]),
+[data-theme="clean-dark"] main .dp-site [class*="border-b "][class*="border-dark-"]:not([class*="rounded"]) {
+  border-radius: 0;
+}
+
 /* ── Nexus: Modal overrides — fixed overlays inside <main> need proper contrast ── */
 [data-theme="clean"] .dp-modal {
   background-color: #ffffff !important;
@@ -784,6 +790,7 @@ body {
 
 /* Action bar buttons (Customize, Deploy App, etc.) */
 [data-theme="clean"] button[class*="bg-dark-700"],
+[data-theme="clean"] a.dp-action,
 [data-theme="clean"] button[class*="bg-dark-800"] {
   background-color: #ffffff !important;
   border: 1px solid var(--color-dark-400) !important;
@@ -791,6 +798,7 @@ body {
 }
 
 [data-theme="clean"] button[class*="bg-dark-700"]:hover,
+[data-theme="clean"] a.dp-action:hover,
 [data-theme="clean"] button[class*="bg-dark-800"]:hover {
   background-color: #eff6ff !important;
   border-color: #2563eb !important;

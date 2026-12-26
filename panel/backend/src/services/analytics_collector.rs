@@ -1,0 +1,334 @@
+//! Site analytics collection: every five minutes, asks each site's agent for the
+//! page views and request totals logged since the last checkpoint.
+//!
+//! The logs live on the server that owns the site, so this takes the registry,
+//! like `traffic_accounting_scheduler`. Each site is independent.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+
+use chrono::{DateTime, Days, NaiveDate, Utc};
+use serde::Deserialize;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::services::agent::{AgentError, AgentRegistry};
+
+const PAGEVIEW_RETENTION_DAYS: i32 = 90;
+const HOURLY_RETENTION_MONTHS: i32 = 13;
+/// Chunks (4 MB of log each) per site, source and tick: a busy site catches up
+/// over several ticks instead of holding up the rest.
+const MAX_CHUNKS: usize = 16;
+const PRUNE_BATCH: i64 = 20_000;
+
+#[derive(sqlx::FromRow)]
+struct CollectSite {
+    id: Uuid,
+    domain: String,
+    server_id: Uuid,
+    created_at: DateTime<Utc>,
+    analytics_script_enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    inode: i64,
+    offset: i64,
+    read_until: i64,
+    more: bool,
+    pageviews: Vec<PageView>,
+    hours: Vec<HourTotals>,
+}
+
+#[derive(Deserialize)]
+struct PageView {
+    ts: i64,
+    visitor: Uuid,
+    path: String,
+    referrer: Option<String>,
+    browser: String,
+    os: String,
+    device: String,
+    country: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HourTotals {
+    hour: i64,
+    requests: i64,
+    bytes: i64,
+    s2xx: i64,
+    s3xx: i64,
+    s4xx: i64,
+    s5xx: i64,
+}
+
+pub async fn run(pool: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sync::broadcast::Receiver<()>) {
+    tracing::info!("Analytics collector started");
+    // Offset from the traffic accounting poll, which reads the same files.
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+        _ = shutdown_rx.recv() => return,
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(300));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                collect_all(&pool, &agents).await;
+                if let Err(e) = prune(&pool).await {
+                    tracing::warn!("Analytics: pruning failed: {e}");
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                tracing::info!("Analytics collector shutting down gracefully");
+                return;
+            }
+        }
+    }
+}
+
+async fn collect_all(pool: &PgPool, agents: &AgentRegistry) {
+    let sites: Vec<CollectSite> = match sqlx::query_as(
+        "SELECT id, domain, server_id, created_at, analytics_script_enabled FROM sites",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("Analytics: failed to list sites: {e}");
+            return;
+        }
+    };
+    for site in &sites {
+        for source in ["log", "script"] {
+            if source == "script" && !site.analytics_script_enabled {
+                continue;
+            }
+            let Err(e) = collect_one(pool, agents, site, source).await else { continue };
+            let problem = match &e {
+                // The handler never answers 404, so this is an agent without it.
+                CollectError::Agent(AgentError::Status(404, _)) => "agent_outdated",
+                _ => {
+                    tracing::warn!("Analytics: collecting {} ({source}) failed: {e}", site.domain);
+                    "unavailable"
+                }
+            };
+            sqlx::query(
+                "INSERT INTO site_analytics_offsets (site_id, source, problem) VALUES ($1, $2, $3) \
+                 ON CONFLICT (site_id, source) DO UPDATE SET problem = $3",
+            )
+            .bind(site.id)
+            .bind(source)
+            .bind(problem)
+            .execute(pool)
+            .await
+            .ok();
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CollectError {
+    Agent(AgentError),
+    Reply(serde_json::Error),
+    Db(sqlx::Error),
+}
+
+impl std::fmt::Display for CollectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent(e) => write!(f, "{e}"),
+            Self::Reply(e) => write!(f, "unexpected agent reply: {e}"),
+            Self::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<sqlx::Error> for CollectError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+async fn collect_one(pool: &PgPool, agents: &AgentRegistry, site: &CollectSite, source: &str) -> Result<(), CollectError> {
+    let agent = agents.for_server(site.server_id).await.map_err(CollectError::Agent)?;
+    let salts = current_salts(pool, Utc::now().date_naive()).await?;
+
+    let checkpoint: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT log_inode, log_offset, read_until FROM site_analytics_offsets WHERE site_id = $1 AND source = $2",
+    )
+    .bind(site.id)
+    .bind(source)
+    .fetch_optional(pool)
+    .await?;
+    let (mut inode, mut offset, mut read_until) = checkpoint.unwrap_or_default();
+
+    for _ in 0..MAX_CHUNKS {
+        let reply = agent
+            .post(
+                &format!("/nginx/site-analytics-delta/{}", site.domain),
+                Some(serde_json::json!({
+                    "source": source,
+                    "inode": inode,
+                    "offset": offset,
+                    "read_until": read_until,
+                    "not_before": site.created_at.timestamp(),
+                    "salts": &salts,
+                })),
+            )
+            .await
+            .map_err(CollectError::Agent)?;
+        let delta: Delta = serde_json::from_value(reply).map_err(CollectError::Reply)?;
+        store(pool, site.id, source, &delta).await?;
+        if !delta.more {
+            break;
+        }
+        (inode, offset, read_until) = (Some(delta.inode), Some(delta.offset), Some(delta.read_until));
+    }
+    Ok(())
+}
+
+/// Today's and yesterday's salts, created on first use. Older ones are deleted
+/// here: once a salt is gone, that day's visitor hashes lead nowhere.
+async fn current_salts(pool: &PgPool, today: NaiveDate) -> Result<HashMap<String, String>, sqlx::Error> {
+    let yesterday = today - Days::new(1);
+    sqlx::query("DELETE FROM analytics_salts WHERE day < $1").bind(yesterday).execute(pool).await?;
+    for day in [yesterday, today] {
+        sqlx::query("INSERT INTO analytics_salts (day, salt) VALUES ($1, $2) ON CONFLICT (day) DO NOTHING")
+            .bind(day)
+            .bind(hex::encode(rand::random::<[u8; 32]>()))
+            .execute(pool)
+            .await?;
+    }
+    let rows: Vec<(NaiveDate, String)> =
+        sqlx::query_as("SELECT day, salt FROM analytics_salts").fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(d, s)| (d.format("%Y-%m-%d").to_string(), s)).collect())
+}
+
+/// Rows and checkpoint in ONE transaction. Apart, a crash in between either
+/// counts a chunk twice or never.
+async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Result<(), CollectError> {
+    let time = |t: i64| DateTime::<Utc>::from_timestamp(t, 0).unwrap_or_default();
+    let mut tx = pool.begin().await?;
+
+    if !delta.pageviews.is_empty() {
+        let v = &delta.pageviews;
+        sqlx::query(
+            "INSERT INTO site_pageviews (site_id, source, ts, visitor, path, referrer, browser, os, device, country) \
+             SELECT $1, $2, * FROM UNNEST($3::timestamptz[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])",
+        )
+        .bind(site_id)
+        .bind(source)
+        .bind(v.iter().map(|p| time(p.ts)).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.visitor).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.path.as_str()).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.referrer.as_deref()).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.browser.as_str()).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.os.as_str()).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.device.as_str()).collect::<Vec<_>>())
+        .bind(v.iter().map(|p| p.country.as_deref()).collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await?;
+
+        let days: BTreeSet<NaiveDate> = v.iter().map(|p| time(p.ts).date_naive()).collect();
+        for day in days {
+            roll_up(&mut tx, site_id, source, day).await?;
+        }
+    }
+
+    for h in &delta.hours {
+        sqlx::query(
+            "INSERT INTO site_requests_hourly AS t (site_id, hour, requests, bytes, s2xx, s3xx, s4xx, s5xx) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (site_id, hour) DO UPDATE SET \
+                requests = t.requests + EXCLUDED.requests, bytes = t.bytes + EXCLUDED.bytes, \
+                s2xx = t.s2xx + EXCLUDED.s2xx, s3xx = t.s3xx + EXCLUDED.s3xx, \
+                s4xx = t.s4xx + EXCLUDED.s4xx, s5xx = t.s5xx + EXCLUDED.s5xx",
+        )
+        .bind(site_id)
+        .bind(time(h.hour))
+        .bind(h.requests)
+        .bind(h.bytes)
+        .bind(h.s2xx)
+        .bind(h.s3xx)
+        .bind(h.s4xx)
+        .bind(h.s5xx)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Inode 0: there is no log yet, so there is no place to keep.
+    let found = delta.inode != 0;
+    sqlx::query(
+        "INSERT INTO site_analytics_offsets (site_id, source, log_inode, log_offset, read_until, collected_at) \
+         VALUES ($1, $2, $3, $4, $5, NOW()) \
+         ON CONFLICT (site_id, source) DO UPDATE SET \
+            log_inode = $3, log_offset = $4, read_until = $5, collected_at = NOW(), problem = NULL",
+    )
+    .bind(site_id)
+    .bind(source)
+    .bind(found.then_some(delta.inode))
+    .bind(found.then_some(delta.offset))
+    .bind(found.then_some(delta.read_until))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Rewrite one day's sums from its rows. Distinct visitors cannot be added to,
+/// so the day is counted again rather than incremented.
+async fn roll_up(tx: &mut sqlx::PgConnection, site_id: Uuid, source: &str, day: NaiveDate) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM site_pageviews_daily WHERE site_id = $1 AND source = $2 AND day = $3")
+        .bind(site_id)
+        .bind(source)
+        .bind(day)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO site_pageviews_daily (site_id, source, day, dimension, value, visitors, views) \
+         SELECT $1, $2, $3, d.dimension, d.value, COUNT(DISTINCT p.visitor), COUNT(*) \
+         FROM site_pageviews p, LATERAL (VALUES \
+            ('total', ''), ('path', p.path), ('referrer', p.referrer), ('country', COALESCE(p.country, '')), \
+            ('browser', p.browser), ('os', p.os), ('device', p.device)) AS d(dimension, value) \
+         WHERE p.site_id = $1 AND p.source = $2 AND d.value IS NOT NULL \
+           AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' AND p.ts < ($3::date + 1)::timestamp AT TIME ZONE 'UTC' \
+         GROUP BY d.dimension, d.value",
+    )
+    .bind(site_id)
+    .bind(source)
+    .bind(day)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+async fn prune(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // Bounded per tick; whatever is left goes on the next one.
+    for _ in 0..25 {
+        let gone = sqlx::query(
+            "DELETE FROM site_pageviews WHERE ctid = ANY(ARRAY(\
+                SELECT ctid FROM site_pageviews WHERE ts < NOW() - make_interval(days => $1) LIMIT $2))",
+        )
+        .bind(PAGEVIEW_RETENTION_DAYS)
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if (gone as i64) < PRUNE_BATCH {
+            break;
+        }
+    }
+    sqlx::query("DELETE FROM site_pageviews_daily WHERE day < (NOW() AT TIME ZONE 'UTC')::date - $1")
+        .bind(PAGEVIEW_RETENTION_DAYS)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM site_requests_hourly WHERE hour < NOW() - make_interval(months => $1)")
+        .bind(HOURLY_RETENTION_MONTHS)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

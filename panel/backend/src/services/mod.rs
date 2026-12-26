@@ -14,6 +14,7 @@ pub mod domain_claim;
 pub mod drift;
 pub mod drill_scheduler;
 pub mod traffic_accounting_scheduler;
+pub mod analytics_collector;
 pub mod email;
 pub mod image_scanner;
 pub mod wp_vuln_scanner;
