@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.4]
+
 ### Fixed — a failed certificate order showed only "orderNotReady"
 
 - When Let's Encrypt could not validate a domain, the panel answered `Order's status ("invalid") is not acceptable for finalization` and dropped the reason. It now shows what the certificate authority found, for example a timeout on port 80 or a DNS record that does not exist. This applies to HTTP-01 and DNS-01.
