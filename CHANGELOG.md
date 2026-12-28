@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security — OWASP Core Rule Set 4.25.3
+
+- New WAF installs use OWASP CRS 4.25.3 (was 4.25.2). Upstream fixed several ways to slip a request past the 4.25.2 rules, or to make them take very long to run.
+- **Updating DockPanel does not change the rules of a WAF that is already on.** Open Settings → Services → WAF and press **Update rules**.
+
 ## [2.273.3]
 
 ### Fixed — a registry that limits the pull rate failed the deploy at once

@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::safe_cmd::safe_command_unsandboxed;
 
-pub const CRS_VERSION: &str = "4.25.2";
-const CRS_SHA256: &str = "a3ecf5d5b0f8001e2eaf2006448fc8e22d6b645d7fc1c71268be5b99a7395a2d";
+pub const CRS_VERSION: &str = "4.25.3";
+const CRS_SHA256: &str = "3c46a1b3199e24346ef75a00b1079751bd2af1ed8d8f3d6177ce30be79906d81";
 
 const OWN_DIR: &str = "/etc/modsecurity/dockpanel-crs";
 /// Where earlier releases downloaded to. Still used when it really holds rules.
