@@ -278,13 +278,12 @@ async fn build_snapshot_inner(
     }
 
     // Copy /etc/dockpanel into staging. The tree is small (api.env, ssl/,
-    // a handful of small text files) — recursive cp via tar piped is
-    // simplest and preserves permissions cleanly.
+    // a handful of small text files); `cp -a` preserves permissions cleanly.
     let etc_status = Command::new("sh")
         .arg("-c")
-        .arg(format!(
-            "cp -a /etc/dockpanel/. {}",
-            shell_escape(&staging_dir.join("etc").to_string_lossy())
+        .arg(copy_config_command(
+            "/etc/dockpanel",
+            &staging_dir.join("etc").to_string_lossy(),
         ))
         .status()
         .await?;
@@ -645,6 +644,19 @@ async fn run_cmd_with_timeout(
 /// Minimal shell-escape for filesystem paths. Paths are constructed under
 /// our own roots (no user input), but quoting prevents accidental
 /// whitespace problems.
+/// Copy the config folder without its canary file. The tripwire alerts on any
+/// read (`auto_healer::CANARY_WATCH_PATHS`), so the canary is left out by name
+/// and never opened: `cp -a` of the whole folder raised an intrusion alert after
+/// every snapshot.
+fn copy_config_command(from: &str, to: &str) -> String {
+    let (from, to) = (shell_escape(from), shell_escape(to));
+    format!(
+        "find -H {from} -mindepth 1 -maxdepth 1 ! -name .dockpanel-canary \
+         -exec cp -a -t {to} {{}} + \
+         && chmod --reference={from} {to} && chown --reference={from} {to}"
+    )
+}
+
 fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -677,6 +689,41 @@ mod tests {
         assert_eq!(shell_escape("plain"), "'plain'");
         assert_eq!(shell_escape("with space"), "'with space'");
         assert_eq!(shell_escape("o'brien"), "'o'\\''brien'");
+    }
+
+    #[test]
+    fn copying_the_config_folder_never_reads_the_canary() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("dp-snap-canary-{}", Uuid::new_v4()));
+        let (from, to) = (base.join("etc"), base.join("copy"));
+        std::fs::create_dir_all(from.join("ssl")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 86_400);
+        let plant = |name: &str| {
+            let path = from.join(name);
+            std::fs::write(&path, name).unwrap();
+            let times = std::fs::FileTimes::new().set_accessed(old).set_modified(old);
+            std::fs::File::options().write(true).open(&path).unwrap().set_times(times).unwrap();
+            std::fs::metadata(&path).unwrap().atime()
+        };
+        let canary_before = plant(".dockpanel-canary");
+        let env_before = plant("api.env");
+        plant("ssl/cert.pem");
+
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(copy_config_command(&from.to_string_lossy(), &to.to_string_lossy()))
+            .status()
+            .unwrap();
+        let atime = |name: &str| std::fs::metadata(from.join(name)).unwrap().atime();
+        let (canary_after, env_after) = (atime(".dockpanel-canary"), atime("api.env"));
+        let copied = ["api.env", "ssl/cert.pem", ".dockpanel-canary"].map(|n| to.join(n).exists());
+        std::fs::remove_dir_all(&base).ok();
+
+        assert!(status.success());
+        assert_ne!(env_after, env_before, "control: a read must move atime here");
+        assert_eq!(canary_after, canary_before, "the canary was read");
+        assert_eq!(copied, [true, true, false]);
     }
 
     #[tokio::test]

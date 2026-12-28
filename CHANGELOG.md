@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a failed certificate order showed only "orderNotReady"
+
+- When Let's Encrypt could not validate a domain, the panel answered `Order's status ("invalid") is not acceptable for finalization` and dropped the reason. It now shows what the certificate authority found, for example a timeout on port 80 or a DNS record that does not exist. This applies to HTTP-01 and DNS-01.
+- The automatic certificate for a new site now tries three times instead of four (after 3 seconds, 1 minute and 5 minutes), and stops at once on a rate limit. Let's Encrypt allows five failed validations per name per hour, so this leaves two for your own retries.
+
+### Fixed — the security scan marked clean PHP libraries as critical
+
+- `assert($_type instanceof ...)`, found in PHPUnit and `sebastian/type`, was reported as code injection, because any variable starting with `$_` counted as user input. The scan now looks for the PHP superglobals (`$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_SERVER`, `$_FILES`, `$_ENV`, `$_SESSION`), in `eval`, `assert`, `system`, `passthru`, `shell_exec` and `exec`.
+
+### Fixed — a panel snapshot raised a canary alert
+
+- Taking a snapshot of the panel, or restoring one, copied `/etc/dockpanel` including its canary file, and the tripwire reported an intrusion. The canary is now left out of both, and a restore no longer overwrites it.
+- The snapshot taken while you update to this version is still made by the old one, so it can raise the alert one last time.
+
+### Fixed — a new site was reported as having no backup in 48 hours
+
+- The stale backup alert now skips sites created less than 48 hours ago.
+
 ### Security — OWASP Core Rule Set 4.25.3
 
 - New WAF installs use OWASP CRS 4.25.3 (was 4.25.2). Upstream fixed several ways to slip a request past the 4.25.2 rules, or to make them take very long to run.

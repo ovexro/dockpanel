@@ -497,9 +497,17 @@ done
 # password, so a half-applied /etc against a fully-restored database is a broken
 # panel, not a warning.
 stage="etc"
+# The canary tripwire alerts on any read, so both copies leave it out by name:
+# the live one is never opened or overwritten, even by a snapshot that holds one.
+copy_config() {
+    find -H "$1" -mindepth 1 -maxdepth 1 ! -name .dockpanel-canary \
+        -exec cp -a -t "$2" {} + \
+        && chmod --reference="$1" "$2" && chown --reference="$1" "$2"
+}
 if [ -d "$WORK/etc" ]; then
-    cp -a "$ETC_DIR" "$ETC_DIR.prerestore.$SNAP_ID" 2>/dev/null || true
-    cp -a "$WORK/etc/." "$ETC_DIR/" || fail "restoring $ETC_DIR failed"
+    mkdir -p "$ETC_DIR.prerestore.$SNAP_ID" 2>/dev/null || true
+    copy_config "$ETC_DIR" "$ETC_DIR.prerestore.$SNAP_ID" 2>/dev/null || true
+    copy_config "$WORK/etc" "$ETC_DIR" || fail "restoring $ETC_DIR failed"
     log "restored $ETC_DIR"
 fi
 

@@ -317,6 +317,7 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
 
         let stale: Vec<(String,)> = sqlx::query_as(
             "SELECT s.domain FROM sites s WHERE s.status = 'active' \
+             AND s.created_at < NOW() - INTERVAL '48 hours' \
              AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.site_id = s.id AND b.created_at > NOW() - INTERVAL '48 hours' \
                              AND (b.destination_id IS NULL OR b.uploaded))"
         ).fetch_all(db).await.unwrap_or_default();

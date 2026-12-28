@@ -72,7 +72,8 @@ det_preg_replace_scoped() {
 det_eval_posix_ere() {
   local blk="$1"
   ! hasF "$blk" '(?:GET|POST' \
-    && hasF "$blk" '(GET|POST|REQUEST|COOKIE)'
+    && hasF "$blk" '(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)' \
+    && ! hasF "$blk" '\$_",'
 }
 
 det_secrets_filtered() {
@@ -145,7 +146,7 @@ else
 fi
 
 if det_eval_posix_ere "$BLK_MAL_PAT"; then
-  ok "MALWARE_PATTERNS uses POSIX ERE (GET|POST|REQUEST|COOKIE) without non-POSIX (?:...)"
+  ok "MALWARE_PATTERNS names the superglobals in POSIX ERE, never a bare \$_ and no (?:...)"
 else
   bad "MALWARE_PATTERNS regressed to non-POSIX (?:...) group"
 fi

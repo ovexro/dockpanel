@@ -39,17 +39,20 @@ const INTEGRITY_FILES: &[&str] = &[
 ];
 
 /// Common malware patterns in PHP files (POSIX ERE for `grep -E`).
+///
+/// User input means a PHP superglobal, named in full: `$_type` or `$_timeout` is
+/// an ordinary variable, and flagging it marked clean PHPUnit files critical.
 const MALWARE_PATTERNS: &[(&str, &str)] = &[
     (r"eval\s*\(\s*base64_decode", "eval(base64_decode()) — obfuscated code execution"),
     (r"eval\s*\(\s*gzinflate", "eval(gzinflate()) — compressed payload execution"),
     (r"eval\s*\(\s*str_rot13", "eval(str_rot13()) — obfuscated code"),
-    (r"eval\s*\(\s*\$_(GET|POST|REQUEST|COOKIE)", "eval() with user input — remote code execution"),
+    (r"eval\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "eval() with user input — remote code execution"),
     (r#"preg_replace[[:space:]]*\([[:space:]]*['"](/[^'"]*/|#[^'"]*#|~[^'"]*~|![^'"]*!)[imsxuADSUXJ]*e[imsxuADSUXJ]*['"][[:space:]]*,"#, "preg_replace with /e modifier — code execution"),
-    (r"assert\s*\(\s*\$_", "assert() with user input — code injection"),
-    (r"system\s*\(\s*\$_", "system() with user input — command injection"),
-    (r"passthru\s*\(\s*\$_", "passthru() with user input — command injection"),
-    (r"shell_exec\s*\(\s*\$_", "shell_exec() with user input — command injection"),
-    (r"exec\s*\(\s*\$_", "exec() with user input — command injection"),
+    (r"assert\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "assert() with user input — code injection"),
+    (r"system\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "system() with user input — command injection"),
+    (r"passthru\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "passthru() with user input — command injection"),
+    (r"shell_exec\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "shell_exec() with user input — command injection"),
+    (r"exec\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES|ENV|SESSION)([^A-Za-z0-9_]|$)", "exec() with user input — command injection"),
 ];
 
 /// Narrow directory exclusions for [`scan_malware`]: VCS metadata only.
@@ -1220,6 +1223,45 @@ mod secret_scan_tests {
             parse_grep_match("/var/www/od:d.php:12:secret"),
             Some(("/var/www/od:d.php".to_string(), 12))
         );
+    }
+
+    /// `$_name` is an ordinary PHP variable name (PHPUnit, sebastian/type); only
+    /// the superglobals carry what a visitor sent.
+    #[tokio::test]
+    async fn malware_scan_tells_superglobals_from_underscore_variables() {
+        let site = format!("/tmp/dockpanel-maltest-{}", uuid::Uuid::new_v4());
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(
+            format!("{site}/clean.php"),
+            "<?php\n\
+             assert($_type instanceof ReflectionNamedType);\n\
+             assert($_timeout > 0);\n\
+             curl_exec($_curl);\n\
+             system($_command);\n\
+             eval($_POSTFIX_template);\n",
+        )
+        .unwrap();
+        let hostile = [
+            ("assert.php", "<?php assert($_GET['x']);"),
+            ("exec.php", "<?php exec($_REQUEST['c']);"),
+            ("eval.php", "<?php eval($_SERVER['HTTP_X']);"),
+            ("bare.php", "<?php passthru($_COOKIE);"),
+            ("session.php", "<?php shell_exec($_SESSION['c']);"),
+        ];
+        for (name, body) in hostile {
+            std::fs::write(format!("{site}/{name}"), body).unwrap();
+        }
+
+        let findings = scan_malware_in(&[site.as_str()]).await;
+        std::fs::remove_dir_all(&site).ok();
+
+        let flagged = |name: &str| {
+            findings.iter().any(|f| f.file_path.as_deref().is_some_and(|p| p.ends_with(name)))
+        };
+        assert!(!flagged("clean.php"), "an underscore variable is not user input");
+        for (name, _) in hostile {
+            assert!(flagged(name), "{name} must be flagged");
+        }
     }
 
     #[tokio::test]

@@ -801,7 +801,7 @@ pub async fn create(
             let mut ssl_tx = Some(ssl_tx);
             tokio::spawn(async move {
                 // Empty means the contact could not be resolved above; the reason
-                // has already been emitted as a step, so don't burn four retries
+                // has already been emitted as a step, so don't burn retries
                 // against an order the CA is certain to refuse.
                 if ssl_email.is_empty() {
                     if let Some(tx) = ssl_tx.take() {
@@ -809,8 +809,10 @@ pub async fn create(
                     }
                     return;
                 }
-                // Retry SSL with backoff: 3s, 30s, 2m, 5m
-                let delays = [3u64, 30, 120, 300];
+                // Retry SSL with backoff: 3s, 1m, 5m. Let's Encrypt allows five
+                // failed validations per name per hour, so this leaves two for
+                // the operator's own retries once they have fixed the cause.
+                let delays = [3u64, 60, 300];
                 for (i, delay) in delays.iter().enumerate() {
                     tokio::time::sleep(Duration::from_secs(*delay)).await;
                     // Early-exit if SSL was already enabled (e.g. manual provision or
@@ -928,7 +930,9 @@ pub async fn create(
                             return; // Success, stop retrying
                         }
                         Err(e) => {
-                            if i == delays.len() - 1 {
+                            // Asking again while rate limited cannot succeed.
+                            let rate_limited = e.to_string().contains("acme:error:rateLimited");
+                            if i == delays.len() - 1 || rate_limited {
                                 // Last attempt failed. Say WHY — this used to read
                                 // "Skipped", which described neither the four
                                 // attempts that had just happened nor their cause.
@@ -942,6 +946,7 @@ pub async fn create(
                                 if let Some(tx) = ssl_tx.take() {
                                     let _ = tx.send(false);
                                 }
+                                break;
                             } else {
                                 tracing::info!("Auto-SSL attempt {} for {ssl_domain} failed, retrying in {}s", i + 1, delays[i + 1]);
                             }

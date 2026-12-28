@@ -1,6 +1,6 @@
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
-    Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus,
+    Identifier, LetsEncrypt, NewAccount, NewOrder, Order, OrderStatus,
 };
 use rustls::pki_types::CertificateDer;
 use std::path::Path;
@@ -442,6 +442,40 @@ pub const DNS_PROVIDER_DECLINED: &str = "[dns] ";
 /// outcome this guard exists to improve on.
 pub const FOREIGN_CERT_REFUSED: &str = "[foreign] ";
 
+/// Wait for the CA to judge the challenges, and say what it found.
+///
+/// Let's Encrypt answers a failed validation with an order that is `invalid` and
+/// carries no error, so `poll_ready` returns `Ok(Invalid)`. Finalizing that order
+/// gets only `orderNotReady`. The reason is on the authorization's challenge.
+async fn await_validation(order: &mut Order, timeout: std::time::Duration) -> Result<(), String> {
+    let outcome = order
+        .poll_ready(&instant_acme::RetryPolicy::new().timeout(timeout))
+        .await;
+    if matches!(outcome, Ok(OrderStatus::Ready)) {
+        return Ok(());
+    }
+
+    // The poll replaced the order state, so the authorizations are fetched anew.
+    let mut reasons = Vec::new();
+    let mut authorizations = order.authorizations();
+    while let Some(Ok(authz)) = authorizations.next().await {
+        reasons.extend(
+            authz
+                .challenges
+                .iter()
+                .filter_map(|c| c.error.as_ref())
+                .map(ToString::to_string),
+        );
+    }
+    if !reasons.is_empty() {
+        return Err(reasons.join("; "));
+    }
+    Err(match outcome {
+        Ok(status) => format!("the order is {status:?} and the CA gave no reason"),
+        Err(e) => e.to_string(),
+    })
+}
+
 /// Minimum remaining validity (in days) for an already-installed certificate
 /// to satisfy a non-renewal, non-forced [`provision_cert`] call without
 /// placing a duplicate ACME order.
@@ -675,8 +709,7 @@ pub async fn provision_cert(
     use instant_acme::RetryPolicy;
     let timeout = std::time::Duration::from_secs(60);
 
-    order
-        .poll_ready(&RetryPolicy::new().timeout(timeout))
+    await_validation(&mut order, timeout)
         .await
         .map_err(|e| format!("{CA_DECLINED}The CA did not validate the challenge: {e}"))?;
 
@@ -901,7 +934,7 @@ pub async fn provision_cert_dns01(
     // Poll until order is ready (120s timeout for DNS propagation)
     use instant_acme::RetryPolicy;
     let timeout = std::time::Duration::from_secs(120);
-    let poll_result = order.poll_ready(&RetryPolicy::new().timeout(timeout)).await;
+    let poll_result = await_validation(&mut order, timeout).await;
 
     // Always clean up TXT records
     cleanup_cf_records(&client, cf_api, cf_zone_id, &headers, &created_records).await;
@@ -2092,5 +2125,96 @@ mod foreign_issuer_tests {
             })),
             "forced replace must never reuse the existing cert"
         );
+    }
+}
+
+#[cfg(test)]
+mod validation_reason_tests {
+    use super::*;
+    use instant_acme::{BodyWrapper, BytesResponse, HttpClient};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// A CA that behaves as Let's Encrypt does on a failed validation: the order
+    /// is `invalid` with no `error`, and the reason sits on the challenge.
+    struct RejectingCa {
+        challenge_error: &'static str,
+    }
+
+    impl HttpClient for RejectingCa {
+        fn request(
+            &self,
+            req: axum::http::Request<BodyWrapper<axum::body::Bytes>>,
+        ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+            let order = |status: &str| {
+                format!(
+                    r#"{{"status":"{status}","authorizations":["https://ca.test/authz"],"finalize":"https://ca.test/finalize"}}"#
+                )
+            };
+            let (status, body) = match req.uri().path() {
+                "/directory" => (
+                    200,
+                    r#"{"newNonce":"https://ca.test/nonce","newAccount":"https://ca.test/account","newOrder":"https://ca.test/new-order"}"#.to_string(),
+                ),
+                "/account" => (201, "{}".to_string()),
+                "/new-order" => (201, order("pending")),
+                "/order" => (200, order("invalid")),
+                "/authz" => (
+                    200,
+                    format!(
+                        r#"{{"identifier":{{"type":"dns","value":"a.test"}},"status":"invalid","challenges":[{{"type":"http-01","url":"https://ca.test/chall","token":"t","status":"invalid"{}}}]}}"#,
+                        self.challenge_error
+                    ),
+                ),
+                _ => (200, String::new()),
+            };
+            let location = match req.uri().path() {
+                "/new-order" => "https://ca.test/order",
+                _ => "https://ca.test/account/1",
+            };
+            let (parts, ()) = axum::http::Response::builder()
+                .status(status)
+                .header("Replay-Nonce", "n")
+                .header("Location", location)
+                .body(())
+                .unwrap()
+                .into_parts();
+            Box::pin(async move {
+                Ok(BytesResponse { parts, body: Box::new(axum::body::Bytes::from(body)) })
+            })
+        }
+    }
+
+    async fn verdict(challenge_error: &'static str) -> String {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (account, _) = Account::builder_with_http(Box::new(RejectingCa { challenge_error }))
+            .create(
+                &NewAccount { contact: &[], terms_of_service_agreed: true, only_return_existing: false },
+                "https://ca.test/directory".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let identifiers = [Identifier::Dns("a.test".to_string())];
+        let mut order = account.new_order(&NewOrder::new(&identifiers)).await.unwrap();
+        await_validation(&mut order, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_challenge_is_reported_with_the_cas_reason() {
+        let reason = verdict(
+            r#","error":{"type":"urn:ietf:params:acme:error:connection","detail":"Timeout during connect (likely firewall problem)"}"#,
+        )
+        .await;
+        assert!(reason.contains("Timeout during connect"), "{reason}");
+        assert!(reason.contains("acme:error:connection"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_order_is_never_treated_as_ready() {
+        let reason = verdict("").await;
+        assert!(reason.contains("Invalid"), "{reason}");
     }
 }
