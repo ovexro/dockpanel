@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — server metrics without samples answered 500
+
+- `GET /api/servers/{id}/metrics` answered "Internal error" when no samples matched, for example for a server that has not checked in yet. It now answers with an empty `points` list and a summary whose average, minimum and maximum are `null`.
+- The MCP tool `get_server_metrics` told clients to ask for "memory" and "disk", which are not stored. Its description now names the real types, `cpu`, `memory_mb` and `disk_pct`, and says that `cpu` is the default.
+
 ## [2.273.4]
 
 ### Fixed — a failed certificate order showed only "orderNotReady"

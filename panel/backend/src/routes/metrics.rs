@@ -58,8 +58,9 @@ pub async fn server_metrics(
     .await
     .map_err(|e| internal_error("server metrics", e))?;
 
-    // Also compute summary stats
-    let stats: Option<(f64, f64, f64)> = sqlx::query_as(
+    // Also compute summary stats. An aggregate always returns one row, and its
+    // columns are NULL when no samples match, so each one has to be nullable.
+    let (avg, min, max): (Option<f64>, Option<f64>, Option<f64>) = sqlx::query_as(
         "SELECT AVG(value), MIN(value), MAX(value) FROM metrics \
          WHERE server_id = $1 AND metric_type = $2 \
          AND recorded_at > NOW() - ($3 || ' hours')::interval",
@@ -67,20 +68,20 @@ pub async fn server_metrics(
     .bind(server_id)
     .bind(metric_type)
     .bind(hours.to_string())
-    .fetch_optional(&state.db)
+    .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("server metrics", e))?;
 
-    let (avg, min, max) = stats.unwrap_or((0.0, 0.0, 0.0));
+    let round = |v: Option<f64>| v.map(|v| (v * 10.0).round() / 10.0);
 
     Ok(Json(serde_json::json!({
         "metric_type": metric_type,
         "hours": hours,
         "points": points,
         "summary": {
-            "avg": (avg * 10.0).round() / 10.0,
-            "min": (min * 10.0).round() / 10.0,
-            "max": (max * 10.0).round() / 10.0,
+            "avg": round(avg),
+            "min": round(min),
+            "max": round(max),
             "count": points.len(),
         },
     })))
