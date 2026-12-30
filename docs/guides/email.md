@@ -172,6 +172,7 @@ To check by hand, substituting your own domain (and noting that DockPanel's DKIM
 - **DMARC**: `dig TXT _dmarc.example.com +short`
 
 Use [mail-tester.com](https://www.mail-tester.com) to check your overall email deliverability score.
+You can also inspect your live `_dmarc` TXT record, alignment tags, and `rua` address (or test a draft policy before publishing) with [QuorumProof DMARC Checker](https://quorumproof.com/tools/dmarc-checker/).
 
 ## SMTP Relay
 
