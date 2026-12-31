@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-ten suites, **5517 assertions**, all green at the current commit:
+survivable. Two-hundred-ten suites, **5518 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -481,7 +481,7 @@ survivable. Two-hundred-ten suites, **5517 assertions**, all green at the curren
 | `install-integrity-pin-e2e.sh` | 58 |
 | `apt-lock-wait-pin-e2e.sh` | 11 |
 | `ufw-enable-ssh-pin-e2e.sh` | 11 |
-| `ship-gate-pin-e2e.sh` | 19 |
+| `ship-gate-pin-e2e.sh` | 20 |
 | `app-template-images-pin-e2e.sh` | 26 |
 | `app-volume-ownership-pin-e2e.sh` | 39 |
 | `theme-contrast-pin-e2e.sh` | 27 |
@@ -685,7 +685,7 @@ repository runs in no job and is not exempt by name with its reason.
 
 - Static musl binaries for amd64 and arm64 — zero glibc dependency, so a distro's
   libc version cannot break the loader.
-- SPDX SBOMs for all three crates, `checksums.txt`, and **keyless Sigstore
+- SPDX SBOMs for all four crates, `checksums.txt`, and **keyless Sigstore
   signatures** (`.sig` + `.pem` per asset).
 - **Post-publish smoke tests that download the published binaries and run
   them** on Debian 11, 12 and 13, Ubuntu 20.04, 22.04 and 24.04, Rocky 9,

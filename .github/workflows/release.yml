@@ -94,22 +94,29 @@ jobs:
   # carrying a reverted SFTP transport while its CI run, started five seconds
   # earlier on a different trigger, raced alongside with no authority to stop it.
   #
-  # `build` needs it, so a red pin skips build → release → smoke-test and
-  # nothing publishes. The pins were always the instrument; this is what makes
-  # them the gate.
+  # `release` needs it, so a red pin skips release → smoke-test and nothing
+  # publishes. The pins were always the instrument; this is what makes them the
+  # gate. It runs beside the builds, not before them: only publishing has to wait.
   regression-pins:
     name: Every Regression Pin
     uses: ./.github/workflows/regression-pins.yml
 
+  # One job per binary and architecture. No cargo cache: a tag cannot read the
+  # cache another tag saved, so it never hit, and eight saves would only push the
+  # branch caches CI does use out of the repository's quota.
   build:
-    needs: [changelog, regression-pins]
+    name: Build (${{ matrix.crate.asset }}, ${{ matrix.platform.arch }})
+    needs: [changelog]
     strategy:
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            arch: amd64
-          - target: aarch64-unknown-linux-musl
-            arch: arm64
+        crate:
+          - { dir: agent, bin: dockpanel-agent, asset: dockpanel-agent }
+          - { dir: backend, bin: dockpanel-api, asset: dockpanel-api }
+          - { dir: cli, bin: dockpanel, asset: dockpanel-cli }
+          - { dir: mcp, bin: dockpanel-mcp, asset: dockpanel-mcp }
+        platform:
+          - { target: x86_64-unknown-linux-musl, arch: amd64 }
+          - { target: aarch64-unknown-linux-musl, arch: arm64 }
 
     runs-on: ubuntu-latest
 
@@ -119,7 +126,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform.target }}
 
       # Static musl binaries (zero glibc dependency) so the agent/API/CLI run on
       # the whole support matrix regardless of distro libc version — Debian 11/12,
@@ -137,62 +144,29 @@ jobs:
         with:
           tool: cargo-zigbuild
 
-      - name: Cache Rust dependencies
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            panel/agent/target/
-            panel/backend/target/
-            panel/cli/target/
-            panel/mcp/target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+      - name: Build (static musl)
+        run: cargo zigbuild --release --target ${{ matrix.platform.target }} --manifest-path panel/${{ matrix.crate.dir }}/Cargo.toml
 
-      - name: Build agent (static musl)
-        run: cargo zigbuild --release --target ${{ matrix.target }} --manifest-path panel/agent/Cargo.toml
-
-      - name: Build API (static musl)
-        run: cargo zigbuild --release --target ${{ matrix.target }} --manifest-path panel/backend/Cargo.toml
-
-      - name: Build CLI (static musl)
-        run: cargo zigbuild --release --target ${{ matrix.target }} --manifest-path panel/cli/Cargo.toml
-
-      - name: Build MCP server (static musl)
-        run: cargo zigbuild --release --target ${{ matrix.target }} --manifest-path panel/mcp/Cargo.toml
-
-      - name: Package binaries
+      - name: Package binary
         run: |
           mkdir -p release
-          cp panel/agent/target/${{ matrix.target }}/release/dockpanel-agent release/dockpanel-agent-linux-${{ matrix.arch }}
-          cp panel/backend/target/${{ matrix.target }}/release/dockpanel-api release/dockpanel-api-linux-${{ matrix.arch }}
-          cp panel/cli/target/${{ matrix.target }}/release/dockpanel release/dockpanel-cli-linux-${{ matrix.arch }}
-          cp panel/mcp/target/${{ matrix.target }}/release/dockpanel-mcp release/dockpanel-mcp-linux-${{ matrix.arch }}
-          chmod +x release/*
+          out=release/${{ matrix.crate.asset }}-linux-${{ matrix.platform.arch }}
+          cp panel/${{ matrix.crate.dir }}/target/${{ matrix.platform.target }}/release/${{ matrix.crate.bin }} "$out"
+          chmod +x "$out"
 
-          # Report binary sizes + confirm static linkage
-          echo "Binary sizes (${{ matrix.arch }}):"
-          ls -lh release/
-          echo "Linkage check:"
-          file release/dockpanel-agent-linux-${{ matrix.arch }}
+          # Report binary size + confirm static linkage
+          ls -lh "$out"
+          file "$out"
 
       # Our own script, not a third-party tool: this job's output gets signed.
-      - name: Generate SBOMs (SPDX JSON)
-        if: matrix.arch == 'amd64'
-        run: |
-          python3 scripts/sbom.py panel/agent dockpanel-agent > release/dockpanel-agent.spdx.json
-          python3 scripts/sbom.py panel/backend dockpanel-api > release/dockpanel-api.spdx.json
-          python3 scripts/sbom.py panel/cli dockpanel-cli > release/dockpanel-cli.spdx.json
-          python3 scripts/sbom.py panel/mcp dockpanel-mcp > release/dockpanel-mcp.spdx.json
+      - name: Generate SBOM (SPDX JSON)
+        if: matrix.platform.arch == 'amd64'
+        run: python3 scripts/sbom.py panel/${{ matrix.crate.dir }} ${{ matrix.crate.asset }} > release/${{ matrix.crate.asset }}.spdx.json
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: binaries-${{ matrix.arch }}
+          name: binaries-${{ matrix.crate.asset }}-${{ matrix.platform.arch }}
           path: release/
 
   frontend:
@@ -223,7 +197,7 @@ jobs:
           path: dockpanel-frontend.tar.gz
 
   release:
-    needs: [changelog, build, frontend]
+    needs: [changelog, regression-pins, build, frontend]
     runs-on: ubuntu-latest
 
     steps:
@@ -236,15 +210,28 @@ jobs:
 
       - name: Prepare release assets
         run: |
+          set -euo pipefail
           mkdir -p release
-          cp artifacts/binaries-amd64/* release/
-          cp artifacts/binaries-arm64/* release/
+          cp artifacts/binaries-*/* release/
           cp artifacts/frontend/dockpanel-frontend.tar.gz release/
 
           # The notes come down with the other artifacts but are the release
           # BODY, not an asset — keep them out of release/ so they are not
           # published, checksummed or signed as a downloadable file.
           test -s artifacts/release-notes/release-notes.md
+
+          # Every file a release carries, by name. Each binary comes from its own
+          # matrix job, so an entry lost from the matrix would otherwise publish
+          # a release that is short of a file and looks complete.
+          expected="dockpanel-frontend.tar.gz"
+          for name in dockpanel-agent dockpanel-api dockpanel-cli dockpanel-mcp; do
+            expected="$expected $name-linux-amd64 $name-linux-arm64 $name.spdx.json"
+          done
+          missing=0
+          for f in $expected; do
+            [ -s "release/$f" ] || { echo "::error::release asset missing or empty: $f"; missing=1; }
+          done
+          [ "$missing" -eq 0 ] || exit 1
 
           # Create checksums (over binaries + SBOMs, before signatures)
           cd release
