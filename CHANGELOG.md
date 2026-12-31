@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.274.1] - 2026-12-31
+
 ### Fixed — a site that already has SSL can switch to a wildcard certificate (#191)
 
 The "Wildcard certificate" button was shown only while a site had no SSL, and the API answered `SSL is already enabled`. Since new sites get a certificate on their own, there was in practice no way to reach it. The site page now offers "Switch to a wildcard certificate" (Cloudflare DNS-01).
