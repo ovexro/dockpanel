@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.274.2] - 2026-12-31
+
 ### Fixed — editing a stack deleted the data in its images' own volumes
 
 Many images declare a `VOLUME` for their data (`postgres`, for one). If your compose file did not mount something at that path, Docker kept the data in an unnamed volume, and editing the stack **deleted that volume** and started the service on an empty one. This also happened on an edit that only changed an environment variable, and when a failed edit restored the previous definition.
