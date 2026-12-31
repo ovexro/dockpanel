@@ -99,9 +99,10 @@ fn dns01_failure_or(
         return err(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!(
-                "The DNS-01 challenge for {subject} could not be completed: {reason}. If \
-                 Cloudflare rejected the change, check that the credentials for the {zone} \
-                 zone may edit its DNS records — a scoped token needs the DNS:Edit permission."
+                "The DNS-01 challenge for {subject} could not be completed: {reason}. If Cloudflare \
+                 rejected the change, check that the API token for the {zone} zone may edit its DNS \
+                 records — a scoped token needs the DNS:Edit permission. For PowerDNS zones, verify \
+                 the configured PowerDNS API URL and key."
             ),
         );
     }
@@ -495,12 +496,14 @@ pub async fn provision_dns01(
     // not issue — see `ProvisionQuery::force` on the HTTP-01 sibling above.
     let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    // Find the matching Cloudflare DNS zone for this domain.
+    // Find the matching DNS zone (Cloudflare or PowerDNS) for this domain.
     // Uses longest-suffix match to handle multi-part TLDs (e.g., example.co.uk).
     let zones: Vec<crate::routes::dns::DnsZone> = sqlx::query_as(
-        "SELECT * FROM dns_zones WHERE user_id = $1 AND provider = 'cloudflare'",
+        "SELECT * FROM dns_zones WHERE (user_id = $1 OR ($2 = 'admin' AND user_id = $3)) AND provider IN ('cloudflare', 'powerdns')",
     )
     .bind(claims.sub)
+    .bind(&claims.role)
+    .bind(site.user_id)
     .fetch_all(&state.db)
     .await
     .map_err(|e| internal_error("dns01 zone lookup", e))?;
@@ -512,20 +515,10 @@ pub async fn provision_dns01(
         .max_by_key(|z| z.domain.len())
         .ok_or_else(|| err(
             StatusCode::PRECONDITION_FAILED,
-            "No Cloudflare DNS zone found for this domain. Add it in DNS management first.",
+            "No Cloudflare or PowerDNS zone found for this domain. Add it in DNS management first.",
         ))?;
 
-    let cf_zone_id = zone.cf_zone_id.as_deref()
-        .ok_or_else(|| err(StatusCode::PRECONDITION_FAILED, "Zone has no Cloudflare zone ID"))?;
-    let cf_api_token_enc = zone.cf_api_token.as_deref()
-        .ok_or_else(|| err(StatusCode::PRECONDITION_FAILED, "Zone has no Cloudflare API token"))?;
-    // Decrypt the at-rest token before handing it to the agent for the DNS-01 challenge —
-    // this consumer serialises the token into the agent request body, not via cf_headers.
-    let cf_api_token = crate::services::secrets_crypto::decrypt_credential_or_legacy(
-        cf_api_token_enc, &state.config.jwt_secret,
-    );
-
-    // Get admin email for ACME
+    // Get contact email for ACME
     let (email,): (String,) = sqlx::query_as("SELECT email FROM users WHERE id = $1")
         .bind(claims.sub)
         .fetch_one(&state.db)
@@ -545,13 +538,15 @@ pub async fn provision_dns01(
         .map(String::from);
     let profile = resolve_profile(&state.db, profile_override.as_deref()).await;
 
-    let mut agent_body = serde_json::json!({
-        "email": email,
-        "cf_zone_id": cf_zone_id,
-        "cf_api_token": cf_api_token,
-        "cf_api_email": zone.cf_api_email,
-        "wildcard": wildcard,
-    });
+    let mut agent_body = build_dns01_agent_body(
+        &state.db,
+        &state.config.jwt_secret,
+        &zone,
+        &email,
+        wildcard,
+    )
+    .await
+    .map_err(|e| err(StatusCode::PRECONDITION_FAILED, &e))?;
     if let Some(ref p) = profile {
         agent_body["profile"] = serde_json::json!(p);
     }
@@ -785,6 +780,80 @@ pub(crate) const DNS01_ORDER_TIMEOUT_SECS: u64 = 300;
 /// unattended loop has no actor to scope a zone lookup to, and resolving one by
 /// bare domain would hand one account's Cloudflare token to a renewal running
 /// for another account's site.
+/// Build the provider-specific DNS-01 agent payload for either a Cloudflare or
+/// PowerDNS zone. Shared by interactive issuance and unattended renewals.
+async fn build_dns01_agent_body(
+    pool: &sqlx::PgPool,
+    jwt_secret: &str,
+    zone: &crate::routes::dns::DnsZone,
+    email: &str,
+    wildcard: bool,
+) -> Result<serde_json::Value, String> {
+    match zone.provider.as_str() {
+        "cloudflare" => {
+            let cf_zone_id = zone
+                .cf_zone_id
+                .as_deref()
+                .ok_or_else(|| format!("the {} zone has no Cloudflare zone ID", zone.domain))?;
+            let cf_api_token_enc = zone
+                .cf_api_token
+                .as_deref()
+                .ok_or_else(|| format!("the {} zone has no Cloudflare API token", zone.domain))?;
+            let cf_api_token = crate::services::secrets_crypto::decrypt_credential_or_legacy(
+                cf_api_token_enc,
+                jwt_secret,
+            );
+            Ok(serde_json::json!({
+                "provider": "cloudflare",
+                "email": email,
+                "cf_zone_id": cf_zone_id,
+                "cf_api_token": cf_api_token,
+                "cf_api_email": zone.cf_api_email,
+                "wildcard": wildcard,
+            }))
+        }
+        "powerdns" => {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT key, value FROM settings WHERE key IN ('pdns_api_url', 'pdns_api_key')",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("PowerDNS settings lookup failed: {e}"))?;
+            let mut pdns_url = String::new();
+            let mut pdns_key_enc = String::new();
+            for (k, v) in rows {
+                match k.as_str() {
+                    "pdns_api_url" => pdns_url = v,
+                    "pdns_api_key" => pdns_key_enc = v,
+                    _ => {}
+                }
+            }
+            if pdns_url.is_empty() || pdns_key_enc.is_empty() {
+                return Err(
+                    "PowerDNS is not configured. Set PowerDNS API URL and API Key in Settings first."
+                        .to_string(),
+                );
+            }
+            let pdns_key = crate::services::secrets_crypto::decrypt_credential_or_legacy(
+                &pdns_key_enc,
+                jwt_secret,
+            );
+            Ok(serde_json::json!({
+                "provider": "powerdns",
+                "email": email,
+                "pdns_api_url": pdns_url,
+                "pdns_api_key": pdns_key,
+                "pdns_zone": zone.domain,
+                "wildcard": wildcard,
+            }))
+        }
+        other => Err(format!(
+            "DNS-01 SSL is supported for Cloudflare and PowerDNS zones (zone {} uses '{}')",
+            zone.domain, other
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn renew_over_dns01(
     pool: &sqlx::PgPool,
@@ -802,18 +871,7 @@ pub(crate) async fn renew_over_dns01(
             .fetch_optional(pool)
             .await
             .map_err(|e| format!("DNS zone lookup failed: {e}"))?
-            .ok_or_else(|| "the Cloudflare zone this certificate was issued against no longer exists".to_string())?;
-
-    let cf_zone_id = zone
-        .cf_zone_id
-        .as_deref()
-        .ok_or_else(|| format!("the {} zone has no Cloudflare zone ID", zone.domain))?;
-    let cf_api_token_enc = zone
-        .cf_api_token
-        .as_deref()
-        .ok_or_else(|| format!("the {} zone has no Cloudflare API token", zone.domain))?;
-    let cf_api_token =
-        crate::services::secrets_crypto::decrypt_credential_or_legacy(cf_api_token_enc, jwt_secret);
+            .ok_or_else(|| "the DNS zone this certificate was issued against no longer exists".to_string())?;
 
     // The ACME contact belongs to the site's OWNER, not to whoever triggered
     // this — the unattended doors have no one to attribute it to, and the
@@ -827,13 +885,7 @@ pub(crate) async fn renew_over_dns01(
         .ok_or_else(|| "the site's owner account has no email address on file".to_string())?;
     let email = resolve_acme_contact(pool, &owner_email).await?;
 
-    let mut agent_body = serde_json::json!({
-        "email": email,
-        "cf_zone_id": cf_zone_id,
-        "cf_api_token": cf_api_token,
-        "cf_api_email": zone.cf_api_email,
-        "wildcard": wildcard,
-    });
+    let mut agent_body = build_dns01_agent_body(pool, jwt_secret, &zone, &email, wildcard).await?;
     if let Some(p) = profile {
         agent_body["profile"] = serde_json::json!(p);
     }
@@ -961,8 +1013,8 @@ pub(crate) async fn record_renewal_provenance(
                 "The certificate covered {losing} and could not be re-ordered over DNS-01 \
                  before it expired, so a single-name HTTP-01 certificate for {domain} was \
                  issued instead. Any other name that certificate covered is no longer \
-                 covered. Restore it from the site's SSL tab once a Cloudflare zone with an \
-                 API token is available."
+                 covered. Restore it from the site's SSL tab once a Cloudflare or PowerDNS zone \
+                 with working API credentials is available."
             )),
         )
         .await;
