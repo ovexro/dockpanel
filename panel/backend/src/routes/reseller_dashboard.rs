@@ -172,7 +172,7 @@ pub async fn create_user(
 
     // Check email uniqueness
     let existing: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM users WHERE email = $1")
+        sqlx::query_as(crate::helpers::USER_ID_BY_EMAIL)
             .bind(&body.email)
             .fetch_optional(&state.db)
             .await

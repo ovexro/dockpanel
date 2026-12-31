@@ -356,7 +356,7 @@ pub async fn callback(
 
     // Find or create user
     let user: Option<crate::models::User> = sqlx::query_as(
-        "SELECT * FROM users WHERE email = $1"
+        crate::helpers::USER_BY_EMAIL
     )
     .bind(&email)
     .fetch_optional(&state.db)

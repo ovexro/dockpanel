@@ -93,6 +93,39 @@ fn dropped_to(user: &str, group: &str, command: &str) -> String {
     )
 }
 
+/// cron ends a command at the first `%` no backslash escapes, and feeds it the
+/// rest as input, so `date +%F` never ran as typed (GH #263). Idempotent.
+pub fn escape_percent(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut escaped = false;
+    for c in command.chars() {
+        if c == '%' && !escaped {
+            out.push('\\');
+        }
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+    out
+}
+
+/// Escape `%` on the DockPanel lines of a crontab written before that was done.
+/// Lines without `marker` are the operator's own and stay. `None` = unchanged.
+pub fn escape_percent_in_owned_lines(crontab: &str, marker: &str) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<String> = crontab
+        .lines()
+        .map(|line| match line.split_once(marker) {
+            Some((head, tail)) if !line.trim_start().starts_with('#') => {
+                let fixed = escape_percent(head);
+                changed |= fixed != head;
+                format!("{fixed}{marker}{tail}")
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    changed.then(|| lines.join("\n"))
+}
+
 /// Replace root's crontab with `content`.
 pub async fn write_crontab(content: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;

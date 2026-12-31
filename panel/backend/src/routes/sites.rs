@@ -4168,9 +4168,11 @@ async fn undo_account_step(
         }
     }
     let others: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(site.id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
@@ -4207,9 +4209,11 @@ pub(crate) async fn remove_site_account(
         return;
     };
     let others: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(site.id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
@@ -4509,9 +4513,11 @@ pub async fn disable_sftp(
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
     let last_sftp_site: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in

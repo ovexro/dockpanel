@@ -185,7 +185,7 @@ async fn sync_crons(
         lines.push(format!(
             "{} {} {}{} {}",
             cron.schedule,
-            command,
+            crontab::escape_percent(&command),
             CRONTAB_MARKER,
             cron.id,
             label
@@ -252,7 +252,7 @@ async fn run_cron(
 
     // Truncate output to 10KB
     let truncated = if combined.len() > 10240 {
-        format!("{}...(truncated)", &combined[..10240])
+        format!("{}...(truncated)", crate::services::clip(&combined, 10240))
     } else {
         combined
     };
@@ -262,6 +262,21 @@ async fn run_cron(
         output: Some(truncated),
         exit_code: output.status.code(),
     }))
+}
+
+/// At agent start: jobs saved by an older agent run as typed without the
+/// operator having to save each one again.
+pub async fn heal_percent_in_crontab() {
+    let _crontab = crate::services::crontab::CRONTAB_LOCK.lock().await;
+    let Ok(existing) = read_crontab().await else {
+        return;
+    };
+    if let Some(fixed) = crontab::escape_percent_in_owned_lines(&existing, CRONTAB_MARKER) {
+        match write_crontab(&fixed).await {
+            Ok(()) => tracing::info!("Escaped '%' in DockPanel cron lines"),
+            Err(e) => tracing::warn!("Could not rewrite the crontab: {e}"),
+        }
+    }
 }
 
 /// GET /crons/list — Read dockpanel crons from system crontab.
@@ -429,5 +444,22 @@ mod check_tests {
         assert!(job_problem("curl https://example.com/ping", "* * * * *").is_some());
         assert!(job_problem("", "* * * * *").is_some());
         assert!(job_problem("true", "not a schedule").is_some());
+    }
+}
+
+#[cfg(test)]
+mod percent_tests {
+    use super::CRONTAB_MARKER;
+    use crate::services::crontab::{escape_percent, escape_percent_in_owned_lines};
+
+    #[test]
+    fn a_percent_reaches_the_shell_not_cron() {
+        assert_eq!(escape_percent("date +%F"), r"date +\%F");
+        assert_eq!(escape_percent(r"date +\%F"), r"date +\%F", "already escaped");
+        assert_eq!(escape_percent(r"a \\%"), r"a \\\%", "an escaped backslash escapes nothing");
+        let tab = "0 1 * * * date +%F # dockpanel:a 50% job\n0 2 * * * date +%F";
+        let fixed = escape_percent_in_owned_lines(tab, CRONTAB_MARKER).unwrap();
+        assert_eq!(fixed, "0 1 * * * date +\\%F # dockpanel:a 50% job\n0 2 * * * date +%F");
+        assert!(escape_percent_in_owned_lines(&fixed, CRONTAB_MARKER).is_none());
     }
 }

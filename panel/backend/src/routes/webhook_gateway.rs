@@ -871,7 +871,7 @@ async fn forward_to_route(db: &sqlx::PgPool, route: &WebhookRoute, body: &str, d
                 last_duration = start.elapsed().as_millis() as i32;
                 last_response = resp.text().await.unwrap_or_default();
                 if last_response.len() > 2000 {
-                    last_response.truncate(2000);
+                    last_response = crate::helpers::clip(&last_response, 2000).to_string();
                 }
 
                 if last_status >= 200 && last_status < 300 {
@@ -883,7 +883,7 @@ async fn forward_to_route(db: &sqlx::PgPool, route: &WebhookRoute, body: &str, d
                 last_duration = start.elapsed().as_millis() as i32;
                 last_response = e.to_string();
                 if last_response.len() > 2000 {
-                    last_response.truncate(2000);
+                    last_response = crate::helpers::clip(&last_response, 2000).to_string();
                 }
             }
         }

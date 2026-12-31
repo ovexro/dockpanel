@@ -77,7 +77,7 @@ pub async fn get(path: &str, token: &str) -> Result<serde_json::Value, String> {
         return Ok(serde_json::json!({}));
     }
     serde_json::from_str(&text).map_err(|e| {
-        let preview = &text[..text.len().min(200)];
+        let preview = &text[..text.floor_char_boundary(200)];
         format!("Invalid JSON from panel API: {e}\nBody: {preview}")
     })
 }

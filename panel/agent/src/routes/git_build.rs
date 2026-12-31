@@ -715,7 +715,7 @@ async fn run_hook(Json(body): Json<HookRequest>) -> Result<Json<serde_json::Valu
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
     // Truncate to 50KB
-    let truncated = if combined.len() > 50_000 { format!("{}...\n[truncated]", &combined[..50_000]) } else { combined };
+    let truncated = if combined.len() > 50_000 { format!("{}...\n[truncated]", crate::services::clip(&combined, 50_000)) } else { combined };
 
     Ok(Json(serde_json::json!({
         "success": output.status.success(),

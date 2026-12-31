@@ -46,3 +46,24 @@ pub mod volume_backup;
 pub mod waf_rules;
 pub mod wordpress;
 pub mod wp_vulnerability;
+
+/// The first `max` bytes of `s`, shortened to a whole character: slicing at a
+/// fixed byte panics in the middle of one (GH #263).
+pub fn clip(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod clip_tests {
+    #[test]
+    fn clip_never_splits_a_character() {
+        let s = "ab\u{09ac}\u{09be}";
+        assert_eq!(super::clip(s, 3), "ab");
+        assert_eq!(super::clip(s, 5), "ab\u{09ac}");
+        assert_eq!(super::clip(s, 99), s);
+    }
+}

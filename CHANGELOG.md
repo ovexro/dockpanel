@@ -24,6 +24,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - The text under the engine list named MySQL, which the list does not offer. The panel creates MariaDB, which works with applications made for MySQL; a MySQL server can be added under External servers.
 
+### Fixed — findings of an independent code review (GH #263)
+
+- A `%` in a cron command was read by cron as the end of the line, so `date +%F` never ran as typed. Saved jobs are corrected when the agent starts.
+- Deleting a cron job while its server did not answer removed it from the panel but left it running. It now stays listed and the error is shown.
+- Long output containing non-Latin text could crash the request or task that shortened it.
+- A team invitation whose email could not be sent was reported as sent. It now says so, and inviting the same address again sends a new link.
+- Email addresses that differ only in capitals are one account: sign-in accepts any spelling, and new accounts are stored in lowercase. If an older install already holds two such accounts, both keep working as before.
+- WHMCS provisioning refuses a request without a customer email or service id, reports database errors, and updates the customer and plan when a service is provisioned again.
+- With several servers, SFTP sites on another server no longer keep the SFTP settings in place on this one.
+- "Kill all terminals" also reaches processes of isolated sites, and a terminal that failed to start no longer leaves a shell behind.
+
 ### Fixed — the fleet overview left alerts out
 
 - Firing alerts about a site (backup, cron, certificate expiry and the like) were not counted on any server or in `total_firing`. They now count on the site's server, and alerts that belong to no server count in the total, reported as `unassigned_firing`.

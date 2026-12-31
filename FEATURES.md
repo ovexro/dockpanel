@@ -246,7 +246,7 @@ honest:
 | HTTP routes | 855 (552 backend + 303 agent) | derived | every commit |
 | Regression-pin assertions | 5517 (210 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 150 | derived | every commit |
+| DB migrations | 151 | derived | every commit |
 | Supervised background services | 18 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of

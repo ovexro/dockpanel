@@ -434,6 +434,34 @@ pub async fn unbuffered_event_streams(mut res: axum::response::Response) -> axum
     res
 }
 
+/// The one way to look an account up by address: capitals do not make a
+/// different person. The exact spelling wins where an older install holds two.
+pub const USER_BY_EMAIL: &str = "SELECT * FROM users \
+     WHERE lower(email) = lower(btrim($1)) ORDER BY (email = $1) DESC, created_at LIMIT 1";
+pub const USER_ID_BY_EMAIL: &str = "SELECT id FROM users \
+     WHERE lower(email) = lower(btrim($1)) ORDER BY (email = $1) DESC, created_at LIMIT 1";
+
+/// The first `max` bytes of `s`, shortened to a whole character: slicing at a
+/// fixed byte panics in the middle of one (GH #263).
+pub fn clip(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod clip_tests {
+    #[test]
+    fn clip_never_splits_a_character() {
+        let s = "ab\u{09ac}\u{09be}";
+        assert_eq!(super::clip(s, 3), "ab");
+        assert_eq!(super::clip(s, 5), "ab\u{09ac}");
+        assert_eq!(super::clip(s, 99), s);
+    }
+}
+
 #[cfg(test)]
 mod suspend_restore_tests {
     use super::role_to_restore;

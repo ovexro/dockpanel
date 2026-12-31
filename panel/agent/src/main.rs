@@ -135,6 +135,7 @@ async fn main() {
     // drop-in and PHP expose_php = Off ini exist at startup (covering
     // panel hosts, remote fleet members, and manually installed PHP versions).
     services::nginx::ensure_hardening_conf().await;
+    routes::crons::heal_percent_in_crontab().await;
     routes::php::write_php_security_ini().await;
 
     // Load auth token: prefer AGENT_TOKEN env var, then file, then generate new
