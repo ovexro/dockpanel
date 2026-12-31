@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.273.5]
+
 ### Fixed — server metrics without samples answered 500
 
 - `GET /api/servers/{id}/metrics` answered "Internal error" when no samples matched. It now answers with an empty `points` list and a summary whose average, minimum and maximum are `null`.
