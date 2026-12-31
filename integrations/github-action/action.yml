@@ -1,0 +1,44 @@
+name: Deploy to DockPanel
+description: Deploy a DockPanel git deployment from GitHub Actions with OIDC. No stored secrets.
+author: DockPanel
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  panel-url:
+    description: Base URL of your DockPanel, for example https://panel.example.com
+    required: true
+  deploy-id:
+    description: ID (UUID) of the git deployment in DockPanel
+    required: true
+  audience:
+    description: >
+      Audience to request in the OIDC token. Must match the audience configured
+      on the deployment's trust. Defaults to the origin of panel-url.
+    required: false
+    default: ""
+  wait:
+    description: Wait for the deployment to finish and fail the step if it fails
+    required: false
+    default: "true"
+  timeout:
+    description: How long to wait for the deployment, in seconds
+    required: false
+    default: "900"
+  poll-interval:
+    description: Seconds between status checks while waiting
+    required: false
+    default: "5"
+
+outputs:
+  deploy-id:
+    description: ID of the deployment run the panel started
+  state:
+    description: "Final state: succeeded, failed, running (when not waiting or timed out) or unknown"
+  commit:
+    description: Commit the panel deployed, when known
+
+runs:
+  using: node24
+  main: index.js

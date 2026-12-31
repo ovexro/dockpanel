@@ -40,7 +40,7 @@ pub(crate) const PRE_BUILD_SPLICE_MIN_AGENT: &str = "2.182.0";
 /// leaves the panel. `id`/`user_id`/`server_id` are ambiguous once joined
 /// against `tls_certificates` (which carries all three itself), so every
 /// caller of this constant must qualify its own WHERE clause with `d.`.
-const GIT_DEPLOY_SELECT: &str = "SELECT d.id, d.user_id, d.server_id, d.name, d.repo_url, \
+pub(crate) const GIT_DEPLOY_SELECT: &str = "SELECT d.id, d.user_id, d.server_id, d.name, d.repo_url, \
     d.branch, d.dockerfile, d.container_port, d.host_port, d.domain, d.env_vars, \
     d.auto_deploy, d.webhook_secret, d.deploy_key_public, d.deploy_key_path, \
     d.container_id, d.image_tag, d.status, d.memory_mb, d.cpu_percent, d.ssl_email, \
@@ -2618,7 +2618,7 @@ pub async fn webhook(
 }
 
 /// Spawn the background clone → build → deploy task.
-fn spawn_deploy_task(
+pub(crate) fn spawn_deploy_task(
     state: AppState,
     agent: AgentHandle,
     deploy_id: Uuid,

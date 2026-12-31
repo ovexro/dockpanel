@@ -195,7 +195,7 @@ echo "§3 every creation site records an owner"
 # file, so git_deploys could lose 3 of its 4 and stay green — which is how the
 # pre-change ratio (3 of 16) could be re-established one site at a time. Adding a
 # provisioning log to a feature is expected to change the number here.
-census="backups:2 deploy:1 sites:1 migration:1 git_deploys:4 mail:2 system:4 docker_apps:2"
+census="backups:2 deploy:1 sites:1 migration:1 git_deploys:4 mail:2 system:4 docker_apps:2 oidc_deploy:1"
 total=0
 for e in $census; do
   f=${e%%:*}; want=${e##*:}
@@ -207,16 +207,16 @@ for e in $census; do
     bad "$f.rs registers $got owners, expected $want — a creation site lost its owner, or a new one needs adding here"
   fi
 done
-if [ "$total" -eq 17 ]; then
-  ok "17 creation sites, all owned"
+if [ "$total" -eq 18 ]; then
+  ok "18 creation sites, all owned"
 else
-  bad "$total registrations across the census, expected 17"
+  bad "$total registrations across the census, expected 18"
 fi
 
 echo
 echo "§4 every reader proves ownership"
 
-READERS="sites:provision_log docker_apps:deploy_log git_deploys:deploy_log system:install_log migration:progress"
+READERS="sites:provision_log docker_apps:deploy_log git_deploys:deploy_log system:install_log migration:progress oidc_deploy:status"
 for pair in $READERS; do
   file=${pair%%:*}; fn=${pair##*:}
   body=$(fnbody "$(strip "$ROUTES/$file.rs")" "$fn")
