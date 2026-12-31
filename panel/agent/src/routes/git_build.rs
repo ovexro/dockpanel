@@ -754,16 +754,14 @@ async fn auto_detect(Json(body): Json<AutoDetectRequest>) -> Result<Json<serde_j
     }
 
     // Check if the original Dockerfile exists before calling auto-detect
-    let deploy_dir = format!("/var/lib/dockpanel/git/{}", body.name);
-    let context_dir = if body.build_context == "." { deploy_dir.clone() } else { format!("{deploy_dir}/{}", body.build_context) };
-    let original_exists = std::path::Path::new(&context_dir).join(&body.dockerfile).exists();
+    let keeps_existing = git_build::keeps_existing_dockerfile(&body.name, &body.build_context, &body.dockerfile);
 
     let (dockerfile, pre_build_applied, pre_build_note) = git_build::auto_generate_dockerfile(
         &body.name, &body.dockerfile, &body.build_context, pre_build_cmd,
     ).map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
 
-    // auto_generated is true only if the original didn't exist (meaning the function created one)
-    let auto_generated = !original_exists;
+    // auto_generated is true only if the function above wrote the file
+    let auto_generated = !keeps_existing;
 
     Ok(Json(serde_json::json!({
         "dockerfile": dockerfile,
@@ -822,6 +820,12 @@ async fn nixpacks_build_handler(
     // Both spellings, for the same reason `/git/deploy` accepts both: this endpoint
     // reads `env_vars` and its sibling reads `env`, and that disagreement is what
     // GH #94 was. Neither endpoint should care which one a given panel sends.
+    // A repository that ships its own Dockerfile is built with it. The panel
+    // treats any refusal here as "carry on to auto-detect", which does that.
+    let dockerfile = body["dockerfile"].as_str().unwrap_or("Dockerfile");
+    if crate::services::git_build::repository_has_dockerfile(name, build_context, dockerfile) {
+        return Err((StatusCode::CONFLICT, "The repository has its own Dockerfile".into()));
+    }
     let env_vars: std::collections::HashMap<String, String> = body
         .get("env_vars")
         .filter(|v| !v.is_null())

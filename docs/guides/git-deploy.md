@@ -367,17 +367,21 @@ DockPanel uses [Nixpacks](https://nixpacks.com) to automatically detect your app
 
 Supported languages include: Node.js, Python, Go, Rust, Ruby, PHP, Java, .NET, Elixir, Haskell, Crystal, Dart, Swift, Zig, and more (30+ total).
 
-The build pipeline tries methods in this order:
+The build pipeline picks a method in this order:
 
-1. **Nixpacks** -- Auto-detect language from project files (`package.json`, `requirements.txt`, `go.mod`, etc.)
-2. **Auto-detect fallback** -- Built-in detection for 6 common languages
-3. **Dockerfile** -- If a `Dockerfile` is present in the repository root
+1. **Your Dockerfile** -- If the repository contains the file named in the **Dockerfile** field (default `Dockerfile`, relative to the build context) and git tracks it
+2. **Nixpacks** -- Auto-detect language from project files (`package.json`, `requirements.txt`, `go.mod`, etc.)
+3. **Built-in detection** -- A generated Dockerfile for common project types, when Nixpacks cannot build the project
+
+A configured pre-build command skips Nixpacks, because it is added to the generated Dockerfile.
+
+A Dockerfile build receives the **build args**. The environment variables are set on the running container, not during the build.
 
 The build method used is tracked per deployment in the deploy history.
 
 ### Customizing the Build
 
-If Nixpacks does not detect your app correctly, add a `Dockerfile` to your repository root and DockPanel will use it instead.
+If Nixpacks does not detect your app correctly, commit a `Dockerfile` to your repository and DockPanel will use it instead.
 
 For Nixpacks-specific customization, add a `nixpacks.toml` to your repository:
 

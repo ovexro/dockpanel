@@ -2617,6 +2617,19 @@ pub async fn webhook(
     })))
 }
 
+/// Body of `/git/nixpacks-build`. `dockerfile` is what lets the agent refuse the
+/// Nixpacks build for a repository that ships that file, so the deploy falls
+/// through to auto-detect and `docker build`.
+fn nixpacks_request(config: &GitDeploy, commit_hash: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": config.name,
+        "commit_hash": commit_hash,
+        "build_context": &config.build_context,
+        "dockerfile": config.dockerfile,
+        "env_vars": config.env_vars,
+    })
+}
+
 /// Spawn the background clone → build → deploy task.
 pub(crate) fn spawn_deploy_task(
     state: AppState,
@@ -2889,12 +2902,7 @@ pub(crate) fn spawn_deploy_task(
         let nixpacks_result = if pre_build_cmd.is_some() {
             None
         } else {
-            agent.post_long("/git/nixpacks-build", Some(serde_json::json!({
-                "name": config.name,
-                "commit_hash": commit_hash,
-                "build_context": &config.build_context,
-                "env_vars": config.env_vars,
-            })), 660).await.ok()
+            agent.post_long("/git/nixpacks-build", Some(nixpacks_request(&config, &commit_hash)), 660).await.ok()
         };
         match nixpacks_result {
             Some(result) => {
@@ -4017,12 +4025,7 @@ pub async fn trigger_deploy_task(
     let nixpacks_result = if pre_build_cmd.is_some() {
         None
     } else {
-        agent.post_long("/git/nixpacks-build", Some(serde_json::json!({
-            "name": config.name,
-            "commit_hash": commit_hash,
-            "build_context": &config.build_context,
-            "env_vars": config.env_vars,
-        })), 660).await.ok()
+        agent.post_long("/git/nixpacks-build", Some(nixpacks_request(&config, &commit_hash)), 660).await.ok()
     };
     if let Some(result) = nixpacks_result {
         nixpacks_image = result.get("image_tag").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -4065,8 +4068,13 @@ pub async fn trigger_deploy_task(
         // this fallthrough path has no updated_at bump since lock acquisition, so a
         // legitimately long Dockerfile build could otherwise cross the 30-min window and
         // let a concurrent trigger self-release the lock (mirrors spawn_deploy_task 1466/1473).
-        if let Err(db_err) = sqlx::query("UPDATE git_deploys SET build_method = 'dockerfile', updated_at = NOW() WHERE id = $1")
-            .bind(git_deploy_id).execute(&db).await
+        let build_method = if result.get("auto_generated").and_then(|v| v.as_bool()).unwrap_or(false) {
+            "auto-detect"
+        } else {
+            "dockerfile"
+        };
+        if let Err(db_err) = sqlx::query("UPDATE git_deploys SET build_method = $2, updated_at = NOW() WHERE id = $1")
+            .bind(git_deploy_id).bind(build_method).execute(&db).await
         {
             tracing::warn!("Failed to update git deploy build method: {db_err}");
         }
