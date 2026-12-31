@@ -114,7 +114,7 @@ pub struct PaginationParams {
 pub struct ServerMetricsParams {
     /// The server's UUID, as returned by `list_servers`.
     pub server_id: String,
-    /// Which metric series to return: "cpu" (percent), "memory_mb" or "disk_pct". Defaults to "cpu".
+    /// Which metric series to return: "cpu", "mem_pct", "disk_pct" (percent) or "memory_mb". Defaults to "cpu".
     #[serde(default)]
     pub metric_type: Option<String>,
     /// How many hours of history to include. Server-side default applies if omitted.

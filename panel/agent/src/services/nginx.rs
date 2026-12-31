@@ -589,58 +589,103 @@ async fn retrofit_vhosts(dirs: &[&str], patch: fn(&str, &str) -> Option<String>,
     }
 }
 
-/// Global nginx `http`-level drop-in that suppresses nginx version numbers and
-/// upstream `X-Powered-By` headers across every vhost on this host.
+/// Global nginx `http`-level drop-in that suppresses upstream `X-Powered-By`
+/// headers across every vhost on this host.
 const NGINX_HARDENING_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-hardening.conf";
 const NGINX_HARDENING_CONTENT: &str = "\
-# Managed by DockPanel — hide server and runtime version headers
-server_tokens off;
+# Managed by DockPanel — hide runtime version headers
 fastcgi_hide_header X-Powered-By;
 proxy_hide_header X-Powered-By;
 ";
 
-/// Write the global nginx `http`-level hardening drop-in atomically, validate
-/// with `nginx -t` (rolling back if rejected), and reload nginx when changed.
+/// Its own file: Debian 13's `nginx.conf` already sets `server_tokens`, which
+/// got the whole hardening drop-in above refused as long as they shared one.
+const NGINX_TOKENS_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-server-tokens.conf";
+const NGINX_TOKENS_CONTENT: &str = "\
+# Managed by DockPanel — hide the nginx version
+server_tokens off;
+";
+
+/// nginx's default bucket (32 to 128 bytes, by CPU) cannot hold a name longer
+/// than a few dozen characters, so creating a site on a long subdomain failed
+/// the config test (GH #264). 512 holds any legal domain name.
+/// `scripts/setup.sh` writes the same file for a long panel domain (keep in step).
+const NGINX_NAMES_HASH_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-names-hash.conf";
+const NGINX_NAMES_HASH_CONTENT: &str = "\
+# Managed by DockPanel — room for long domain names
+server_names_hash_bucket_size 512;
+";
+
+/// A site's PHP may run for [`PHP_MAX_EXECUTION_SECS`]; nginx gave up after 60
+/// and answered 504 while PHP kept working (GH #264). At `http` level so that
+/// existing sites get it too.
+const NGINX_PHP_TIMEOUT_CONF: &str = "/etc/nginx/conf.d/00-dockpanel-php-timeout.conf";
+const NGINX_PHP_TIMEOUT_CONTENT: &str = "\
+# Managed by DockPanel — wait for PHP as long as PHP may run
+fastcgi_read_timeout 300s;
+";
+
+/// `max_execution_time` of a site's own PHP-FPM pool.
+const PHP_MAX_EXECUTION_SECS: u32 = 300;
+
+/// The global nginx `http`-level drop-ins. One file per concern: nginx refuses a
+/// directive given twice, so one the operator already set costs only its file.
 ///
 /// Called at agent startup so both panel hosts and remote fleet members receive
-/// global version-disclosure hardening without waiting for vhost re-renders.
-/// No-op when `/etc/nginx/conf.d` does not exist or the file already matches.
+/// them without waiting for vhost re-renders.
 pub async fn ensure_hardening_conf() {
+    for (path, content) in [
+        // First: a config already failing on a long name would get every
+        // later file refused. Hardening before tokens: an older hardening
+        // file still holds `server_tokens`.
+        (NGINX_NAMES_HASH_CONF, NGINX_NAMES_HASH_CONTENT),
+        (NGINX_HARDENING_CONF, NGINX_HARDENING_CONTENT),
+        (NGINX_TOKENS_CONF, NGINX_TOKENS_CONTENT),
+        (NGINX_PHP_TIMEOUT_CONF, NGINX_PHP_TIMEOUT_CONTENT),
+    ] {
+        ensure_dropin(path, content).await;
+    }
+}
+
+/// Write one drop-in atomically, validate with `nginx -t` (rolling back if
+/// rejected), and reload nginx when changed. No-op when `/etc/nginx/conf.d`
+/// does not exist or the file already matches.
+async fn ensure_dropin(path: &str, content: &str) {
     let conf_dir = std::path::Path::new("/etc/nginx/conf.d");
     if !conf_dir.is_dir() {
         return;
     }
 
-    let previous = std::fs::read_to_string(NGINX_HARDENING_CONF).ok();
-    if previous.as_deref() == Some(NGINX_HARDENING_CONTENT) {
+    let previous = std::fs::read_to_string(path).ok();
+    if previous.as_deref() == Some(content) {
         return;
     }
 
-    let tmp_path = format!("{NGINX_HARDENING_CONF}.tmp");
-    if let Err(e) = std::fs::write(&tmp_path, NGINX_HARDENING_CONTENT)
-        .and_then(|_| std::fs::rename(&tmp_path, NGINX_HARDENING_CONF))
+    let tmp_path = format!("{path}.tmp");
+    if let Err(e) = std::fs::write(&tmp_path, content)
+        .and_then(|_| std::fs::rename(&tmp_path, path))
     {
         std::fs::remove_file(&tmp_path).ok();
-        tracing::warn!("Could not write {NGINX_HARDENING_CONF}: {e}");
+        tracing::warn!("Could not write {path}: {e}");
         return;
     }
 
     match test_config().await {
         Ok(out) if out.success => {
-            tracing::info!("Applied global nginx hardening drop-in at {NGINX_HARDENING_CONF}");
+            tracing::info!("Applied global nginx drop-in at {path}");
             reload().await.ok();
         }
         Ok(out) => {
-            restore_or_remove(NGINX_HARDENING_CONF, previous.as_deref());
+            restore_or_remove(path, previous.as_deref());
             tracing::warn!(
-                "nginx -t rejected {NGINX_HARDENING_CONF} ({}) — reverted",
+                "nginx -t rejected {path} ({}) — reverted",
                 out.stderr.trim()
             );
         }
         Err(e) => {
-            restore_or_remove(NGINX_HARDENING_CONF, previous.as_deref());
+            restore_or_remove(path, previous.as_deref());
             tracing::warn!(
-                "nginx -t unavailable after writing {NGINX_HARDENING_CONF} ({e}) — reverted"
+                "nginx -t unavailable after writing {path} ({e}) — reverted"
             );
         }
     }
@@ -1388,7 +1433,7 @@ pm.max_requests = 500
 php_admin_value[memory_limit] = {memory_mb}M
 php_admin_value[upload_max_filesize] = 64M
 php_admin_value[post_max_size] = 64M
-php_admin_value[max_execution_time] = 300
+php_admin_value[max_execution_time] = {PHP_MAX_EXECUTION_SECS}
 {sessions}"#,
         start = std::cmp::min(2, max_workers),
         spare = std::cmp::min(3, max_workers),
@@ -2383,8 +2428,15 @@ mod tests {
     }
 
     #[test]
+    fn nginx_waits_as_long_as_a_site_pool_may_run() {
+        assert!(NGINX_PHP_TIMEOUT_CONTENT
+            .contains(&format!("fastcgi_read_timeout {PHP_MAX_EXECUTION_SECS}s;")));
+    }
+
+    #[test]
     fn hardening_dropin_and_templates_hide_version_headers() {
-        assert!(NGINX_HARDENING_CONTENT.contains("server_tokens off;"));
+        assert!(NGINX_TOKENS_CONTENT.contains("server_tokens off;"));
+        assert!(!NGINX_HARDENING_CONTENT.contains("server_tokens"));
         assert!(NGINX_HARDENING_CONTENT.contains("fastcgi_hide_header X-Powered-By;"));
         assert!(NGINX_HARDENING_CONTENT.contains("proxy_hide_header X-Powered-By;"));
 

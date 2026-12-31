@@ -116,10 +116,12 @@ else
 fi
 
 HARDEN_FN=$(fn_body_of "$AGENT_NGINX_CODE" ensure_hardening_conf)
+DROPIN_FN=$(fn_body_of "$AGENT_NGINX_CODE" ensure_dropin)
 if [ -n "$HARDEN_FN" ] \
    && ! detect_missing_hardening_directives "$AGENT_NGINX_CODE" \
    && has "$AGENT_NGINX_CODE" '/etc/nginx/conf.d/00-dockpanel-hardening.conf' \
-   && has "$HARDEN_FN" 'restore_or_remove' \
+   && has "$HARDEN_FN" 'ensure_dropin(path, content).await' \
+   && has "$DROPIN_FN" 'restore_or_remove' \
    && has "$AGENT_MAIN_CODE" 'services::nginx::ensure_hardening_conf().await' \
    && has "$AGENT_MAIN_CODE" 'routes::php::write_php_security_ini().await' \
    && has "$AGENT_NGINX_TESTS" 'hardening_dropin_and_templates_hide_version_headers'; then

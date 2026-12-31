@@ -8,8 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed — server metrics without samples answered 500
 
-- `GET /api/servers/{id}/metrics` answered "Internal error" when no samples matched, for example for a server that has not checked in yet. It now answers with an empty `points` list and a summary whose average, minimum and maximum are `null`.
-- The MCP tool `get_server_metrics` told clients to ask for "memory" and "disk", which are not stored. Its description now names the real types, `cpu`, `memory_mb` and `disk_pct`, and says that `cpu` is the default.
+- `GET /api/servers/{id}/metrics` answered "Internal error" when no samples matched. It now answers with an empty `points` list and a summary whose average, minimum and maximum are `null`.
+- The endpoint was always empty for the panel's own server: it read a table that only remote agents fill. It now reads the same history as the dashboard graphs, for every server.
+- An administrator can read the metrics of a server that another administrator added.
+- The MCP tool `get_server_metrics` told clients to ask for "memory" and "disk", which are not stored. The types are `cpu` (the default), `mem_pct`, `disk_pct` and `memory_mb`; another type is now refused with that list.
+
+### Fixed — long domain names and long PHP requests
+
+- Creating a site on a long subdomain failed with `could not build server_names_hash`. nginx now has room for any legal domain name, on existing installs too.
+- A PHP request longer than 60 seconds answered `504 Gateway Timeout` while PHP kept running. nginx now waits 300 seconds, the same as PHP's own limit.
+- If your `nginx.conf` already sets either value, yours is kept.
+- On Debian 13 the panel's header hardening was refused as a whole, because `nginx.conf` already hides the nginx version. `X-Powered-By` is now hidden there too.
+
+### Fixed — the database engine list promised MySQL
+
+- The text under the engine list named MySQL, which the list does not offer. The panel creates MariaDB, which works with applications made for MySQL; a MySQL server can be added under External servers.
+
+### Fixed — the fleet overview left alerts out
+
+- Firing alerts about a site (backup, cron, certificate expiry and the like) were not counted on any server or in `total_firing`. They now count on the site's server, and alerts that belong to no server count in the total, reported as `unassigned_firing`.
 
 ## [2.273.4]
 

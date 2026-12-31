@@ -640,13 +640,25 @@ pub async fn fleet_overview(
          COALESCE(d.cnt, 0) AS db_count, \
          m.cpu_pct, m.mem_pct, m.disk_pct \
          FROM servers s \
-         LEFT JOIN LATERAL (SELECT COUNT(*) AS firing FROM alerts WHERE server_id = s.id AND status = 'firing') a ON true \
+         LEFT JOIN LATERAL (SELECT COUNT(*) AS firing FROM alerts al LEFT JOIN sites st ON st.id = al.site_id \
+            WHERE al.status = 'firing' AND COALESCE(al.server_id, st.server_id) = s.id) a ON true \
          LEFT JOIN LATERAL (SELECT COUNT(*) AS cnt FROM sites WHERE server_id = s.id AND status = 'active') si ON true \
          LEFT JOIN LATERAL (SELECT COUNT(*) AS cnt FROM databases WHERE site_id IN (SELECT id FROM sites WHERE server_id = s.id)) d ON true \
          LEFT JOIN LATERAL (SELECT cpu_pct, mem_pct, disk_pct FROM metrics_history WHERE server_id = s.id ORDER BY created_at DESC LIMIT 1) m ON true \
          ORDER BY s.name",
     )
     .fetch_all(&state.db)
+    .await
+    .map_err(|e| internal_error("fleet overview", e))?;
+
+    // Firing alerts that belong to no server, directly or through a site: an
+    // account-wide one, or the history of a deleted server. They count towards
+    // the total, which otherwise read lower than one server's own list (GH #262).
+    let (unassigned_firing,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM alerts al LEFT JOIN sites st ON st.id = al.site_id \
+         WHERE al.status = 'firing' AND COALESCE(al.server_id, st.server_id) IS NULL",
+    )
+    .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("fleet overview", e))?;
 
@@ -677,7 +689,7 @@ pub async fn fleet_overview(
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| "loopback".to_string());
 
-    let mut total_firing: i64 = 0;
+    let mut total_firing: i64 = unassigned_firing;
     let mut total_sites: i64 = 0;
     let fleet: Vec<serde_json::Value> = rows.iter().map(|r| {
         total_firing += r.3;
@@ -701,6 +713,7 @@ pub async fn fleet_overview(
         "servers": fleet,
         "total_servers": rows.len(),
         "total_firing": total_firing,
+        "unassigned_firing": unassigned_firing,
         "total_incidents": active_incidents.0,
         "total_sites": total_sites,
         "mcp": { "enabled": mcp_enabled, "bind_mode": mcp_bind_mode },
