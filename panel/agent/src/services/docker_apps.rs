@@ -4217,6 +4217,19 @@ fn pull_retry_wait(message: &str, retries_done: u32) -> Option<std::time::Durati
     Some(asked.max(std::time::Duration::from_secs(1 << retries_done)))
 }
 
+/// The reference to ask the daemon for. Its API pulls EVERY tag of one that names
+/// none, so `image: alpine` downloaded the whole repository and then failed on the
+/// first tag too old to be accepted. `docker pull` and compose both mean `latest`.
+fn reference_to_pull(image: &str) -> String {
+    // A colon before the last slash is a registry's port, not a tag.
+    let name = image.rsplit('/').next().unwrap_or(image);
+    if image.contains('@') || name.contains(':') {
+        image.to_string()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
 /// Pull `image`, waiting out a registry that limits the rate. Returns what Docker said
 /// about the attempt that was given up on, or `None` when a pull went through.
 pub(crate) async fn pull_image(
@@ -4224,11 +4237,12 @@ pub(crate) async fn pull_image(
     image: &str,
     credentials: Option<bollard::auth::DockerCredentials>,
 ) -> Option<String> {
+    let reference = reference_to_pull(image);
     let mut retries = 0;
     loop {
         let mut pull = docker.create_image(
             Some(CreateImageOptions {
-                from_image: image,
+                from_image: reference.as_str(),
                 ..Default::default()
             }),
             None,
@@ -6409,6 +6423,20 @@ async fn remove_app_container(container_id: &str, keep_volumes: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reference_without_a_tag_pulls_latest_only() {
+        for (written, asked) in [
+            ("alpine", "alpine:latest"),
+            ("library/redis", "library/redis:latest"),
+            ("registry.example:5000/app", "registry.example:5000/app:latest"),
+            ("registry.example:5000/app:v1", "registry.example:5000/app:v1"),
+            ("postgres:17-alpine", "postgres:17-alpine"),
+            ("nginx@sha256:abc", "nginx@sha256:abc"),
+        ] {
+            assert_eq!(reference_to_pull(written), asked);
+        }
+    }
 
     /// A withdrawn template is gone from the deploy form and nowhere else: an app already
     /// running from it must still get its command and keep its data when it is recreated.

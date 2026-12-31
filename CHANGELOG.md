@@ -17,6 +17,10 @@ Many images declare a `VOLUME` for their data (`postgres`, for one). If your com
 - On servers added as remote agents, update the agent too: an older one still deletes the volume.
 - A named volume in your compose file is still the clearer choice: you can find it by name.
 
+### Fixed — an image written without a tag downloaded every tag and failed
+
+`image: alpine`, or an image typed without a tag anywhere the agent pulls it, asked Docker for every tag the repository has. It took a long time, filled the disk, and could end in `Failed to pull image` because of one very old tag. It now pulls `latest`, as `docker pull` and compose do.
+
 ## [2.274.1] - 2026-12-31
 
 ### Fixed — a site that already has SSL can switch to a wildcard certificate (#191)
