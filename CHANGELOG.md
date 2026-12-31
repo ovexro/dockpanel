@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.274.0] - 2026-12-31
+
 ### Changed — a Git Deploy builds with the repository's own Dockerfile
 
 - When git tracks the file named in a Git Deploy's **Dockerfile** field (default `Dockerfile`, relative to the build context), the deploy now builds with it. Before, Nixpacks ran first and the Dockerfile was ignored whenever Nixpacks recognised the project, although the guide said otherwise. **Check this before the next deploy** if such a repository has a Dockerfile you do not mean for production: point the field at another file, or remove it. On a remote server the new rule applies once its agent is updated. A Dockerfile build receives the build args, not the environment variables, which Nixpacks had also passed to the build.
