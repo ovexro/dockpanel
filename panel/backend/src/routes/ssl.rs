@@ -836,14 +836,13 @@ pub async fn status(
         crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
     // Also fetch live status from agent
-    let agent_path = format!("/ssl/status/{}", site.domain);
+    let cert_name = crate::helpers::served_cert_name(
+        site.ssl_challenge.as_deref(),
+        site.ssl_cert_subject.as_deref(),
+        &site.domain,
+    );
+    let agent_path = format!("/ssl/status/{cert_name}");
     let agent_status = agent.get(&agent_path).await.ok();
-
-    // ⚠ `agent_status` asks the agent about `{SSL_DIR}/{site.domain}/`, so for a
-    // site served by a zone WILDCARD it reports `has_cert: false` — the
-    // certificate is real and is installed under the zone's name, not this
-    // site's. The provenance below is what tells those two cases apart, and it
-    // is the only place the panel says what the certificate actually covers.
 
     // WHO ISSUED IT, decided ONCE, here — not re-derived by every display.
     //
@@ -862,8 +861,7 @@ pub async fn status(
     // that test in TypeScript is a severed pair from the day it lands.
     //
     // `unknown` is a first-class answer and MUST NOT be rendered as a CA name:
-    // an unreachable agent and a wildcard child both arrive here, and both held
-    // a real certificate. See `helpers::CertProvenance`.
+    // an unreachable agent arrives here, and its site holds a real certificate. See `helpers::CertProvenance`.
     let (provenance, issuer) = match agent_status
         .as_ref()
         .map(crate::helpers::cert_provenance)
@@ -1913,6 +1911,17 @@ mod wildcard_tests {
         assert!(!wildcard_covers("example.com", "badexample.com"));
         assert!(!wildcard_covers("example.com", ".example.com"));
         assert!(!wildcard_covers("example.com", "example.org"));
+    }
+
+    #[test]
+    fn questions_about_a_dns01_site_name_the_certificate_it_serves() {
+        use crate::helpers::served_cert_name;
+        let zone = Some("example.com");
+        assert_eq!(served_cert_name(Some("dns-01"), zone, "app.example.com"), "example.com");
+        // A recorded subject only moves the question for DNS-01.
+        assert_eq!(served_cert_name(Some("http-01"), zone, "app.example.com"), "app.example.com");
+        assert_eq!(served_cert_name(None, zone, "app.example.com"), "app.example.com");
+        assert_eq!(served_cert_name(Some("dns-01"), None, "app.example.com"), "app.example.com");
     }
 
     #[test]

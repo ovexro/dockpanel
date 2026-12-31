@@ -13,6 +13,11 @@ The "Wildcard certificate" button was shown only while a site had no SSL, and th
 - If DockPanel has no record of issuing the certificate it would replace (an uploaded one, including one from your own Let's Encrypt client), it says so and asks first.
 - A name deeper than one level (`a.dev.example.com` under `example.com`) is refused before anything is ordered, because `*.example.com` does not cover it. This also applies to sites without SSL.
 - Every site serving the same wildcard file is recorded as such, so none of them later renews it as a single-name certificate and leaves the others uncovered.
+- After the switch the old certificate stays on disk. Renewal and the site page go by the certificate the site serves, so the old file neither blocks the renewal nor sets its date.
+
+### Fixed — a wildcard held only by subdomain sites was not renewed by the security scan
+
+With auto-healing off (the default), the weekly scan renews certificates. It looked for a site named after the expiring certificate, so a wildcard with no site on the zone's own name was reported and never renewed.
 
 ## [2.274.0] - 2026-12-31
 

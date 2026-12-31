@@ -367,6 +367,19 @@ eq "F5b issuance and renewal both record a wildcard on the sites sharing it" \
 # not order the same certificate again.
 has "F5c the healer skips a row renewed since its list was read" "$F_HEAL" \
     "iffull.ssl_expiry!=Some(*ssl_expiry){continue;}"
+# A site moved to a wildcard keeps its old certificate on disk under its own name,
+# which no vhost serves. Every question about "this site's certificate" has to be
+# asked under the served name, or a retired file answers: renewal refused over an
+# old upload, a needless order for an old panel certificate, a wrong badge.
+# (who issued it: ssl-controls F6/F7 pin both loops to the same `cert_name`.)
+has "F5f the healer takes the renewal window from the served certificate" "$F_HEAL" \
+    '"/ssl/{cert_name}/renewal-info?email={}"'
+has "F5g the site page reports the served certificate" "$F_BSSL" \
+    'format!("/ssl/status/{cert_name}")'
+# A zone's wildcard may be served only by sites below the zone: a lookup by the
+# site's own name finds nobody and the scan never renews it.
+has "F5h the scan renews through a site that serves the expiring directory" "$F_SCAN" \
+    "OR(s.ssl_challenge='dns-01'ANDs.ssl_cert_subject=\$1))"
 # A live certificate is only ever ordered over by a wildcard, and never silently
 # over one the panel has no record of issuing (an upload is Let's Encrypt too).
 has "F5d a site with SSL may only move to a wildcard" "$F_BSSL" \

@@ -1567,6 +1567,24 @@ pub async fn renewal_plan(
     }
 }
 
+/// The name under which the certificate a site SERVES is filed, and so the one every
+/// question about "this site's certificate" has to be asked under.
+///
+/// A DNS-01 certificate is ordered for the recorded subject (the zone, for a
+/// wildcard); anything else for the site itself. A site that moved to a wildcard
+/// still has its old certificate on disk under its own name, which no vhost serves:
+/// asking about that name answers for a retired file (#191).
+pub(crate) fn served_cert_name<'a>(
+    challenge: Option<&str>,
+    subject: Option<&'a str>,
+    domain: &'a str,
+) -> &'a str {
+    match (challenge, subject) {
+        (Some("dns-01"), Some(subject)) => subject,
+        _ => domain,
+    }
+}
+
 /// The issuer of the certificate installed for `domain`, but ONLY when that
 /// issuer proves DockPanel did not put it there.
 ///

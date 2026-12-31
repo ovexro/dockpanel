@@ -848,10 +848,12 @@ async fn auto_renew_ssl(pool: &PgPool, agents: &AgentRegistry) {
         Option<chrono::DateTime<chrono::Utc>>,
         Option<String>,
         uuid::Uuid,
+        Option<String>,
+        Option<String>,
     )> = match sqlx::query_as(
         "SELECT s.id, s.domain, s.user_id, s.runtime, s.proxy_port, s.php_version, s.root_path, \
                 s.ssl_expiry, s.ssl_renewal_at, s.ssl_renewal_checked_at, s.ssl_profile, \
-                s.server_id \
+                s.server_id, s.ssl_challenge, s.ssl_cert_subject \
          FROM sites s \
          WHERE s.ssl_enabled = TRUE AND s.ssl_expiry IS NOT NULL \
          AND s.ssl_expiry < NOW() + INTERVAL '45 days'",
@@ -868,7 +870,12 @@ async fn auto_renew_ssl(pool: &PgPool, agents: &AgentRegistry) {
     for row in &sites {
         let (site_id, domain, user_id, runtime, proxy_port, php_version, root_path,
              ssl_expiry, ssl_renewal_at_initial, ssl_renewal_checked_at, ssl_profile,
-             server_id) = row;
+             server_id, ssl_challenge, ssl_cert_subject) = row;
+        let cert_name = crate::helpers::served_cert_name(
+            ssl_challenge.as_deref(),
+            ssl_cert_subject.as_deref(),
+            domain,
+        );
 
         // Resolve the host from the ROW before doing anything else. Every leg
         // below writes: ARI state, the certificate itself, `ssl_expiry`, and a
@@ -895,7 +902,7 @@ async fn auto_renew_ssl(pool: &PgPool, agents: &AgentRegistry) {
         // the ARI dance and before any order, so the wasted work is skipped with
         // it. `None` means "not proven foreign" and must still renew: refusing on
         // doubt lets a real certificate lapse.
-        if let Some(issuer) = crate::helpers::foreign_cert_issuer(&agent, domain).await {
+        if let Some(issuer) = crate::helpers::foreign_cert_issuer(&agent, cert_name).await {
             tracing::info!(
                 "Auto-heal: NOT renewing {domain} — the installed certificate was issued \
                  by {issuer}, not by DockPanel. Renewing would replace it."
@@ -946,7 +953,7 @@ async fn auto_renew_ssl(pool: &PgPool, agents: &AgentRegistry) {
             .unwrap_or(true);
         if needs_ari {
             let ari_path = format!(
-                "/ssl/{domain}/renewal-info?email={}",
+                "/ssl/{cert_name}/renewal-info?email={}",
                 urlencoding::encode(&email)
             );
             match agent.get(&ari_path).await {

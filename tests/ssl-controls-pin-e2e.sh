@@ -133,7 +133,7 @@ eq "A2 the global unique constraint is dropped" \
    "$(occ "$F_MIG" 'ALTERTABLEsitesDROPCONSTRAINTIFEXISTSsites_domain_key')" "1"
 
 eq "A3 the auto-fix site lookup carries a server term" \
-   "$(occ "$F_SCAN" 'FROMsitessWHEREs.domain=$1ANDs.server_id=$2ANDs.ssl_enabled=TRUE')" "1"
+   "$(occ "$F_SCAN" 'FROMsitessWHEREs.server_id=$2ANDs.ssl_enabled=TRUEAND((s.domain=$1')" "1"
 # FIVE since GAP 209 (was two since v2.161.0): the site lookup, the
 # Compose-stack lookup, its cooldown, and now the Docker-app lookup and ITS
 # cooldown — the same loop falls through to both fallbacks in turn. All resolve
@@ -486,7 +486,7 @@ eq "F5 the shared manual renewal asks about the name about to be overwritten" \
 eq "F5b and that name is the DNS-01 order's own subject, not always the site" \
    "$(occ "$F_SSL" 'RenewalPlan::Dns01{subject,..}=>subject.as_str(),')" "1"
 eq "F6 the scanner's auto-fix asks (the loop that needs no opt-in)" \
-   "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(agent,domain).await')" "1"
+   "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(agent,cert_name).await')" "1"
 # TWO since GAP 209: the Compose-stack fallback and the Docker-app fallback call
 # this literally the same way (`&member.agent, domain` — neither function has a
 # local `agent` binding the way the site arm above does), so this count is now
@@ -495,7 +495,7 @@ eq "F6 the scanner's auto-fix asks (the loop that needs no opt-in)" \
 eq "F6b and its Compose-stack and Docker-app siblings ask too — the same loop, the same disk" \
    "$(occ "$F_SCAN" 'crate::helpers::foreign_cert_issuer(&member.agent,domain).await')" "2"
 eq "F7 the auto-healer asks" \
-   "$(occ "$F_HEAL" 'crate::helpers::foreign_cert_issuer(&agent,domain).await')" "1"
+   "$(occ "$F_HEAL" 'crate::helpers::foreign_cert_issuer(&agent,cert_name).await')" "1"
 eq "F7b the mail host door asks" \
    "$(occ "$F_MAIL" 'crate::helpers::foreign_cert_issuer(agent,domain).await')" "1"
 # …and each one STOPS. A guard that computes a verdict and proceeds anyway is the

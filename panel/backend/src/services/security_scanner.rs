@@ -551,10 +551,19 @@ pub(crate) async fn auto_fix_safe_findings(
                     Option<String>,
                     uuid::Uuid,
                     Option<String>,
+                    String,
                 )> = sqlx::query_as(
+                    // The finding names a certificate directory, so the site wanted is
+                    // one that SERVES it: a site moved to a wildcard no longer serves
+                    // the directory under its own name, and a zone's wildcard may be
+                    // served only by sites below the zone.
                     "SELECT s.id, s.runtime, s.proxy_port, s.php_version, s.root_path, s.user_id, \
-                            s.ssl_profile \
-                     FROM sites s WHERE s.domain = $1 AND s.server_id = $2 AND s.ssl_enabled = TRUE",
+                            s.ssl_profile, s.domain \
+                     FROM sites s WHERE s.server_id = $2 AND s.ssl_enabled = TRUE AND ( \
+                            (s.domain = $1 AND NOT (COALESCE(s.ssl_challenge, '') = 'dns-01' \
+                                AND COALESCE(s.ssl_cert_subject, s.domain) <> s.domain)) \
+                         OR (s.ssl_challenge = 'dns-01' AND s.ssl_cert_subject = $1)) \
+                     ORDER BY (s.domain = $1) DESC, s.domain LIMIT 1",
                 )
                 .bind(domain)
                 .bind(member.id)
@@ -562,7 +571,7 @@ pub(crate) async fn auto_fix_safe_findings(
                 .await
                 .unwrap_or(None);
 
-                let Some((site_id, runtime, proxy_port, php_version, root_path, user_id, ssl_profile)) =
+                let Some((site_id, runtime, proxy_port, php_version, root_path, user_id, ssl_profile, site_domain)) =
                     site
                 else {
                     // The subject came from the agent's FILESYSTEM walk of
@@ -583,14 +592,17 @@ pub(crate) async fn auto_fix_safe_findings(
                         && !renew_docker_app_certificate(pool, member, domain).await
                     {
                         tracing::info!(
-                            "Auto-fix: {domain} is expiring on {} but matches neither a site, a \
-                             Compose stack, nor a Docker app on that host — nothing here can \
-                             renew it",
+                            "Auto-fix: {domain} is expiring on {} but no site, Compose stack or \
+                             Docker app on that host serves it — nothing here can renew it",
                             member.name
                         );
                     }
                     continue;
                 };
+
+                // From here `domain` is the site's own name; `cert_name` is the certificate's.
+                let cert_name = domain;
+                let domain = site_domain.as_str();
 
                 // Look up owner email for ACME registration
                 let email: Option<String> = sqlx::query_scalar(
@@ -649,7 +661,7 @@ pub(crate) async fn auto_fix_safe_findings(
                 // would let a genuine Let's Encrypt certificate lapse, which is the
                 // failure this loop exists to prevent.
                 if let Some(issuer) =
-                    crate::helpers::foreign_cert_issuer(agent, domain).await
+                    crate::helpers::foreign_cert_issuer(agent, cert_name).await
                 {
                     tracing::info!(
                         "Auto-fix: NOT renewing {domain} — the installed certificate was \
