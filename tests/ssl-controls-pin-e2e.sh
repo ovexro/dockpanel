@@ -560,11 +560,12 @@ eq "F16 and the marker becomes a 4xx, not an internal fault" \
 # the arm below already pinned FOUR. Whoever moves that number moves this sentence.
 # Five since v2.145.0 — a DNS-01 renewal that cannot reach its Cloudflare zone
 # answers 422 rather than silently re-ordering the certificate over HTTP-01.
+# Six since #191 — a wildcard over a certificate the panel has no record of issuing.
 # ⚠ `carry-sweep` B5b pins this SAME literal in this SAME file. Both move together.
 eq "F10 the manual door refuses with a 4xx naming the issuer" \
    "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,&format!("Thecertificateon{}wasnotissuedbyDockPanel(issuer:{})')" "1"
-eq "F10b and this file holds exactly the five refusals that earn one" \
-   "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,')" "5"
+eq "F10b and this file holds exactly the six refusals that earn one" \
+   "$(occ "$F_SSL" 'StatusCode::UNPROCESSABLE_ENTITY,')" "6"
 # The operator has to LEARN about a declined renewal, or a protected certificate
 # and a forgotten one look identical from the panel. Counts the CALL, so deleting
 # the alert while keeping the `continue` — a silent skip, which is what a

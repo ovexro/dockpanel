@@ -7,7 +7,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::{AdminUser, AuthUser, ServerScope};
-use crate::error::{acme_order_failure, dns_provider_failure, internal_error, err, agent_error, ApiError};
+use crate::error::{
+    acme_order_failure, agent_error, dns_provider_failure, err, err_coded, internal_error, ApiError,
+    CODE_FOREIGN_CERTIFICATE,
+};
 use crate::models::Site;
 use crate::AppState;
 use crate::services::activity;
@@ -444,8 +447,103 @@ pub async fn provision(
     })))
 }
 
+/// Whether a wildcard ordered for `zone` actually names `domain`: the zone itself,
+/// or exactly one label below it. `*.zone` does not reach `a.b.zone`.
+fn wildcard_covers(zone: &str, domain: &str) -> bool {
+    domain == zone
+        || domain
+            .strip_suffix(zone)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+/// The certificate directory a stored path lives in: the site's own name, or the
+/// zone's when the site serves a shared wildcard.
+fn cert_dir_name<'a>(cert_path: Option<&'a str>, domain: &'a str) -> &'a str {
+    cert_path
+        .and_then(|p| std::path::Path::new(p).parent()?.file_name()?.to_str())
+        .unwrap_or(domain)
+}
+
+/// The certificates a wildcard order for `zone` would replace that DockPanel has
+/// no record of issuing, by directory name.
+///
+/// The issuer alone cannot answer this. A certificate the operator issued with
+/// their own ACME client and uploaded is also from Let's Encrypt, and the panel's
+/// only trace of the difference is that an upload records no challenge. Two
+/// directories are at stake: the one the site serves now, which it stops serving,
+/// and the zone's, which the order overwrites.
+async fn unrecorded_certificates(
+    pool: &sqlx::PgPool,
+    agent: &crate::services::agent::AgentHandle,
+    site: &Site,
+    zone: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut found = Vec::new();
+    let serving = site
+        .ssl_enabled
+        .then(|| cert_dir_name(site.ssl_cert_path.as_deref(), &site.domain));
+
+    if let Some(name) = serving
+        && (site.ssl_challenge.is_none()
+            || crate::helpers::foreign_cert_issuer(agent, name).await.is_some())
+    {
+        found.push(name.to_string());
+    }
+
+    if serving != Some(zone) {
+        let (unrecorded,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM sites WHERE server_id = $1 AND ssl_enabled \
+             AND ssl_challenge IS NULL \
+             AND (ssl_cert_path = $2 OR (ssl_cert_path IS NULL AND domain = $3)))",
+        )
+        .bind(site.server_id)
+        .bind(format!("/etc/dockpanel/ssl/{zone}/fullchain.pem"))
+        .bind(zone)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| internal_error("dns01 replacement check", e))?;
+
+        if unrecorded || crate::helpers::foreign_cert_issuer(agent, zone).await.is_some() {
+            found.push(zone.to_string());
+        }
+    }
+
+    Ok(found)
+}
+
+/// Tell every other site serving the same wildcard file what is in it now.
+///
+/// A zone wildcard lives in the zone's directory and several sites can point at
+/// it, the zone's own site among them. A row left saying `http-01` renews with a
+/// single-name order over that file, and every other name in the zone then gets a
+/// certificate that does not cover it. Copying the expiry as well stops each of
+/// those rows from ordering the same certificate again.
+pub(crate) async fn share_wildcard_certificate(pool: &sqlx::PgPool, site_id: Uuid) {
+    // `updated_at` is left alone: the hourly certificate limit counts rows by it,
+    // and these rows were not issued anything.
+    if let Err(e) = sqlx::query(
+        "UPDATE sites s SET ssl_challenge = o.ssl_challenge, \
+         ssl_cert_subject = o.ssl_cert_subject, ssl_wildcard = o.ssl_wildcard, \
+         ssl_dns_zone_id = o.ssl_dns_zone_id, ssl_expiry = o.ssl_expiry, \
+         ssl_profile = o.ssl_profile, ssl_renewal_at = NULL, ssl_renewal_checked_at = NULL \
+         FROM sites o \
+         WHERE o.id = $1 AND o.ssl_wildcard AND o.ssl_challenge = 'dns-01' \
+         AND s.id <> o.id AND s.server_id = o.server_id AND s.ssl_enabled \
+         AND (s.ssl_cert_path = o.ssl_cert_path \
+              OR (s.ssl_cert_path IS NULL AND s.domain = o.ssl_cert_subject))",
+    )
+    .bind(site_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!("Could not record the shared wildcard on the other sites serving it: {e}");
+    }
+}
+
 /// POST /api/sites/{id}/ssl/dns01 — Provision SSL via DNS-01 challenge (Cloudflare).
-/// Supports wildcard certificates when wildcard=true.
+/// Supports wildcard certificates when wildcard=true, which is also the one order
+/// accepted for a site that already has SSL.
 pub async fn provision_dns01(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
@@ -469,7 +567,12 @@ pub async fn provision_dns01(
         return Err(err(StatusCode::BAD_REQUEST, "Site must be active"));
     }
 
-    if site.ssl_enabled {
+    let wildcard = body.get("wildcard").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // A site that has a certificate may move to its zone's wildcard (#191).
+    // Nothing else is ordered over a live certificate here: a single-name order
+    // could narrow a file other sites serve.
+    if site.ssl_enabled && (!wildcard || site.ssl_wildcard == Some(true)) {
         return Err(err(StatusCode::CONFLICT, "SSL is already enabled"));
     }
 
@@ -490,7 +593,6 @@ pub async fn provision_dns01(
         ));
     }
 
-    let wildcard = body.get("wildcard").and_then(|v| v.as_bool()).unwrap_or(false);
     // The operator's explicit intent to replace a certificate this product did
     // not issue — see `ProvisionQuery::force` on the HTTP-01 sibling above.
     let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -514,6 +616,38 @@ pub async fn provision_dns01(
             StatusCode::PRECONDITION_FAILED,
             "No Cloudflare DNS zone found for this domain. Add it in DNS management first.",
         ))?;
+
+    // Refused before the order: the certificate would be issued, installed on this
+    // site and rejected by every browser.
+    if wildcard && !wildcard_covers(&zone.domain, &site.domain) {
+        return Err(err(
+            StatusCode::PRECONDITION_FAILED,
+            &format!(
+                "A wildcard for {zone} covers {zone} and names one level below it, so it \
+                 would not cover {domain}.",
+                zone = zone.domain,
+                domain = site.domain
+            ),
+        ));
+    }
+
+    if wildcard && !force {
+        let replaced = unrecorded_certificates(&state.db, &agent, &site, &zone.domain).await?;
+        if !replaced.is_empty() {
+            return Err(err_coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!(
+                    "DockPanel has no record of issuing the certificate on {names}. A \
+                     wildcard would replace it with a Let's Encrypt certificate for {zone} \
+                     and *.{zone}, and any other name the old one covers would stop being \
+                     covered.",
+                    names = replaced.join(" and "),
+                    zone = zone.domain
+                ),
+                CODE_FOREIGN_CERTIFICATE,
+            ));
+        }
+    }
 
     let cf_zone_id = zone.cf_zone_id.as_deref()
         .ok_or_else(|| err(StatusCode::PRECONDITION_FAILED, "Zone has no Cloudflare zone ID"))?;
@@ -610,6 +744,10 @@ pub async fn provision_dns01(
     .execute(&state.db)
     .await
     .map_err(|e| internal_error("dns01 update", e))?;
+
+    if wildcard {
+        share_wildcard_certificate(&state.db, id).await;
+    }
 
     rebuild_vhost_after_ssl(&state, &agent, id).await;
 
@@ -894,8 +1032,13 @@ pub(crate) async fn record_renewal_provenance(
     // permanently uncorrectable. Found by driving a real box, not by reading.
     //
     // `Dns01` still returns: a wildcard's path names the ZONE, which is correct,
-    // and repointing it at the site would be the defect inverted.
+    // and repointing it at the site would be the defect inverted. A renewed
+    // wildcard is recorded on the other sites serving it first.
     let (record_provenance, losing) = match plan {
+        crate::helpers::RenewalPlan::Dns01 { wildcard: true, .. } => {
+            share_wildcard_certificate(pool, site_id).await;
+            return;
+        }
         crate::helpers::RenewalPlan::Http01 { record_challenge: true } => (true, None),
         crate::helpers::RenewalPlan::Http01 { record_challenge: false } => (false, None),
         crate::helpers::RenewalPlan::LastResortHttp01 { losing } => (true, Some(losing.clone())),
@@ -1750,5 +1893,32 @@ mod dns01_message_tests {
         );
         assert_eq!(e.0.as_u16(), 502);
         assert!(message(e).contains("Reference:"));
+    }
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::{cert_dir_name, wildcard_covers};
+
+    #[test]
+    fn a_wildcard_covers_the_zone_and_one_label_below_it() {
+        assert!(wildcard_covers("example.com", "example.com"));
+        assert!(wildcard_covers("example.com", "app.example.com"));
+        assert!(wildcard_covers("example.co.uk", "app.example.co.uk"));
+    }
+
+    #[test]
+    fn a_wildcard_does_not_cover_deeper_or_foreign_names() {
+        assert!(!wildcard_covers("example.com", "a.dev.example.com"));
+        assert!(!wildcard_covers("example.com", "badexample.com"));
+        assert!(!wildcard_covers("example.com", ".example.com"));
+        assert!(!wildcard_covers("example.com", "example.org"));
+    }
+
+    #[test]
+    fn the_serving_directory_comes_from_the_stored_path() {
+        let stored = "/etc/dockpanel/ssl/example.com/fullchain.pem";
+        assert_eq!(cert_dir_name(Some(stored), "app.example.com"), "example.com");
+        assert_eq!(cert_dir_name(None, "app.example.com"), "app.example.com");
     }
 }

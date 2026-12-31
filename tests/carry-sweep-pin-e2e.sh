@@ -182,8 +182,10 @@ has "B5 it answers 422, not a passthrough" "$F_BSSL" \
 # which are different sentences because they are different parties.
 # FIVE since v2.145.0 — the DNS-01 renewal that cannot reach its Cloudflare zone
 # refuses rather than silently re-ordering over HTTP-01.
+# SIX since #191 — a wildcard that would replace a certificate the panel has no
+# record of issuing asks first.
 # ⚠ `ssl-controls` F10b pins this SAME literal in this SAME file. Both move together.
-eq "B5b and every refusal that earns a 422 keeps one" "$(occ "$F_BSSL" "StatusCode::UNPROCESSABLE_ENTITY,")" 5
+eq "B5b and every refusal that earns a 422 keeps one" "$(occ "$F_BSSL" "StatusCode::UNPROCESSABLE_ENTITY,")" 6
 # ⛔ #662. The compatibility path puts this sentence in front of a local agent
 # fault too, so it must name no cause — and must never say "try again", which on
 # a rate-limited order is the one instruction that makes it worse.

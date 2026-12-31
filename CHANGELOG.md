@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a site that already has SSL can switch to a wildcard certificate (#191)
+
+The "Wildcard certificate" button was shown only while a site had no SSL, and the API answered `SSL is already enabled`. Since new sites get a certificate on their own, there was in practice no way to reach it. The site page now offers "Switch to a wildcard certificate" (Cloudflare DNS-01).
+
+- If DockPanel has no record of issuing the certificate it would replace (an uploaded one, including one from your own Let's Encrypt client), it says so and asks first.
+- A name deeper than one level (`a.dev.example.com` under `example.com`) is refused before anything is ordered, because `*.example.com` does not cover it. This also applies to sites without SSL.
+- Every site serving the same wildcard file is recorded as such, so none of them later renews it as a single-name certificate and leaves the others uncovered.
+
 ## [2.274.0] - 2026-12-31
 
 ### Changed — a Git Deploy builds with the repository's own Dockerfile

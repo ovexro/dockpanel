@@ -19,6 +19,7 @@ interface Site {
   php_version: string | null;
   ssl_enabled: boolean;
   ssl_expiry: string | null;
+  ssl_wildcard: boolean | null;
   rate_limit: number | null;
   max_upload_mb: number;
   bandwidth_quota_mb: number | null;
@@ -1145,6 +1146,22 @@ export default function SiteDetail() {
                       </button>
                       <p className="mt-1 text-xs text-dark-400">
                         Paste a certificate and private key you already hold. You renew it yourself.
+                      </p>
+                    </div>
+                  )}
+                  {site.status === "active" && !site.ssl_wildcard && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleProvisionDns01(true)}
+                        disabled={dns01Loading || forcingSsl}
+                        className="text-xs text-dark-300 hover:text-dark-100 underline decoration-dotted underline-offset-2 transition-colors disabled:opacity-50"
+                      >
+                        {dns01Loading ? "Provisioning wildcard..." : "Switch to a wildcard certificate"}
+                      </button>
+                      <p className="mt-1 text-xs text-dark-400">
+                        One certificate for the Cloudflare zone and every name one level below it,
+                        renewed automatically. Needs the zone under DNS management.
                       </p>
                     </div>
                   )}

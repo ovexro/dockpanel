@@ -1045,6 +1045,11 @@ async fn auto_renew_ssl(pool: &PgPool, agents: &AgentRegistry) {
                 .ok()
                 .flatten();
         let Some(full) = full else { continue };
+        // The list was read before this pass renewed anything. A site sharing a
+        // wildcard already renewed above has its new expiry by now.
+        if full.ssl_expiry != Some(*ssl_expiry) {
+            continue;
+        }
         let days_remaining = (*ssl_expiry - now).num_days();
         let plan = crate::helpers::renewal_plan(pool, &full, Some(days_remaining)).await;
 
