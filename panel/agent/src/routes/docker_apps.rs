@@ -12,6 +12,7 @@ use super::{is_valid_container_id, is_valid_domain, is_valid_name, AppState};
 use crate::routes::nginx::SiteConfig;
 use crate::services::compose;
 use crate::services::docker_apps;
+use crate::services::kept_volumes;
 use crate::services::{nginx, ownership, ssl};
 
 #[derive(Deserialize)]
@@ -1584,7 +1585,16 @@ async fn compose_deploy(
         }
     };
 
-    let result = compose::deploy_compose(&services, body.stack_id.as_deref()).await;
+    let kept = match body.stack_id.as_deref() {
+        None => Vec::new(),
+        Some(id) => kept_volumes::load(std::path::Path::new(kept_volumes::DIR), id).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?,
+    };
+    let result = compose::deploy_compose(&services, body.stack_id.as_deref(), &kept).await;
     let mut response = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({}));
 
     // Only front a stack that actually came up. Writing a vhost to a dead
@@ -1618,6 +1628,9 @@ struct StackActionRequest {
     /// The domain this stack was exposed on, so `remove` can take the vhost and
     /// certificates down with it. Absent for a stack that was never exposed.
     domain: Option<String>,
+    /// The `remove` is the first half of a redeploy, not the end of the stack.
+    #[serde(default)]
+    keep_volumes: bool,
 }
 
 /// POST /apps/stack/action — Perform a lifecycle action on all containers in a stack.
@@ -1644,7 +1657,18 @@ async fn stack_action(
         .filter(|a| a.stack_id.as_deref() == Some(&body.stack_id))
         .collect();
 
+    let failed = |e: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    };
+    let keep = body.action == "remove" && body.keep_volumes;
+
     if stack_containers.is_empty() {
+        if body.action == "remove" && !keep {
+            compose::discard_kept_volumes(&body.stack_id).await.map_err(failed)?;
+        }
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "No containers found for this stack" })),
@@ -1667,6 +1691,16 @@ async fn stack_action(
         }
     }
 
+    // Written down before the first removal, and nothing is removed if that fails.
+    if keep {
+        let mut held = Vec::new();
+        for app in &stack_containers {
+            held.extend(compose::held_volumes(&app.container_id).await.map_err(failed)?);
+        }
+        kept_volumes::record(std::path::Path::new(kept_volumes::DIR), &body.stack_id, held)
+            .map_err(failed)?;
+    }
+
     let mut results = Vec::new();
     for app in &stack_containers {
         let cid = &app.container_id;
@@ -1674,6 +1708,9 @@ async fn stack_action(
             "start" => docker_apps::start_app(cid).await.map(|_| "started"),
             "stop" => docker_apps::stop_app(cid).await.map(|_| "stopped"),
             "restart" => docker_apps::restart_app(cid).await.map(|_| "restarted"),
+            "remove" if keep => docker_apps::remove_app_keeping_volumes(cid)
+                .await
+                .map(|_| "removed"),
             "remove" => docker_apps::remove_app(cid).await.map(|_| "removed"),
             _ => unreachable!(),
         };
@@ -1686,6 +1723,14 @@ async fn stack_action(
             },
             "error": result.err(),
         }));
+    }
+
+    // Only once every container is gone: a volume still in use cannot be deleted,
+    // and forgetting the record would leave it with nothing pointing at it.
+    if body.action == "remove" && !keep && results.iter().all(|r| r["status"] == "removed") {
+        if let Err(e) = compose::discard_kept_volumes(&body.stack_id).await {
+            tracing::warn!("Stack {}: {e}", body.stack_id);
+        }
     }
 
     let mut response = serde_json::json!({

@@ -27,6 +27,7 @@ pub mod git_build;
 pub mod image_optimize;
 pub mod host_env;
 pub mod image_scanner;
+pub mod kept_volumes;
 pub mod logs;
 pub mod sbom_scanner;
 pub mod migration;

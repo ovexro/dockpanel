@@ -27,6 +27,7 @@
 //! It now waits for the container to still be up and hands back the log tail
 //! when it is not.
 
+use super::kept_volumes::{self, KeptVolume};
 use bollard::container::{
     Config, CreateContainerOptions, LogOutput, LogsOptions, NetworkingConfig, StartContainerOptions,
 };
@@ -702,9 +703,45 @@ pub async fn remove_stack_network(stack_id: Option<&str>) {
 
 /// Deploy all services from a parsed compose file.
 /// If `stack_id` is provided, all containers get a `dockpanel.stack_id` label.
+/// The unnamed volumes a stack container holds, under its service key.
+pub async fn held_volumes(container_id: &str) -> Result<Vec<KeptVolume>, String> {
+    let docker = Docker::connect_with_local_defaults()
+        .map_err(|e| format!("Docker connect failed: {e}"))?;
+    let info = docker
+        .inspect_container(container_id, None)
+        .await
+        .map_err(|e| format!("Failed to inspect container: {e}"))?;
+    let Some(service) = info
+        .config
+        .and_then(|c| c.labels)
+        .and_then(|mut l| l.remove("dockpanel.compose.service"))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(super::docker_apps::unnamed_volumes(info.mounts.as_deref())
+        .into_iter()
+        .map(|(volume, path, _)| KeptVolume { service: service.clone(), path, volume })
+        .collect())
+}
+
+/// The stack is gone for good: delete what its earlier redeploys kept.
+pub async fn discard_kept_volumes(stack_id: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(kept_volumes::DIR);
+    let kept = kept_volumes::load(dir, stack_id)?;
+    if !kept.is_empty() {
+        let docker = Docker::connect_with_local_defaults()
+            .map_err(|e| format!("Docker connect failed: {e}"))?;
+        for k in kept {
+            super::docker_apps::remove_unnamed_volume(&docker, &k.volume).await;
+        }
+    }
+    kept_volumes::forget(dir, stack_id)
+}
+
 pub async fn deploy_compose(
     services: &[ComposeService],
     stack_id: Option<&str>,
+    kept: &[KeptVolume],
 ) -> ComposeDeployResult {
     let network = stack_network_name(stack_id);
 
@@ -744,7 +781,7 @@ pub async fn deploy_compose(
     let mut results = Vec::new();
 
     for svc in services {
-        match deploy_service(&docker, svc, stack_id, &network).await {
+        match deploy_service(&docker, svc, stack_id, &network, kept).await {
             Ok(container_id) => {
                 results.push(ServiceDeployResult {
                     name: svc.name.clone(),
@@ -814,6 +851,7 @@ async fn deploy_service(
     svc: &ComposeService,
     stack_id: Option<&str>,
     network: &str,
+    kept: &[KeptVolume],
 ) -> Result<String, DeployFailure> {
     super::docker_apps::pull_for_create(
         docker,
@@ -916,6 +954,27 @@ async fn deploy_service(
             bind = format!("{}:{}", bind, opts);
         }
         binds.push(bind);
+    }
+
+    // What this service's last container held for its image's `VOLUME` paths. A
+    // mount the YAML now names for the same path wins.
+    let mounted = super::docker_apps::mounted_destinations(&bollard::service::HostConfig {
+        binds: Some(binds.clone()),
+        ..Default::default()
+    });
+    for k in kept.iter().filter(|k| k.service == svc.key) {
+        if mounted.iter().any(|m| m.trim_end_matches('/') == k.path) {
+            continue;
+        }
+        match docker.inspect_volume(&k.volume).await {
+            Ok(_) => binds.push(format!("{}:{}", k.volume, k.path)),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
+                tracing::warn!("Service {}: kept volume {} is gone", svc.key, k.volume);
+            }
+            Err(e) => {
+                return Err(format!("Cannot check kept volume {}: {e}", k.volume).into());
+            }
+        }
     }
 
     // Restart policy
@@ -1523,5 +1582,57 @@ services:
 
         let bad = "services:\n  a:\n    image: x:1\n    environment:\n      <<: nope\n";
         assert!(parse_compose(bad, None).is_err());
+    }
+
+    /// A stack edit, the three recreate doors and the removal, on the local daemon:
+    ///   cargo test stack_edit_keeps -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "creates real containers from postgres:17-alpine"]
+    async fn stack_edit_keeps_the_data_of_an_image_volume() {
+        use super::super::docker_apps::{
+            change_container_image, remove_app, remove_app_keeping_volumes, update_app, update_env,
+        };
+        let id = Some("test-stack");
+        let yaml = "services:\n  db:\n    image: postgres:17-alpine\n    environment:\n      \
+                    POSTGRES_PASSWORD: x\n";
+        let services = parse_compose(yaml, id).expect("parse");
+        let name = services[0].name.clone();
+        let exec = |script: &str| {
+            let out = std::process::Command::new("docker")
+                .args(["exec", &name, "sh", "-c", script])
+                .output()
+                .expect("docker exec");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let first = deploy_compose(&services, id, &[]).await.services.remove(0);
+        assert_eq!(first.status, "running", "{:?}", first.error);
+        exec("echo kept > /var/lib/postgresql/data/marker");
+
+        let held = held_volumes(&first.container_id).await.expect("held");
+        assert_eq!(held.len(), 1, "{held:?}");
+        remove_app_keeping_volumes(&first.container_id).await.expect("remove");
+        let second = deploy_compose(&services, id, &held).await.services.remove(0);
+        assert_eq!(second.status, "running", "{:?}", second.error);
+        let after_edit = exec("cat /var/lib/postgresql/data/marker");
+
+        let env = HashMap::from([("EXTRA".to_string(), "1".to_string())]);
+        let third = update_env(&second.container_id, env).await.expect("env");
+        let after_env = exec("cat /var/lib/postgresql/data/marker");
+        let fourth = change_container_image(&third, "postgres:17-alpine").await.expect("version");
+        let after_version = exec("cat /var/lib/postgresql/data/marker");
+        let fifth = update_app(&fourth).await.expect("update").container_id;
+        let after_update = exec("cat /var/lib/postgresql/data/marker");
+
+        remove_app(&fifth).await.expect("cleanup");
+        remove_stack_network(id).await;
+        let docker = Docker::connect_with_local_defaults().expect("docker");
+        let left = docker.inspect_volume(&held[0].volume).await.is_ok();
+
+        assert_eq!(
+            [after_edit, after_env, after_version, after_update],
+            ["kept"; 4]
+        );
+        assert!(!left, "removing the app must delete the volume it held");
     }
 }

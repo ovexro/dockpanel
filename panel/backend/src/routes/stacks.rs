@@ -1133,9 +1133,18 @@ pub async fn update(
                 "stack_id": id.to_string(),
                 "action": "remove",
                 "domain": vacating,
+                "keep_volumes": true,
             })),
         )
         .await;
+    // A 500 is the agent refusing before it removed anything: it could not write
+    // down which volumes to give the new containers.
+    let removed = match removed {
+        Err(e @ crate::services::agent::AgentError::Status(500, _)) => {
+            return Err(agent_error("Stack redeploy", e));
+        }
+        other => other,
+    };
 
     // These come straight back under the SAME names, which is why the engine's
     // absence sweep cannot help here: the container is gone and replaced inside
@@ -1336,7 +1345,11 @@ async fn restore_previous(
     let removed = agent
         .post(
             "/apps/stack/action",
-            Some(serde_json::json!({ "stack_id": id.to_string(), "action": "remove" })),
+            Some(serde_json::json!({
+                "stack_id": id.to_string(),
+                "action": "remove",
+                "keep_volumes": true,
+            })),
         )
         .await;
 

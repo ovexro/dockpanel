@@ -5150,6 +5150,61 @@ pub(crate) async fn migrate_unmounted_volumes(
     Ok(migrated)
 }
 
+/// Docker names a volume it creates on its own with 64 hex characters, on every version.
+pub(crate) fn is_unnamed_volume(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The unnamed volumes among a container's mounts: (name, destination, writable).
+pub(crate) fn unnamed_volumes(
+    mounts: Option<&[bollard::models::MountPoint]>,
+) -> Vec<(String, String, bool)> {
+    mounts
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m.typ == Some(bollard::models::MountPointTypeEnum::VOLUME))
+        .filter_map(|m| {
+            let name = m.name.clone().filter(|n| is_unnamed_volume(n))?;
+            Some((name, m.destination.clone()?, m.rw.unwrap_or(true)))
+        })
+        .collect()
+}
+
+/// Bind the old container's unnamed volumes into the replacement's `HostConfig`.
+///
+/// An image's `VOLUME` path that nothing else mounts gets such a volume, and the
+/// `HostConfig` the recreate doors copy does not mention it. So the replacement was
+/// given a new, empty one, and the app came back without its data.
+///
+/// `skip` is the paths the caller is about to migrate onto a bind mount.
+pub(crate) fn carry_unnamed_volumes(
+    mounts: Option<&[bollard::models::MountPoint]>,
+    host_config: &mut bollard::service::HostConfig,
+    skip: &[&str],
+) {
+    let taken = mounted_destinations(host_config);
+    for (name, dest, writable) in unnamed_volumes(mounts) {
+        if skip.contains(&dest.as_str()) || taken.iter().any(|t| t.trim_end_matches('/') == dest) {
+            continue;
+        }
+        let mode = if writable { "" } else { ":ro" };
+        host_config
+            .binds
+            .get_or_insert_default()
+            .push(format!("{name}:{dest}{mode}"));
+    }
+}
+
+/// Delete a volume that was bound by name, which `docker rm -v` therefore leaves.
+/// Docker refuses while another container still uses it, and that refusal stands.
+pub(crate) async fn remove_unnamed_volume(docker: &Docker, name: &str) {
+    use bollard::errors::Error::DockerResponseServerError as Refused;
+    match docker.remove_volume(name, None).await {
+        Ok(()) | Err(Refused { status_code: 404, .. }) => {}
+        Err(e) => tracing::warn!("Volume {name} was not removed: {e}"),
+    }
+}
+
 /// Does this container hold state that a second copy of it would fight over?
 ///
 /// Blue-green starts the replacement while the original is still serving, and only
@@ -5173,8 +5228,8 @@ pub(crate) fn shares_persistent_state(host_config: &bollard::service::HostConfig
     let has_binds = host_config.binds.as_ref().is_some_and(|b| !b.is_empty());
     let has_mounts = host_config.mounts.as_ref().is_some_and(|m| !m.is_empty());
     // `volumes_from` points at another container's mounts, which are shared by
-    // definition. Anonymous volumes are deliberately NOT counted: Docker gives the
-    // replacement its own, so there is nothing for the two to contend over.
+    // definition. An unnamed volume is a bind by the time this is asked, because
+    // `carry_unnamed_volumes` has handed it to the replacement.
     let has_volumes_from = host_config
         .volumes_from
         .as_ref()
@@ -5627,6 +5682,7 @@ pub async fn update_app(container_id: &str) -> Result<UpdateResult, String> {
     // BEFORE choosing a strategy: migrating needs the container stopped, which only the
     // stop/start path gives us.
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
 
     // Check if this app has a domain (nginx reverse proxy) for blue-green
     let domain = config
@@ -5897,6 +5953,7 @@ pub async fn change_container_image(container_id: &str, new_image: &str) -> Resu
     let old_image = config.image.clone().unwrap_or_default();
     let app_name = app_data_name(config.labels.as_ref(), &name);
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
     // Read the override off the template label rather than carrying the old container's
     // resolved Cmd forward: the resolved one may be the OLD image's default, and pinning
     // that onto a new image is the very thing this path deliberately avoids.
@@ -6183,6 +6240,7 @@ pub async fn update_env(
     let image = config.image.clone().unwrap_or_default();
     let app_name = app_data_name(config.labels.as_ref(), &name);
     let unmounted = unmounted_declared_volumes(&config, &host_config);
+    carry_unnamed_volumes(info.mounts.as_deref(), &mut host_config, &unmounted);
 
     // Build new env list, carrying over anything the caller sent back masked.
     let (mut env_list, kept) = merge_env_preserving_masked(&new_env, config.env.as_deref().unwrap_or(&[]));
@@ -6291,12 +6349,25 @@ pub async fn update_env(
 
 /// Stop and remove an app container, optionally removing its volumes.
 pub async fn remove_app(container_id: &str) -> Result<(), String> {
+    remove_app_container(container_id, false).await
+}
+
+/// For a container that is about to be redeployed: its unnamed volumes stay.
+pub(crate) async fn remove_app_keeping_volumes(container_id: &str) -> Result<(), String> {
+    remove_app_container(container_id, true).await
+}
+
+async fn remove_app_container(container_id: &str, keep_volumes: bool) -> Result<(), String> {
     let docker =
         Docker::connect_with_local_defaults().map_err(|e| format!("Docker connect failed: {e}"))?;
 
     // Read before removal — there is nothing left to ask afterwards, and this
     // is how the app's sidecar (if any) gets found and torn down alongside it.
     let app_name = current_app_name(&docker, container_id).await;
+    let unnamed = match docker.inspect_container(container_id, None).await {
+        Ok(info) if !keep_volumes => unnamed_volumes(info.mounts.as_deref()),
+        _ => Vec::new(),
+    };
 
     // Stop first (ignore error if already stopped)
     docker
@@ -6304,17 +6375,28 @@ pub async fn remove_app(container_id: &str) -> Result<(), String> {
         .await
         .ok();
 
+    let disposition = if keep_volumes {
+        RemoveContainerOptions {
+            v: false,
+            force: true,
+            ..Default::default()
+        }
+    } else {
+        RemoveContainerOptions {
+            v: true,
+            force: true,
+            ..Default::default()
+        }
+    };
     docker
-        .remove_container(
-            container_id,
-            Some(RemoveContainerOptions {
-                v: true,
-                force: true,
-                ..Default::default()
-            }),
-        )
+        .remove_container(container_id, Some(disposition))
         .await
         .map_err(|e| format!("Failed to remove container: {e}"))?;
+
+    // One an earlier recreate carried over is bound by name, so `v` passes it by.
+    for (volume, _, _) in unnamed {
+        remove_unnamed_volume(&docker, &volume).await;
+    }
 
     if let Some(name) = app_name {
         app_sidecar::teardown(&name).await;
@@ -8250,9 +8332,9 @@ mod tests {
     /// An image may declare a path persistent on its own account. Docker honours that by
     /// creating an anonymous volume for any such path the container does not otherwise
     /// mount — and every recreate door builds the replacement from the original's
-    /// `HostConfig`, which carries binds and knows nothing about anonymous volumes. So the
-    /// replacement gets a brand-new empty one and the old one is orphaned: the app comes
-    /// back at first-run state with its data still on the disk and nothing pointing at it.
+    /// `HostConfig`, which carries binds and knows nothing about anonymous volumes. The
+    /// replacement got a brand-new empty one until `carry_unnamed_volumes`; the data still
+    /// sits under a random name that no backup or folder of the panel's points at.
     /// That is #110's mechanism again, arriving through the image rather than through the
     /// catalogue, and the entries for two templates already fixed this way say so in their
     /// own rows above the catalogue.
@@ -8278,10 +8360,10 @@ mod tests {
          listener uploads and the whole database are at stake, and whether the parent bind \
          covers the children is exactly what this run answers",
         "localai | models, data, configuration and backends are all declared by the image \
-         and none is bound. A downloaded model set runs to tens of gigabytes and is fetched \
-         again after every recreate",
+         and none is bound. A downloaded model set runs to tens of gigabytes and sits outside \
+         the app's folder",
         "huginn | the image bundles its own MySQL and the catalogue binds nothing at all, so \
-         the entire database is anonymous and every recreate starts an empty one",
+         the entire database is in an anonymous volume",
         "gitness | every repository lives under /git, which the image declares and the \
          catalogue does not bind. Only the /data path is bound",
         "immich | the image declares /data while the catalogue binds the upload directory \
@@ -8289,11 +8371,11 @@ mod tests {
         "mattermost | operator-installed plugins live in the two plugin directories, both \
          declared by the image and neither bound",
         "paperless-ngx | the consume drop folder and the export directory are declared by \
-         the image and unbound, so a document waiting to be ingested does not survive",
+         the image and unbound, so a document waiting to be ingested is outside the app's folder",
         "plausible | the image declares /var/lib/plausible and the catalogue does not bind it",
         "wikijs | page content is declared by the image at a path the catalogue does not bind",
-        "filebrowser | the image declares /config, which the catalogue does not bind, so the \
-         server's own configuration resets",
+        "filebrowser | the image declares /config, which the catalogue does not bind: the \
+         server's own configuration",
         "influxdb | the image declares its configuration directory and the catalogue binds \
          only the data",
         "mongo | the config-server metadata directory is declared by the image; the data \
@@ -8651,7 +8733,7 @@ mod tests {
         );
         assert!(
             anon_unlisted.is_empty(),
-            "{} template(s) put data in an anonymous volume that no recreate carries \
+            "{} template(s) put data in an anonymous volume, outside the app's own folder \
              across, and are not recorded as doing so. Every one of these loses whatever \
              is at that path the next time its operator presses Update — declare the path \
              in the template, or record it with what is actually lost:\n  {}",

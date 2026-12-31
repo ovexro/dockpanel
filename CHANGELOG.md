@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — editing a stack deleted the data in its images' own volumes
+
+Many images declare a `VOLUME` for their data (`postgres`, for one). If your compose file did not mount something at that path, Docker kept the data in an unnamed volume, and editing the stack **deleted that volume** and started the service on an empty one. This also happened on an edit that only changed an environment variable, and when a failed edit restored the previous definition.
+
+- A stack edit now mounts each service's unnamed volumes back into its new container, including after an edit that failed for that service, or one that removed it and a later one that added it back.
+- Update, Version and environment edits of a container keep its unnamed volumes too. Before, the data stayed on disk and the new container got an empty volume. A container that has one now updates by stop and start, not blue-green, so two copies never write to it at once.
+- Deleting the app or the stack still deletes these volumes.
+- Data already lost to a stack edit cannot be recovered. Data left behind by an Update, Version or environment edit is still on the server: `docker volume ls -f dangling=true` lists the candidates.
+- On servers added as remote agents, update the agent too: an older one still deletes the volume.
+- A named volume in your compose file is still the clearer choice: you can find it by name.
+
 ## [2.274.1] - 2026-12-31
 
 ### Fixed — a site that already has SSL can switch to a wildcard certificate (#191)
