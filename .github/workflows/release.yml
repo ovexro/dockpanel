@@ -134,10 +134,19 @@ jobs:
       # Zig's bundled clang as the C cross-compiler, which builds aws-lc-sys (the
       # only C dependency in the tree) statically for both musl targets from a
       # single x86_64 runner. The rest of the TLS stack is pure rustls.
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
+      # Zig comes from the official `ziglang` package on PyPI, pinned by hash. A
+      # setup action picks a community mirror at random, and a dead one cost 7
+      # minutes in 3 of the last 29 releases. The wheel's compiler and library are
+      # byte for byte those of ziglang.org's 0.13.0 tarball (compared 2026-12-31).
+      - name: Install Zig (PyPI, pinned by hash)
+        run: |
+          set -euo pipefail
+          echo "ziglang==0.13.0 --hash=sha256:3ce0c9f16547e5d61b32e0d226926e9a2552ef4b91fccf7ab5ea1a623a77824b" > "$RUNNER_TEMP/zig.txt"
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary :all: -r "$RUNNER_TEMP/zig.txt"
+          zig=$(echo "$RUNNER_TEMP"/zig/lib/python3*/site-packages/ziglang/zig)
+          "$zig" version
+          echo "CARGO_ZIGBUILD_ZIG_PATH=$zig" >> "$GITHUB_ENV"
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
