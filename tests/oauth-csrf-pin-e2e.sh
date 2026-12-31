@@ -190,7 +190,7 @@ if S=$(subj "$OAUTH"); then
     # it runs. Anchor against the user lookup, the earliest point email trust
     # starts mattering.
     o_gate=$(first_offset "$CALLBODY" 'if !email_verified')
-    o_lookup=$(first_offset "$CALLBODY" 'SELECT \* FROM users WHERE email = \$1')
+    o_lookup=$(first_offset "$CALLBODY" 'crate::helpers::USER_BY_EMAIL')
     if [ -n "$o_gate" ] && [ -n "$o_lookup" ] && [ "$o_gate" -lt "$o_lookup" ]; then
       ok "B4 the verification gate runs BEFORE the user is looked up or created, not after"
     else

@@ -66,7 +66,7 @@ dockpanel security firewall deny 3306/tcp from 0.0.0.0/0
 
 ## WAF rules (OWASP Core Rule Set)
 
-Turning the WAF on (Settings → Services → WAF) installs ModSecurity and the OWASP Core Rule Set. The card shows the installed rule version, for example `CRS 4.25.2`.
+Turning the WAF on (Settings → Services → WAF) installs ModSecurity and the OWASP Core Rule Set. The card shows the installed rule version, for example `CRS 4.25.3`.
 
 Each DockPanel release carries one pinned rule version, from one minor line, so a rule update is a patch fix and not a different rule set. When the installed rules are older than that, the card says so and offers **Update rules**:
 

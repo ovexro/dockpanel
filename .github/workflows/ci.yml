@@ -81,9 +81,20 @@ jobs:
       - name: Run tests
         run: cd integrations/github-action && npm test
 
+  # One job per crate. The four have no workspace and no shared target folder, so
+  # building them in one job only added their times up (9 to 16 minutes, most of
+  # it the agent and the API waiting for each other).
   build-rust:
-    name: Build (Rust)
+    name: Build (Rust, ${{ matrix.crate }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: agent, bin: dockpanel-agent, asset: dockpanel-agent }
+          - { crate: backend, bin: dockpanel-api, asset: dockpanel-api }
+          - { crate: cli, bin: dockpanel, asset: dockpanel-cli }
+          - { crate: mcp, bin: dockpanel-mcp, asset: dockpanel-mcp }
     steps:
       - uses: actions/checkout@v6
 
@@ -98,40 +109,22 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            panel/agent/target/
-            panel/backend/target/
-            panel/cli/target/
-            panel/mcp/target/
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-build-
+            panel/${{ matrix.crate }}/target/
+          key: ${{ runner.os }}-cargo-build-${{ matrix.crate }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-build-${{ matrix.crate }}-
 
-      - name: Build Agent
-        run: cargo build --release --manifest-path panel/agent/Cargo.toml
-
-      - name: Build Backend
-        run: cargo build --release --manifest-path panel/backend/Cargo.toml
-
-      - name: Build CLI
-        run: cargo build --release --manifest-path panel/cli/Cargo.toml
-
-      - name: Build MCP
-        run: cargo build --release --manifest-path panel/mcp/Cargo.toml
+      - name: Build
+        run: cargo build --release --manifest-path panel/${{ matrix.crate }}/Cargo.toml
 
       # The release generates these; run it here so a break shows before a tag.
-      - name: Generate SBOMs
-        run: |
-          for d in agent backend cli mcp; do
-            python3 scripts/sbom.py panel/$d dockpanel-$d > /dev/null
-          done
+      - name: Generate SBOM
+        run: python3 scripts/sbom.py panel/${{ matrix.crate }} ${{ matrix.asset }} > /dev/null
 
-      - name: Report binary sizes
+      - name: Report binary size
         run: |
           echo "| Binary | Size |" >> $GITHUB_STEP_SUMMARY
           echo "|--------|------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Agent | $(du -h panel/agent/target/release/dockpanel-agent | cut -f1) |" >> $GITHUB_STEP_SUMMARY
-          echo "| API | $(du -h panel/backend/target/release/dockpanel-api | cut -f1) |" >> $GITHUB_STEP_SUMMARY
-          echo "| CLI | $(du -h panel/cli/target/release/dockpanel | cut -f1) |" >> $GITHUB_STEP_SUMMARY
-          echo "| MCP | $(du -h panel/mcp/target/release/dockpanel-mcp | cut -f1) |" >> $GITHUB_STEP_SUMMARY
+          echo "| ${{ matrix.asset }} | $(du -h panel/${{ matrix.crate }}/target/release/${{ matrix.bin }} | cut -f1) |" >> $GITHUB_STEP_SUMMARY
 
   build-frontend:
     name: Build (Frontend)
@@ -757,8 +750,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # The same cache key as `build-rust` on purpose: this job wants that job's
-      # artifacts, not a second copy of them.
+      # The same cache key as `build-rust`'s backend leg on purpose: this job wants
+      # that job's artifacts, not a second copy of them.
       - name: Cache Rust dependencies
         uses: actions/cache@v5
         with:
@@ -768,8 +761,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             panel/backend/target/
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-build-
+          key: ${{ runner.os }}-cargo-build-backend-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-build-backend-
 
       - name: Build the API
         run: cargo build --release --manifest-path panel/backend/Cargo.toml

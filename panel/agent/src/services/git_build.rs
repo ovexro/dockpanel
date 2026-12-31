@@ -268,7 +268,7 @@ pub async fn build_image(
 
     // Truncate to 100KB
     let output = if output.len() > 100_000 {
-        format!("{}...\n[output truncated]", &output[..100_000])
+        format!("{}...\n[output truncated]", crate::services::clip(&output, 100_000))
     } else {
         output
     };

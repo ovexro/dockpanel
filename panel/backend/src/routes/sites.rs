@@ -801,7 +801,7 @@ pub async fn create(
             let mut ssl_tx = Some(ssl_tx);
             tokio::spawn(async move {
                 // Empty means the contact could not be resolved above; the reason
-                // has already been emitted as a step, so don't burn four retries
+                // has already been emitted as a step, so don't burn retries
                 // against an order the CA is certain to refuse.
                 if ssl_email.is_empty() {
                     if let Some(tx) = ssl_tx.take() {
@@ -809,8 +809,10 @@ pub async fn create(
                     }
                     return;
                 }
-                // Retry SSL with backoff: 3s, 30s, 2m, 5m
-                let delays = [3u64, 30, 120, 300];
+                // Retry SSL with backoff: 3s, 1m, 5m. Let's Encrypt allows five
+                // failed validations per name per hour, so this leaves two for
+                // the operator's own retries once they have fixed the cause.
+                let delays = [3u64, 60, 300];
                 for (i, delay) in delays.iter().enumerate() {
                     tokio::time::sleep(Duration::from_secs(*delay)).await;
                     // Early-exit if SSL was already enabled (e.g. manual provision or
@@ -928,7 +930,9 @@ pub async fn create(
                             return; // Success, stop retrying
                         }
                         Err(e) => {
-                            if i == delays.len() - 1 {
+                            // Asking again while rate limited cannot succeed.
+                            let rate_limited = e.to_string().contains("acme:error:rateLimited");
+                            if i == delays.len() - 1 || rate_limited {
                                 // Last attempt failed. Say WHY — this used to read
                                 // "Skipped", which described neither the four
                                 // attempts that had just happened nor their cause.
@@ -942,6 +946,7 @@ pub async fn create(
                                 if let Some(tx) = ssl_tx.take() {
                                     let _ = tx.send(false);
                                 }
+                                break;
                             } else {
                                 tracing::info!("Auto-SSL attempt {} for {ssl_domain} failed, retrying in {}s", i + 1, delays[i + 1]);
                             }
@@ -4163,9 +4168,11 @@ async fn undo_account_step(
         }
     }
     let others: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(site.id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
@@ -4202,9 +4209,11 @@ pub(crate) async fn remove_site_account(
         return;
     };
     let others: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(site.id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(1); // fail toward NOT removing the shared sshd drop-in
@@ -4504,9 +4513,11 @@ pub async fn disable_sftp(
     let agent = crate::helpers::agent_for_site_server(&state, site.server_id, &site.domain).await?;
 
     let last_sftp_site: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1",
+        "SELECT COUNT(*) FROM sites WHERE sftp_enabled = true AND id != $1 \
+         AND server_id IS NOT DISTINCT FROM $2",
     )
     .bind(id)
+    .bind(site.server_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or((1,)); // fail toward NOT removing the shared sshd drop-in

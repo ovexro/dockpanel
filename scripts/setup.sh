@@ -1630,8 +1630,24 @@ CATCHEOF
     fi
 }
 
+# nginx's default bucket cannot hold a long domain name (GH #264). Same file and
+# contents as the agent's NGINX_NAMES_HASH_CONF (keep in step), written here
+# because a long panel domain fails before the agent ever starts.
+write_names_hash_dropin() {
+    local conf="/etc/nginx/conf.d/00-dockpanel-names-hash.conf"
+    [ -e "$conf" ] && return 0
+    mkdir -p /etc/nginx/conf.d
+    printf '%s\n' '# Managed by DockPanel — room for long domain names' \
+        'server_names_hash_bucket_size 512;' > "$conf"
+    # Refused when the operator's nginx.conf already sets it: theirs stands.
+    if ! nginx -t > /dev/null 2>&1; then
+        rm -f "$conf"
+    fi
+}
+
 configure_nginx() {
     header "Configuring Nginx"
+    write_names_hash_dropin
 
     # Determine nginx group (www-data on Debian, nginx on RHEL)
     if id -g www-data &> /dev/null; then

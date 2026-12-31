@@ -193,7 +193,7 @@ pub async fn login(
     // GAP 68: IP whitelist check — block login from non-whitelisted IPs
     enforce_panel_ip_allowlist(&state.db, &headers).await?;
 
-    let user_opt: Option<User> = sqlx::query_as("SELECT * FROM users WHERE email = $1")
+    let user_opt: Option<User> = sqlx::query_as(crate::helpers::USER_BY_EMAIL)
         .bind(&body.email)
         .fetch_optional(&state.db)
         .await
@@ -733,7 +733,7 @@ pub async fn register(
 
     // Check email uniqueness — return generic success to prevent account enumeration
     let existing: Option<(uuid::Uuid,)> =
-        sqlx::query_as("SELECT id FROM users WHERE email = $1")
+        sqlx::query_as(crate::helpers::USER_ID_BY_EMAIL)
             .bind(&body.email)
             .fetch_optional(&state.db)
             .await
@@ -944,7 +944,7 @@ pub async fn forgot_password(
         "message": "If an account exists with that email, a reset link has been sent.",
     });
 
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE email = $1")
+    let user: Option<User> = sqlx::query_as(crate::helpers::USER_BY_EMAIL)
         .bind(&body.email)
         .fetch_optional(&state.db)
         .await

@@ -798,6 +798,9 @@ pub async fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use aws_lc_rs::signature::KeyPair as _;
 
     fn trust(repo: &str) -> OidcTrust {
         OidcTrust {
@@ -949,13 +952,22 @@ mod tests {
 
     // A real RS256 round trip: the signature, issuer, audience and expiry
     // checks are jsonwebtoken's, but which ones we ask for is ours.
-    const TEST_KEY: &str = include_str!("testdata/oidc_test_key.rsa-private.txt");
-    const TEST_PUB: &str = include_str!("testdata/oidc_test_key.rsa-public.txt");
+    // Made for this run: the repository holds no private key.
+    static TEST_KEY: LazyLock<KeyPair> =
+        LazyLock::new(|| KeyPair::generate(KeySize::Rsa2048).expect("RSA key"));
+
+    fn private_key() -> jsonwebtoken::EncodingKey {
+        let der: Pkcs8V1Der = TEST_KEY.as_der().expect("PKCS#8");
+        let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der.as_ref());
+        let label = "PRIVATE KEY";
+        let pem = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n");
+        jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("private key")
+    }
 
     fn sign(claims: serde_json::Value) -> String {
         let mut h = jsonwebtoken::Header::new(Algorithm::RS256);
         h.kid = Some("test".into());
-        jsonwebtoken::encode(&h, &claims, &jsonwebtoken::EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).unwrap()).unwrap()
+        jsonwebtoken::encode(&h, &claims, &private_key()).unwrap()
     }
 
     fn base() -> serde_json::Value {
@@ -969,7 +981,7 @@ mod tests {
 
     #[test]
     fn signed_token_round_trip() {
-        let key = DecodingKey::from_rsa_pem(TEST_PUB.as_bytes()).unwrap();
+        let key = DecodingKey::from_rsa_der(TEST_KEY.public_key().as_ref());
         let aud = "https://panel.example.com";
         let c = decode_claims(&sign(base()), &key, aud).unwrap();
         assert_eq!(c.repository, "acme/web");

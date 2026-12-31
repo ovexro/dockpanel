@@ -367,36 +367,21 @@ pub fn client_command(
 
 /// Pull the client image once, so a 15-second query never pays for a pull.
 pub async fn ensure_client_image(t: &RemoteTarget) -> Result<(), String> {
-    use bollard::image::CreateImageOptions;
-    use tokio_stream::StreamExt;
     let image = client_image(t);
     let docker = bollard::Docker::connect_with_local_defaults()
         .map_err(|e| format!("Docker connect failed: {e}"))?;
     if docker.inspect_image(&image).await.is_ok() {
         return Ok(());
     }
-    let mut pull = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: image.as_str(),
-            ..Default::default()
-        }),
-        None,
-        None,
-    );
-    let drain = async {
-        while let Some(r) = pull.next().await {
-            if let Err(e) = r {
-                let why = crate::services::docker_apps::docker_error_text(&e);
-                return Err(format!("Could not pull the {image} client image: {why}"));
-            }
-        }
-        Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(PULL_TIMEOUT_SECS), drain)
+    let pull = crate::services::docker_apps::pull_image(&docker, &image, None);
+    match tokio::time::timeout(Duration::from_secs(PULL_TIMEOUT_SECS), pull)
         .await
         .map_err(|_| {
             format!("Pulling the {image} client image took longer than {PULL_TIMEOUT_SECS}s")
-        })?
+        })? {
+        Some(why) => Err(format!("Could not pull the {image} client image: {why}")),
+        None => Ok(()),
+    }
 }
 
 /// Run SQL as `login` over stdin and return what the client printed.

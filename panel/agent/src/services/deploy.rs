@@ -526,7 +526,7 @@ pub async fn run_script(domain: &str, script: &str, as_root: bool) -> Result<(bo
 
     // Truncate to 50KB
     let truncated = if out.len() > 50_000 {
-        format!("{}...\n[output truncated]", &out[..50_000])
+        format!("{}...\n[output truncated]", crate::services::clip(&out, 50_000))
     } else {
         out
     };

@@ -103,17 +103,20 @@ fi
 PROD_SERVICES=$(awk '/^#\[cfg\(test\)\]/{exit} {print}' "$SERVICES")
 CI_COUNT=$(grep -c 'create_image(' <<< "$PROD_SERVICES")
 RCF_COUNT=$(grep -c 'registry_credentials_for(' <<< "$PROD_SERVICES")
-# 3 create_image call sites in docker_apps.rs; registry_credentials_for
-# appears once as its own definition plus once per call site = 4.
-if [ "$CI_COUNT" -eq 3 ]; then
-  ok "C1 docker_apps.rs has 3 production create_image sites (test-only probe excluded)"
+# One create_image site in docker_apps.rs: `pull_image`, which every door calls
+# (it also waits out a registry rate limit). It has to hand on the credentials it
+# was given. registry_credentials_for appears once as its own definition plus
+# once per door = 4.
+PULL=$(flat "$(fnbody "$SERVICES_SRC" "pull_image")")
+if [ "$CI_COUNT" -eq 1 ] && has "$PULL" 'credentials\.clone\(\)'; then
+  ok "C1 docker_apps.rs pulls through one create_image site, which passes the caller's credentials"
 else
-  bad "C1 docker_apps.rs has $CI_COUNT production create_image sites, expected 3 — this suite's count needs updating"
+  bad "C1 docker_apps.rs has $CI_COUNT production create_image sites (expected only pull_image's, with its credentials)"
 fi
 if [ "$RCF_COUNT" -eq 4 ]; then
   ok "C2 registry_credentials_for appears 4 times (1 definition + 3 call sites) — every production pull is wired"
 else
-  bad "C2 registry_credentials_for appears $RCF_COUNT times, expected 4 — a create_image site still passes None"
+  bad "C2 registry_credentials_for appears $RCF_COUNT times, expected 4 — a pull still passes None"
 fi
 
 COMPOSE_SRC=$(code "$COMPOSE")

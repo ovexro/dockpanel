@@ -1446,7 +1446,7 @@ export default function Databases() {
                 <option value="postgres">PostgreSQL 16</option>
                 <option value="mariadb">MariaDB 11</option>
               </select>
-              <p className="text-xs text-dark-300 mt-1">MySQL, MariaDB, or PostgreSQL</p>
+              <p className="text-xs text-dark-300 mt-1">MariaDB works with apps made for MySQL. A MySQL server of your own goes under External servers.</p>
             </div>
             )}
           </div>

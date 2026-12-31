@@ -392,19 +392,30 @@ pub async fn remove(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (domain, agent) = crate::helpers::site_agent_for_caller(&state, id, &claims).await?;
 
-    let deleted = sqlx::query("DELETE FROM crons WHERE id = $1 AND site_id = $2")
+    let owned: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM crons WHERE id = $1 AND site_id = $2")
+            .bind(cron_id)
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("remove crons", e))?;
+    if owned.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "Cron job not found"));
+    }
+
+    // The crontab first: with the row gone and this failed, the job kept running
+    // and nothing listed it any more (GH #263).
+    agent
+        .delete(&format!("/crons/remove/{cron_id}"))
+        .await
+        .map_err(|e| agent_error("Cron removal", e))?;
+
+    sqlx::query("DELETE FROM crons WHERE id = $1 AND site_id = $2")
         .bind(cron_id)
         .bind(id)
         .execute(&state.db)
         .await
         .map_err(|e| internal_error("remove crons", e))?;
-
-    if deleted.rows_affected() == 0 {
-        return Err(err(StatusCode::NOT_FOUND, "Cron job not found"));
-    }
-
-    // Remove from agent crontab
-    let _ = agent.delete(&format!("/crons/remove/{cron_id}")).await;
 
     // Re-sync remaining crons
     sync_crons_to_agent(&state.db, &agent, id).await?;
@@ -485,7 +496,7 @@ pub async fn run_now(
         let alert_message = format!(
             "Cron job '{}' on {} failed with exit code {}.\nCommand: {}\nOutput: {}",
             cron.label, domain, exit_code, cron.command,
-            if output.len() > 500 { &output[..500] } else { output }
+            crate::helpers::clip(output, 500)
         );
 
         // Fire alert via the existing system

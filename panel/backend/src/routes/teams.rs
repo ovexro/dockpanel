@@ -260,7 +260,7 @@ pub async fn invite(
     // Check if already a member
     let existing: Option<(Uuid,)> = sqlx::query_as(
         "SELECT tm.id FROM team_members tm JOIN users u ON u.id = tm.user_id \
-         WHERE tm.team_id = $1 AND u.email = $2",
+         WHERE tm.team_id = $1 AND lower(u.email) = $2",
     )
     .bind(team_id)
     .bind(&email_addr)
@@ -282,7 +282,10 @@ pub async fn invite(
     let token_hash = crate::routes::auth::hash_token(&token);
 
     sqlx::query(
-        "INSERT INTO team_invites (team_id, email, role, token) VALUES ($1, $2, $3, $4)",
+        // Inviting the same address again sends a fresh link.
+        "INSERT INTO team_invites (team_id, email, role, token) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (team_id, email) DO UPDATE \
+         SET role = EXCLUDED.role, token = EXCLUDED.token, expires_at = DEFAULT",
     )
     .bind(team_id)
     .bind(&email_addr)
@@ -302,7 +305,7 @@ pub async fn invite(
     // Send invite email
     let base_url = &state.config.base_url;
     let invite_url = format!("{base_url}/teams/accept?token={token}");
-    let _ = email::send_email(
+    let sent = email::send_email(
         &state.db,
         &email_addr,
         &format!("Invitation to join {} on DockPanel", team_name.0),
@@ -315,6 +318,20 @@ pub async fn invite(
         ),
     )
     .await;
+
+    // The link travels only by mail: unsent, the invitation is of no use.
+    if let Err(e) = sent {
+        tracing::warn!("Team invitation mail to {email_addr} failed: {e}");
+        sqlx::query("DELETE FROM team_invites WHERE token = $1")
+            .bind(&token_hash)
+            .execute(&state.db)
+            .await
+            .map_err(|e| internal_error("invite", e))?;
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            "The invitation email could not be sent. Check the SMTP settings and invite again.",
+        ));
+    }
 
     Ok(Json(serde_json::json!({ "ok": true, "message": "Invitation sent" })))
 }

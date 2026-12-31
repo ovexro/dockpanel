@@ -221,6 +221,7 @@ make_snapshot() {
     printf 'OLD-CLI\n'   > "$dir/src/binaries/dockpanel"
     [ "$with_api" = "yes" ] || rm -f "$dir/src/binaries/dockpanel-api"
     printf 'OLD-ENV\n' > "$dir/src/etc/api.env"
+    printf 'SNAPSHOT-CANARY\n' > "$dir/src/etc/.dockpanel-canary"
 
     {
         echo "CREATE TABLE a (id int);"
@@ -258,6 +259,13 @@ run_restore() {
     printf 'NEW-AGENT\n' > "$base/bin/dockpanel-agent"
     printf 'NEW-CLI\n'   > "$base/bin/dockpanel"
     printf 'NEW-ENV\n'   > "$base/etc/api.env"
+    # Old timestamps, so that any read moves atime under relatime too. The
+    # control file is one the restore does read.
+    printf 'LIVE-CANARY\n' > "$base/etc/.dockpanel-canary"
+    printf 'control\n'     > "$base/etc/control.conf"
+    touch -d '2 days ago' "$base/etc/.dockpanel-canary" "$base/etc/control.conf"
+    CANARY_ATIME="$(stat -c %X "$base/etc/.dockpanel-canary")"
+    CONTROL_ATIME="$(stat -c %X "$base/etc/control.conf")"
 
     ACTIONS="$base/actions.log"; : > "$ACTIONS"
     RES_JSON="$base/state/last-restore.json"
@@ -367,6 +375,22 @@ assert_has  "the detail says nothing changed"   'nothing changed'               
 assert_has  "dockpanel-api WAS restarted — nothing was lost, so nothing is held" \
             'systemctl start dockpanel-api' "$A"
 assert_lacks "and it is NOT reported as left down" 'LEFT STOPPED'                "$J"
+
+echo
+echo "S7 · a restore never reads or overwrites the canary tripwire"
+run_restore canary yes
+E="$SCRATCH/canary/etc"
+# atime first: reading the content below moves it.
+chk "$([ "$(stat -c %X "$E/.dockpanel-canary")" = "$CANARY_ATIME" ] && echo 0 || echo 1)" \
+    "the live canary was not read"
+chk "$([ "$(stat -c %X "$E/control.conf")" != "$CONTROL_ATIME" ] && echo 0 || echo 1)" \
+    "control: a file the restore copies did move its atime"
+chk "$([ "$(cat "$E/.dockpanel-canary")" = "LIVE-CANARY" ] && echo 0 || echo 1)" \
+    "the snapshot's canary did not replace the live one"
+chk "$([ "$(cat "$E/api.env")" = "OLD-ENV" ] && echo 0 || echo 1)" \
+    "the config itself was restored"
+chk "$([ -f "$E.prerestore.0000-canary/api.env" ] && [ ! -e "$E.prerestore.0000-canary/.dockpanel-canary" ] && echo 0 || echo 1)" \
+    "the pre-restore copy holds the config and no canary"
 
 echo
 echo "══ Part 2 · the update path, by source ══════════════════════════════════"

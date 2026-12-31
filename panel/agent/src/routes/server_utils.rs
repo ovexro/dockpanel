@@ -267,7 +267,7 @@ async fn list_ssh_keys() -> Result<Json<serde_json::Value>, ApiErr> {
                 "type": key_type,
                 "fingerprint": fingerprint,
                 "comment": comment,
-                "key": format!("{} {}...", key_type, &key_data[..key_data.len().min(20)]),
+                "key": format!("{} {}...", key_type, crate::services::clip(&key_data, 20)),
             })
         })
         .collect();

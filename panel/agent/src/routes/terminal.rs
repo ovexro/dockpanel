@@ -474,6 +474,13 @@ async fn handle_terminal(mut socket: WebSocket, domain: String, user_email: Stri
         let _ = socket
             .send(Message::Text("Failed to dup PTY fd".into()))
             .await;
+        // The shell is already running: end it and drop its registry entry, or
+        // a later "kill all" signals whatever got the number next (GH #263).
+        unsafe {
+            libc::kill(child_pid as i32, libc::SIGKILL);
+            libc::waitpid(child_pid as i32, std::ptr::null_mut(), 0);
+        }
+        forget_terminal(child_pid as i32);
         let _ = ACTIVE_TERMINALS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
         return;
     }

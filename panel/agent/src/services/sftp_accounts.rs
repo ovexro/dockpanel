@@ -59,6 +59,17 @@ pub fn owner_marker_path(uid: i32) -> String {
     format!("{OWNER_MARKER_DIR}/{uid}.owner")
 }
 
+/// The login names of every site account on this server.
+pub fn account_names() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(OWNER_MARKER_DIR) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".owner")?.parse().ok())
+        .map(sftp_username)
+        .collect()
+}
+
 /// Compute the systemd unit name for `content_dir`'s bind mount via
 /// `systemd-escape`, rather than hand-rolling systemd's path-escaping rules
 /// (`-` -> `\x2d` etc.) — a `.mount` unit's filename MUST exactly match the

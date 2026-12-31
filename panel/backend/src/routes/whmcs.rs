@@ -43,7 +43,9 @@ pub async fn get_config(
         Some((url, ident, prov, susp, term, webhook)) => {
             // Mask API identifier (show only first 4 + last 4 chars)
             let masked_ident = if ident.len() > 8 {
-                format!("{}...{}", &ident[..4], &ident[ident.len()-4..])
+                let head: String = ident.chars().take(4).collect();
+                let tail: Vec<char> = ident.chars().rev().take(4).collect();
+                format!("{head}...{}", tail.into_iter().rev().collect::<String>())
             } else {
                 "*".repeat(ident.len())
             };
@@ -272,15 +274,27 @@ pub async fn webhook(
 
     match body.action.as_str() {
         "provision" | "CreateAccount" if auto_provision => {
-            // Create user + site for new WHMCS service
-            let email = body.client_email.as_deref().unwrap_or("user@example.com");
-            let _domain = body.domain.as_deref().unwrap_or("pending.dockpanel.dev");
-            let plan = body.plan.as_deref().unwrap_or("basic");
+            // The account and the service mapping; the site itself is created
+            // in the panel. Incomplete requests are refused: a missing address
+            // used to make an account for a made-up one (GH #263).
+            let email = body
+                .client_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| e.contains('@'))
+                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "client_email is required"))?;
+            if service_id <= 0 {
+                return Err(err(StatusCode::BAD_REQUEST, "service_id is required"));
+            }
 
             // Check if user already exists
             let existing: Option<(uuid::Uuid,)> = sqlx::query_as(
-                "SELECT id FROM users WHERE email = $1"
-            ).bind(email).fetch_optional(&state.db).await.ok().flatten();
+                crate::helpers::USER_ID_BY_EMAIL
+            )
+            .bind(email)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal_error("whmcs provision", e))?;
 
             let user_id = if let Some((uid,)) = existing {
                 uid
@@ -311,14 +325,16 @@ pub async fn webhook(
             // Integrations.tsx actually reads.
             sqlx::query(
                 "INSERT INTO whmcs_service_map (whmcs_service_id, user_id, plan, status) \
-                 VALUES ($1, $2, $3, 'active') ON CONFLICT (whmcs_service_id) DO UPDATE SET status = 'active'"
+                 VALUES ($1, $2, COALESCE($3, 'basic'), 'active') \
+                 ON CONFLICT (whmcs_service_id) DO UPDATE SET user_id = EXCLUDED.user_id, \
+                 plan = COALESCE($3, whmcs_service_map.plan), status = 'active'"
             )
             .bind(service_id)
             .bind(user_id)
-            .bind(plan)
+            .bind(body.plan.as_deref())
             .execute(&state.db)
             .await
-            .ok();
+            .map_err(|e| internal_error("whmcs service map", e))?;
 
             tracing::info!("WHMCS provisioned service {service_id} for {email}");
             Ok(Json(serde_json::json!({ "ok": true, "action": "provisioned", "user_id": user_id })))

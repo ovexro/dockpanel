@@ -6,14 +6,87 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed — a failed image pull reported only "Docker stream error"
-
-- When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
-
 ### Added — deploy a Git Deploy from GitHub Actions with OIDC, no stored secret
 
 - A new **GitHub Actions (OIDC)** panel on a Git Deploy sets a trust policy: the repository (`owner/repo`), the ref (the deployment's branch by default, a full ref, or a prefix such as `refs/tags/v*`), an optional GitHub environment, and the token audience (the panel's `BASE_URL` by default). A workflow with `permissions: id-token: write` can then deploy it with the action in `integrations/github-action`, referenced as `ovexro/dockpanel/integrations/github-action@<release tag>`. The panel shows a ready-made workflow once the policy is saved. API: `GET`/`PUT`/`DELETE /api/git-deploys/{id}/oidc`, `POST /api/oidc/github/git-deploys/{id}/deploy` and `GET /api/oidc/github/git-deploys/{id}/deploys/{deploy_id}`.
 - The token is checked against GitHub's signing keys, issuer and audience. Each token can start one deploy, also across a panel restart, and the repository's numeric ID is pinned on first use so a re-created repository with the same name is refused. The job sees which step ran and how it ended, not its output, which can contain credentials; a failed post-deploy hook fails the job. Deployments that require another admin's approval are refused, as are deploys while a monitor on the deployment's domain has an open critical or major incident. The deploy builds the head of the configured branch. History records it as `github-oidc`, and the activity log records it as `git_deploy.oidc_deploy`, with the run's repository, ref, commit, actor and workflow.
+
+## [2.273.5]
+
+### Fixed — server metrics without samples answered 500
+
+- `GET /api/servers/{id}/metrics` answered "Internal error" when no samples matched. It now answers with an empty `points` list and a summary whose average, minimum and maximum are `null`.
+- The endpoint was always empty for the panel's own server: it read a table that only remote agents fill. It now reads the same history as the dashboard graphs, for every server.
+- An administrator can read the metrics of a server that another administrator added.
+- The MCP tool `get_server_metrics` told clients to ask for "memory" and "disk", which are not stored. The types are `cpu` (the default), `mem_pct`, `disk_pct` and `memory_mb`; another type is now refused with that list.
+
+### Fixed — long domain names and long PHP requests
+
+- Creating a site on a long subdomain failed with `could not build server_names_hash`. nginx now has room for any legal domain name, on existing installs too.
+- A PHP request longer than 60 seconds answered `504 Gateway Timeout` while PHP kept running. nginx now waits 300 seconds, the same as PHP's own limit.
+- If your `nginx.conf` already sets either value, yours is kept.
+- On Debian 13 the panel's header hardening was refused as a whole, because `nginx.conf` already hides the nginx version. `X-Powered-By` is now hidden there too.
+
+### Fixed — the database engine list promised MySQL
+
+- The text under the engine list named MySQL, which the list does not offer. The panel creates MariaDB, which works with applications made for MySQL; a MySQL server can be added under External servers.
+
+### Fixed — findings of an independent code review (GH #263)
+
+- A `%` in a cron command was read by cron as the end of the line, so `date +%F` never ran as typed. Saved jobs are corrected when the agent starts.
+- Deleting a cron job while its server did not answer removed it from the panel but left it running. It now stays listed and the error is shown.
+- Long output containing non-Latin text could crash the request or task that shortened it.
+- A team invitation whose email could not be sent was reported as sent. It now says so, and inviting the same address again sends a new link.
+- Email addresses that differ only in capitals are one account: sign-in accepts any spelling, and new accounts are stored in lowercase. If an older install already holds two such accounts, both keep working as before.
+- WHMCS provisioning refuses a request without a customer email or service id, reports database errors, and updates the customer and plan when a service is provisioned again.
+- With several servers, SFTP sites on another server no longer keep the SFTP settings in place on this one.
+- "Kill all terminals" also reaches processes of isolated sites, and a terminal that failed to start no longer leaves a shell behind.
+
+### Fixed — the fleet overview left alerts out
+
+- Firing alerts about a site (backup, cron, certificate expiry and the like) were not counted on any server or in `total_firing`. They now count on the site's server, and alerts that belong to no server count in the total, reported as `unassigned_firing`.
+
+## [2.273.4]
+
+### Fixed — a failed certificate order showed only "orderNotReady"
+
+- When Let's Encrypt could not validate a domain, the panel answered `Order's status ("invalid") is not acceptable for finalization` and dropped the reason. It now shows what the certificate authority found, for example a timeout on port 80 or a DNS record that does not exist. This applies to HTTP-01 and DNS-01.
+- The automatic certificate for a new site now tries three times instead of four (after 3 seconds, 1 minute and 5 minutes), and stops at once on a rate limit. Let's Encrypt allows five failed validations per name per hour, so this leaves two for your own retries.
+
+### Fixed — the security scan marked clean PHP libraries as critical
+
+- `assert($_type instanceof ...)`, found in PHPUnit and `sebastian/type`, was reported as code injection, because any variable starting with `$_` counted as user input. The scan now looks for the PHP superglobals (`$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_SERVER`, `$_FILES`, `$_ENV`, `$_SESSION`), in `eval`, `assert`, `system`, `passthru`, `shell_exec` and `exec`.
+
+### Fixed — a panel snapshot raised a canary alert
+
+- Taking a snapshot of the panel, or restoring one, copied `/etc/dockpanel` including its canary file, and the tripwire reported an intrusion. The canary is now left out of both, and a restore no longer overwrites it.
+- The snapshot taken while you update to this version is still made by the old one, so it can raise the alert one last time.
+
+### Fixed — a new site was reported as having no backup in 48 hours
+
+- The stale backup alert now skips sites created less than 48 hours ago.
+
+### Security — OWASP Core Rule Set 4.25.3
+
+- New WAF installs use OWASP CRS 4.25.3 (was 4.25.2). Upstream fixed several ways to slip a request past the 4.25.2 rules, or to make them take very long to run.
+- **Updating DockPanel does not change the rules of a WAF that is already on.** Open Settings → Services → WAF and press **Update rules**.
+
+## [2.273.3]
+
+### Fixed — a registry that limits the pull rate failed the deploy at once
+
+- When a registry answers with a wait (`retry-after`), the agent now waits and pulls again, up to five times over about half a minute, before it reports the failure. A registry that asks for more than a minute, or names no wait, is reported at once as before.
+
+### Fixed — the Temporal Server template never started
+
+- It asked the image for a database driver it does not know (`postgresql`), left the database port at MySQL's `3306`, and published port `8233`, where nothing listens. It now uses `postgres12` on port `5432` and publishes the gRPC port `7233` that SDK workers connect to. The image has no web UI.
+- The database is now named `temporal_server`. The image does not create a database whose name is the user's name, so with the user `temporal` and its default database `temporal` it restarted forever on a server where nobody had made that database.
+- Temporal needs a PostgreSQL user that may create databases. A database made on the Databases page does not allow that.
+- A Temporal app deployed from the old template cannot be repaired by editing its settings, because its published port is wrong too. Delete it and deploy it again; it never ran, so there is nothing in it to lose.
+
+### Fixed — a failed image pull reported only "Docker stream error"
+
+- When a pull failed part way through (a rate limit, a dropped connection to the registry, a full disk), deploying, updating or changing the version of an app, and fetching the client for an external database, showed "Docker stream error" and discarded Docker's reason. The reason is now shown.
 
 ## [2.273.2]
 

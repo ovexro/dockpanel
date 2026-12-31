@@ -17,7 +17,7 @@
 #       FIVE SECONDS after its CI run, on a different trigger, racing it with no
 #       authority to lose. The pins were the instrument; nothing made them a gate.
 #       Fixed by extracting the sweep to a reusable workflow that BOTH callers
-#       invoke, and making `build` need it.
+#       invoke, and making the publishing job depend on it.
 #
 #   S2  THE TEST THAT WOULD HAVE CAUGHT IT COULD NOT FAIL. The end-to-end lab
 #       test drives the real `test_sftp`/`upload_sftp` against a chrooted sshd,
@@ -151,21 +151,23 @@ else
   bad "A2 release.yml does not call regression-pins.yml — a tag never runs the pins (ci.yml does not fire on tags)"
 fi
 
-# A3. ...and BUILD depends on it. This is the arm that makes it a gate rather
-# than a job that fails alongside a release that publishes anyway.
-REL_BUILD=$(yamljob "$REL" build)
-if hasE "$(needs_of "$REL_BUILD")" '(^|[^a-z-])regression-pins([^a-z-]|$)'; then
-  ok "A3 release build needs the pin sweep, so a red pin skips build → release → publish"
+# A3. ...and the PUBLISHING job depends on it. This is the arm that makes it a
+# gate rather than a job that fails alongside a release that publishes anyway.
+# The builds do not wait for it: they publish nothing, and waiting cost the whole
+# sweep's time on every release.
+REL_REL=$(yamljob "$REL" release)
+if hasE "$(needs_of "$REL_REL")" '(^|[^a-z-])regression-pins([^a-z-]|$)'; then
+  ok "A3 the publishing job needs the pin sweep, so a red pin skips release → smoke-test"
 else
-  bad "A3 release build does NOT need regression-pins — the pins run beside the release instead of gating it"
+  bad "A3 the release job does NOT need regression-pins — the pins run beside the release instead of gating it"
 fi
 
-# A4. ...and the publish step still hangs off build, or A3 gates nothing.
-REL_REL=$(yamljob "$REL" release)
-if hasE "$(needs_of "$REL_REL")" '(^|[^a-z-])build([^a-z-]|$)'; then
-  ok "A4 the publishing job still descends from build, so A3 reaches it"
+# A4. A job-level `if:` can run a job whose needs failed (`always()`,
+# `failure()`, `!cancelled()`), which would turn A3 into decoration.
+if [ -n "$REL_REL" ] && ! hasE "$REL_REL" '^    if:'; then
+  ok "A4 the publishing job has no job-level if:, so a failed need always skips it"
 else
-  bad "A4 the release job no longer needs build — A3 is now pinning a path that does not reach publication"
+  bad "A4 the release job is missing or carries a job-level if: — it can publish past a red pin"
 fi
 
 # A5. Both callers use the SAME definition. This repo has already been bitten by
@@ -185,6 +187,19 @@ if [ -z "$INLINE" ]; then
   ok "A6 the suite-sweeping loop is defined once, in the reusable workflow"
 else
   bad "A6 the sweep is also inlined in: $INLINE — two copies of the enumeration can disagree"
+fi
+
+# A7. One job per binary means a release can be assembled short of a file. The
+# publishing job names every asset and stops before signing when one is absent.
+ASSET_GATE=$(grep -n 'release asset missing or empty' "$REL" | head -1 | cut -d: -f1)
+PUBLISH_AT=$(grep -n 'Create GitHub Release' "$REL" | head -1 | cut -d: -f1)
+if hasE "$REL_REL" 'for name in dockpanel-agent dockpanel-api dockpanel-cli dockpanel-mcp; do' \
+   && hasE "$REL_REL" '\$name-linux-amd64 \$name-linux-arm64 \$name\.spdx\.json' \
+   && hasE "$REL_REL" '\[ "\$missing" -eq 0 \] \|\| exit 1' \
+   && [ -n "$ASSET_GATE" ] && [ -n "$PUBLISH_AT" ] && [ "$ASSET_GATE" -lt "$PUBLISH_AT" ]; then
+  ok "A7 every binary, SBOM and the frontend are checked by name before anything publishes"
+else
+  bad "A7 the release can publish without a named asset — nothing lists what it must carry"
 fi
 
 echo

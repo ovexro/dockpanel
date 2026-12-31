@@ -207,35 +207,6 @@ pub async fn checkin(
     .await
     .map_err(|e| internal_error("checkin", e))?;
 
-    // Store performance metrics time-series data
-    if let Some(cpu) = body.cpu_usage {
-        let _ = sqlx::query(
-            "INSERT INTO metrics (server_id, metric_type, value) VALUES ($1, 'cpu', $2)",
-        )
-        .bind(server_id)
-        .bind(cpu as f64)
-        .execute(&state.db)
-        .await;
-    }
-    if let Some(mem) = body.mem_used_mb {
-        let _ = sqlx::query(
-            "INSERT INTO metrics (server_id, metric_type, value) VALUES ($1, 'memory_mb', $2)",
-        )
-        .bind(server_id)
-        .bind(mem as f64)
-        .execute(&state.db)
-        .await;
-    }
-    if let Some(disk_pct) = body.disk_usage_pct {
-        let _ = sqlx::query(
-            "INSERT INTO metrics (server_id, metric_type, value) VALUES ($1, 'disk_pct', $2)",
-        )
-        .bind(server_id)
-        .bind(disk_pct as f64)
-        .execute(&state.db)
-        .await;
-    }
-
     // Resolve any offline alert state (server just checked in = it's online)
     let _ = sqlx::query(
         "UPDATE alert_state SET current_state = 'ok', fired_at = NULL, last_notified_at = NULL \
