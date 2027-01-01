@@ -15,6 +15,7 @@ use crate::auth::{AdminUser, AuthUser, Claims};
 use crate::error::{agent_error, err, internal_error, ApiError};
 use crate::helpers::{site_agent_for_caller, site_domain_for_caller};
 use crate::services::activity;
+use crate::services::agent::AgentError;
 use crate::AppState;
 
 const TOP: i64 = 10;
@@ -415,7 +416,14 @@ async fn serve_script(state: &AppState, id: Uuid, claims: &Claims, enabled: bool
     agent
         .put(&format!("/nginx/site-analytics-script/{domain}"), serde_json::json!({ "enabled": enabled }))
         .await
-        .map_err(|e| agent_error("Site analytics", e))?;
+        .map_err(|e| match e {
+            // The handler never answers 404, so this is an agent without it.
+            AgentError::Status(404, _) => err(
+                StatusCode::CONFLICT,
+                "The agent on this site's server does not support analytics yet. Update it first.",
+            ),
+            e => agent_error("Site analytics", e),
+        })?;
     Ok(domain)
 }
 
