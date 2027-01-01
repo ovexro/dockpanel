@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.275.0] - 2027-01-01
+
 ### Added — analytics for every site
 
 - A site now has an **Analytics** tab: visitors, page views and requests over 24 hours, 7, 30 or 90 days, compared with the period before, with its pages, referrers, countries, browsers, operating systems, devices and status codes. Click a row to filter by it. The numbers come from the site's nginx access log, and known bots are left out. API: `GET /api/sites/{id}/analytics`.
