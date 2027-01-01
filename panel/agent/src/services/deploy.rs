@@ -463,6 +463,26 @@ fn script_banner(as_root: bool) -> &'static str {
     }
 }
 
+/// The deploy script inside a freshly placed release. A configured script that
+/// cannot be run is an error, never a step to skip: the release would go live
+/// without its build.
+fn release_script(release_dir: &Path, script: &str) -> Result<std::path::PathBuf, String> {
+    let release = release_dir
+        .canonicalize()
+        .map_err(|e| format!("Cannot open the new release: {e}"))?;
+    let found = release_dir
+        .join(script.trim_start_matches('/'))
+        .canonicalize()
+        .map_err(|e| format!("Deploy script {script} not found in the release: {e}"))?;
+    if !found.starts_with(&release) {
+        return Err("Deploy script must be within the release directory".into());
+    }
+    if !found.is_file() {
+        return Err(format!("Deploy script {script} is not a regular file"));
+    }
+    Ok(found)
+}
+
 /// Run a deploy script file from the site directory.
 /// The `script` parameter is treated as a relative path within the site dir
 /// (e.g., ".dockpanel/deploy.sh"), NOT as arbitrary bash code.
@@ -905,54 +925,10 @@ pub async fn atomic_deploy(
             output_buf.push_str("==> Running deploy script\n");
             output_buf.push_str(script_banner(script_as_root));
 
-            let script_path = Path::new(&release_dir).join(script.trim_start_matches('/'));
-
-            // Validate script is within release dir
-            if let (Ok(canon_release), Ok(canon_script)) = (
-                Path::new(&release_dir).canonicalize(),
-                script_path.canonicalize(),
-            ) {
-                if !canon_script.starts_with(&canon_release) {
-                    let _ = releases.remove(&release_id);
-                    return Err("Deploy script must be within the release directory".into());
-                }
-
-                // The script writes into the release (`vendor/`, build output),
-                // so its user needs the tree before it runs, not only after.
-                if !script_as_root
-                    && let Err(e) = {
-                        let _held = crate::services::site_user::hold(domain).await;
-                        hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await
-                    }
-                {
-                    let _ = releases.remove(&release_id);
-                    return Err(format!("Could not hand the release to the site's user: {e}"));
-                }
-
-                let script_out = tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
-                    script_shell(&site_dir, script_as_root)?
-                        .arg(canon_script.to_string_lossy().as_ref())
-                        .current_dir(&release_dir)
-                        .env("HOME", &release_dir)
-                        .env("NODE_ENV", "production")
-                        .env("RELEASE_DIR", &release_dir)
-                        .env("SHARED_DIR", &shared_dir)
-                        .output(),
-                )
-                .await
-                .map_err(|_| "Deploy script timed out (5 min)".to_string())?
-                .map_err(|e| format!("Failed to run deploy script: {e}"))?;
-
-                let out = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&script_out.stdout),
-                    String::from_utf8_lossy(&script_out.stderr),
-                );
-                output_buf.push_str(&out);
-
-                if !script_out.status.success() {
-                    output_buf.push_str("\n==> Deploy script failed, removing release\n");
+            let canon_script = match release_script(Path::new(&release_dir), script) {
+                Ok(found) => found,
+                Err(why) => {
+                    output_buf.push_str(&format!("==> {why}\n==> Removing release\n"));
                     let _ = releases.remove(&release_id);
                     return Ok(DeployResult {
                         success: false,
@@ -961,8 +937,51 @@ pub async fn atomic_deploy(
                         duration_ms: start.elapsed().as_millis() as u64,
                     });
                 }
-            } else {
-                output_buf.push_str("==> Deploy script not found, skipping\n");
+            };
+
+            // The script writes into the release (`vendor/`, build output),
+            // so its user needs the tree before it runs, not only after.
+            if !script_as_root
+                && let Err(e) = {
+                    let _held = crate::services::site_user::hold(domain).await;
+                    hand_tree_to_web_user(&release.proc_path().to_string_lossy(), &site_dir).await
+                }
+            {
+                let _ = releases.remove(&release_id);
+                return Err(format!("Could not hand the release to the site's user: {e}"));
+            }
+
+            let script_out = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                script_shell(&site_dir, script_as_root)?
+                    .arg(canon_script.to_string_lossy().as_ref())
+                    .current_dir(&release_dir)
+                    .env("HOME", &release_dir)
+                    .env("NODE_ENV", "production")
+                    .env("RELEASE_DIR", &release_dir)
+                    .env("SHARED_DIR", &shared_dir)
+                    .output(),
+            )
+            .await
+            .map_err(|_| "Deploy script timed out (5 min)".to_string())?
+            .map_err(|e| format!("Failed to run deploy script: {e}"))?;
+
+            let out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&script_out.stdout),
+                String::from_utf8_lossy(&script_out.stderr),
+            );
+            output_buf.push_str(&out);
+
+            if !script_out.status.success() {
+                output_buf.push_str("\n==> Deploy script failed, removing release\n");
+                let _ = releases.remove(&release_id);
+                return Ok(DeployResult {
+                    success: false,
+                    output: output_buf,
+                    commit_hash,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
             }
         }
     }
@@ -1662,6 +1681,21 @@ mod atomic_tree_tests {
         };
         assert!(apply("www/mine/shell.php").is_err());
         assert!(apply("www/theirs/index.php").is_ok());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    #[test]
+    fn a_deploy_script_that_cannot_run_is_an_error() {
+        let top = scratch();
+        std::fs::create_dir_all(top.join("release/scripts")).unwrap();
+        std::fs::write(top.join("release/scripts/build.sh"), "true").unwrap();
+        std::fs::write(top.join("outside.sh"), "true").unwrap();
+        symlink(top.join("outside.sh"), top.join("release/out.sh")).unwrap();
+        let find = |script: &str| release_script(&top.join("release"), script);
+        assert_eq!(find("/scripts/build.sh").unwrap(), top.join("release/scripts/build.sh"));
+        assert!(find("missing.sh").unwrap_err().contains("missing.sh not found"));
+        assert!(find("scripts").unwrap_err().contains("not a regular file"));
+        assert!(find("out.sh").unwrap_err().contains("within the release"));
         std::fs::remove_dir_all(&top).ok();
     }
 }

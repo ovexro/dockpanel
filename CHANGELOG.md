@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — an atomic deploy with a missing deploy script reported success
+
+- When the deploy script set for a site was not in the new release, an atomic deploy skipped it, switched the site to the unbuilt release and reported success. It now fails, says which file it did not find, and leaves the release in use unchanged, as a non-atomic deploy already refused to continue.
+- **What changes for you:** a site whose deploy script path is wrong will now see its deploys fail. Correct the path in the site's Git Deploy settings, or clear it if the site needs no script.
+
 ## [2.275.1] - 2027-01-01
 
 ### Fixed — a failed site deploy restored an old backup over the site
