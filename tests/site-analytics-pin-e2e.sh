@@ -60,7 +60,10 @@ STORE=$(fn_body "$COLLECTOR" store)
 has "$STORE" "pool.begin()" "store() opens a transaction"
 has "$STORE" "INSERT INTO site_analytics_offsets" "the checkpoint is written there"
 has "$STORE" "rollup_from = LEAST(t.rollup_from" "days whose sums fall behind are marked there"
-has "$(fn_body "$COLLECTOR" roll_up_pending)" "rollup_from < \$3" "a day is summed only once it is over"
+NEXT_DAY=$(fn_body "$COLLECTOR" roll_up_next_day)
+has "$NEXT_DAY" "rollup_from < \$3" "a day is summed only once it is over"
+has "$NEXT_DAY" "day + Days::new(1)" "each transaction sums one day, so a backlog moves forward"
+has "$NEXT_DAY" "SET LOCAL statement_timeout" "a busy day is not cut off by the pool's limit"
 lacks "$STORE" ".execute(pool)" "nothing in store() bypasses the transaction"
 
 echo "── C: bandwidth quotas do not depend on analytics ──"

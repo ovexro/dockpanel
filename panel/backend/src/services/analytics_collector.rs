@@ -331,9 +331,18 @@ async fn store(pool: &PgPool, site: &CollectSite, source: &str, delta: &Delta) -
 /// added to, so a day is counted from all its rows, which is why today is not
 /// summed at every tick: readers count today's rows themselves. Rows that arrive
 /// late move `rollup_from` back, and their day is counted again.
+///
+/// A day at a time, each committed on its own: all pending days in one statement
+/// ran into the statement limit on a busy site, and then never got any further.
 async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str, today: NaiveDate) -> Result<(), sqlx::Error> {
+    while roll_up_next_day(pool, site_id, source, today).await? {}
+    Ok(())
+}
+
+/// Sum the first day still pending. `false`: every finished day is summed.
+async fn roll_up_next_day(pool: &PgPool, site_id: Uuid, source: &str, today: NaiveDate) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let from: Option<NaiveDate> = sqlx::query_scalar(
+    let day: Option<NaiveDate> = sqlx::query_scalar(
         "SELECT rollup_from FROM site_analytics_offsets WHERE site_id = $1 AND source = $2 AND rollup_from < $3 FOR UPDATE",
     )
     .bind(site_id)
@@ -342,37 +351,41 @@ async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str, today: Naiv
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
-    let Some(from) = from else { return Ok(()) };
+    let Some(day) = day else { return Ok(false) };
+    let next = day + Days::new(1);
+    // One very busy day takes longer than the pool's 30 s.
+    sqlx::query("SET LOCAL statement_timeout = '10min'").execute(&mut *tx).await?;
 
-    sqlx::query("DELETE FROM site_pageviews_daily WHERE site_id = $1 AND source = $2 AND day >= $3")
+    sqlx::query("DELETE FROM site_pageviews_daily WHERE site_id = $1 AND source = $2 AND day = $3")
         .bind(site_id)
         .bind(source)
-        .bind(from)
+        .bind(day)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
         "INSERT INTO site_pageviews_daily (site_id, source, day, dimension, value, visitors, views) \
-         SELECT $1, $2, (p.ts AT TIME ZONE 'UTC')::date, d.dimension, d.value, COUNT(DISTINCT p.visitor), COUNT(*) \
+         SELECT $1, $2, $3, d.dimension, d.value, COUNT(DISTINCT p.visitor), COUNT(*) \
          FROM site_pageviews p, LATERAL (VALUES \
             ('total', ''), ('path', p.path), ('referrer', p.referrer), ('country', COALESCE(p.country, '')), \
             ('browser', p.browser), ('os', p.os), ('device', p.device)) AS d(dimension, value) \
          WHERE p.site_id = $1 AND p.source = $2 AND d.value IS NOT NULL \
            AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' AND p.ts < $4::date::timestamp AT TIME ZONE 'UTC' \
-         GROUP BY 3, d.dimension, d.value",
+         GROUP BY d.dimension, d.value",
     )
     .bind(site_id)
     .bind(source)
-    .bind(from)
-    .bind(today)
+    .bind(day)
+    .bind(next)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE site_analytics_offsets SET rollup_from = $3 WHERE site_id = $1 AND source = $2")
         .bind(site_id)
         .bind(source)
-        .bind(today)
+        .bind(next)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn prune(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -406,4 +419,90 @@ async fn prune(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A backlog that takes longer to sum than the pool's statement limit, on a
+    /// throwaway database:
+    /// `ROLL_UP_TEST_DB=postgres://... cargo test backlog_of_days -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn a_backlog_of_days_is_summed_despite_the_statement_limit() {
+        let url = std::env::var("ROLL_UP_TEST_DB").unwrap();
+        let setup = PgPoolOptions::new().connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&setup).await.unwrap();
+        let today = Utc::now().date_naive();
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES (gen_random_uuid() || '@example.org', 'x') RETURNING id",
+        )
+        .fetch_one(&setup)
+        .await
+        .unwrap();
+        let server: Uuid = sqlx::query_scalar(
+            "INSERT INTO servers (user_id, name, agent_token) VALUES ($1, gen_random_uuid()::text, 'x') RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(&setup)
+        .await
+        .unwrap();
+        let site: Uuid = sqlx::query_scalar(
+            "INSERT INTO sites (user_id, server_id, domain) VALUES ($1, $2, gen_random_uuid() || '.example.org') RETURNING id",
+        )
+        .bind(user)
+        .bind(server)
+        .fetch_one(&setup)
+        .await
+        .unwrap();
+        // Ten finished days of 20,000 views, and 100 views today.
+        sqlx::query(
+            "INSERT INTO site_pageviews (site_id, source, ts, visitor, path, referrer, browser, os, device) \
+             SELECT $1, 'log', ($2::date - d)::timestamp AT TIME ZONE 'UTC' + n * interval '1 second', \
+                    md5((n % 500)::text)::uuid, '/p/' || (n % 100), '', 'Chrome', 'Linux', 'Desktop' \
+             FROM generate_series(0, 10) d, generate_series(1, 20000) n WHERE d > 0 OR n <= 100",
+        )
+        .bind(site)
+        .bind(today)
+        .execute(&setup)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO site_analytics_offsets (site_id, source, rollup_from) VALUES ($1, 'log', $2)")
+            .bind(site)
+            .bind(today - Days::new(10))
+            .execute(&setup)
+            .await
+            .unwrap();
+
+        let limited = PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET statement_timeout = '50'").execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        roll_up_pending(&limited, site, "log", today).await.unwrap();
+
+        let (days, views, visitors): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), SUM(views)::bigint, SUM(visitors)::bigint FROM site_pageviews_daily \
+             WHERE site_id = $1 AND dimension = 'total'",
+        )
+        .bind(site)
+        .fetch_one(&setup)
+        .await
+        .unwrap();
+        assert_eq!((days, views, visitors), (10, 200_000, 5_000));
+        let from: NaiveDate =
+            sqlx::query_scalar("SELECT rollup_from FROM site_analytics_offsets WHERE site_id = $1")
+                .bind(site)
+                .fetch_one(&setup)
+                .await
+                .unwrap();
+        assert_eq!(from, today);
+    }
 }
