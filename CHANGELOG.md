@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.275.1] - 2027-01-01
+
 ### Fixed — a failed site deploy restored an old backup over the site
 
 - When a deploy of a site failed, the panel restored the newest backup it had a record of, not the copy it had taken just before the deploy. Files changed since that backup went back to their old content. A failed deploy now puts back the copy taken for it, and deletes the copy afterwards. If no copy could be taken, nothing is restored, and the deploy log says so. Changes the site itself made to its files while the failed deploy ran are undone too.
