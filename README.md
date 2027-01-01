@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 862 HTTP routes. 144 app templates. 5559 regression assertions. ~57MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 862 HTTP routes. 144 app templates. 5559 regression assertions. ~58MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
@@ -248,7 +248,7 @@ Browser → React 19 SPA → Nginx
                            └── /*     → Frontend (static files)
 ```
 
-**4 Rust binaries**: Agent (~20MB), API (~26MB), CLI (~3.9MB), MCP server (~6.6MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 19 supervised background services.
+**4 Rust binaries**: Agent (~21MB), API (~27MB), CLI (~3.9MB), MCP server (~6.4MB, opt-in). Runtime RAM: ~29MB agent + ~20MB API ≈ 49MB for the panel itself; ~120MB with the bundled PostgreSQL. 19 supervised background services.
 
 | Component | Tech | Role |
 |-----------|------|------|

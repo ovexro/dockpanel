@@ -25,11 +25,11 @@
 export const measurements = {
   /** Published release assets, linux/amd64; the release each was read from is in the register. */
   binary: {
-    api: 26,
-    agent: 20,
+    api: 27,
+    agent: 21,
     cli: 3.9,
-    mcp: 6.6,
-    total: 57,
+    mcp: 6.4,
+    total: 58,
   },
 
   /**

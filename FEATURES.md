@@ -235,11 +235,11 @@ honest:
 
 | Metric | Value | Source | Verified |
 |--------|-------|--------|----------|
-| API binary | 26 MB | release | v2.266.0 |
-| Agent binary | 20 MB | release | v2.257.0 |
-| CLI binary | 3.9 MB | release | v2.222.0 |
-| MCP binary | 6.6 MB | release | v2.266.0 |
-| Panel binaries, all four | 57 MB | release | v2.240.0 |
+| API binary | 27 MB | release | v2.275.0 |
+| Agent binary | 21 MB | release | v2.275.0 |
+| CLI binary | 3.9 MB | release | v2.275.0 |
+| MCP binary | 6.4 MB | release | v2.275.0 |
+| Panel binaries, all four | 58 MB | release | v2.275.0 |
 | API RAM (RSS) | ~20 MB | measured | 2026-11-25 |
 | Agent RAM (RSS) | ~29 MB | measured | 2026-11-25 |
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
