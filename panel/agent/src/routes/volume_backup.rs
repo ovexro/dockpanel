@@ -38,7 +38,14 @@ async fn create(
 
     let info = volume_backup::backup_volume(&req.volume_name, &req.container_name)
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        .map_err(|e| {
+            let status = if e.starts_with("Docker volume not found:") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err(status, &e)
+        })?;
     Ok(Json(info))
 }
 

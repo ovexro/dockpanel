@@ -678,17 +678,8 @@ async fn run_volume_drill(
     match probe {
         Ok(Ok(out)) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let (files, bytes) = parse_volume_probe(&stdout);
-            if files == 0 {
-                return drill_failure(start, "no files in restored volume");
-            }
-            DrillResult {
-                passed: true,
-                http_status: None,
-                body_excerpt: Some(format!("{files} files, {bytes} bytes restored")),
-                error_message: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-            }
+            let backup_path = format!("{backup_dir}/{filename}");
+            evaluate_volume_probe(&stdout, std::path::Path::new(&backup_path), start).await
         }
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -713,4 +704,135 @@ fn parse_volume_probe(stdout: &str) -> (i64, i64) {
         }
     }
     (files, bytes)
+}
+
+/// Evaluate the volume drill probe output consistently with `verify_volume_archive`:
+/// a cleanly restored empty volume passes when the archive has at least one tar
+/// entry (such as `./`), whereas a zero-entry EOF tar stream still fails.
+async fn evaluate_volume_probe(
+    stdout: &str,
+    backup_path: &std::path::Path,
+    start: std::time::Instant,
+) -> DrillResult {
+    let (files, bytes) = parse_volume_probe(stdout);
+    if files == 0 {
+        let archive_entries = super::backup_verify::tar_archive_entry_count(backup_path).await;
+        if archive_entries == 0 {
+            return drill_failure(start, "no files in restored volume");
+        }
+        return DrillResult {
+            passed: true,
+            http_status: None,
+            body_excerpt: Some(format!("0 files, {bytes} bytes restored (empty volume)")),
+            error_message: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+        };
+    }
+    DrillResult {
+        passed: true,
+        http_status: None,
+        body_excerpt: Some(format!("{files} files, {bytes} bytes restored")),
+        error_message: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn evaluate_volume_probe_passes_populated_volume() {
+        let start = std::time::Instant::now();
+        let res = evaluate_volume_probe(
+            "FILES=3 BYTES=1024\n",
+            std::path::Path::new("/nonexistent-unused-when-files-gt-0.tar.gz"),
+            start,
+        )
+        .await;
+        assert!(res.passed);
+        assert_eq!(
+            res.body_excerpt.as_deref(),
+            Some("3 files, 1024 bytes restored")
+        );
+        assert!(res.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn evaluate_volume_probe_passes_legitimately_empty_volume() {
+        let base = std::env::temp_dir().join(format!("dp-drill-empty-{}", uuid::Uuid::new_v4()));
+        let vol_dir = base.join("vol");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        let archive = base.join("empty-vol.tar.gz");
+
+        let status = std::process::Command::new("tar")
+            .args([
+                "czf",
+                archive.to_str().unwrap(),
+                "-C",
+                vol_dir.to_str().unwrap(),
+                ".",
+            ])
+            .status()
+            .expect("tar");
+        assert!(status.success());
+
+        let res =
+            evaluate_volume_probe("FILES=0 BYTES=4096\n", &archive, std::time::Instant::now())
+                .await;
+        assert!(
+            res.passed,
+            "legitimately empty volume must pass drill: {:?}",
+            res.error_message
+        );
+        assert_eq!(
+            res.body_excerpt.as_deref(),
+            Some("0 files, 4096 bytes restored (empty volume)")
+        );
+        assert!(res.error_message.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn evaluate_volume_probe_fails_zero_entry_tar_stream() {
+        let base = std::env::temp_dir().join(format!("dp-drill-zero-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let raw = base.join("zeros.tar");
+        std::fs::write(&raw, vec![0u8; 20 * 1024]).unwrap();
+        let status = std::process::Command::new("gzip")
+            .args(["-1", "-f", raw.to_str().unwrap()])
+            .status()
+            .expect("gzip");
+        assert!(status.success());
+        let archive = base.join("zeros.tar.gz");
+
+        let res =
+            evaluate_volume_probe("FILES=0 BYTES=0\n", &archive, std::time::Instant::now()).await;
+        assert!(!res.passed, "zero-entry tar stream must fail drill");
+        assert_eq!(
+            res.error_message.as_deref(),
+            Some("no files in restored volume")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn evaluate_volume_probe_fails_corrupt_archive() {
+        let base = std::env::temp_dir().join(format!("dp-drill-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("corrupt.tar.gz");
+        std::fs::write(&archive, vec![b'X'; 256]).unwrap();
+
+        let res =
+            evaluate_volume_probe("FILES=0 BYTES=0\n", &archive, std::time::Instant::now()).await;
+        assert!(!res.passed, "corrupt archive must fail drill");
+        assert_eq!(
+            res.error_message.as_deref(),
+            Some("no files in restored volume")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

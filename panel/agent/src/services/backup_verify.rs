@@ -537,14 +537,52 @@ async fn verify_postgres_restore(
     table_count > 0
 }
 
+/// Count non-empty archive entries reported by `tar tzf`.
+///
+/// Used by both volume verification and volume restore drills when an extracted
+/// volume has 0 regular files: a legitimately empty Docker volume (`tar czf -C
+/// /volume .`) still carries at least `./` (count >= 1), whereas a zero-entry
+/// EOF-only tar stream (e.g. gzipped zero blocks) lists 0 entries and must fail.
+pub(crate) async fn tar_archive_entry_count(backup_path: &std::path::Path) -> usize {
+    let Some(backup_path_str) = backup_path.to_str() else {
+        return 0;
+    };
+    let list_output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        safe_command("tar")
+            .args(["tzf", backup_path_str])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    list_output
+        .ok()
+        .and_then(|r| r.ok())
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// A volume backup counts as verified only if all three checks ran and passed
+/// (`file_exists`, `extract_success`, and `file_count`). Mirrors
+/// [`site_backup_passed`] so a corrupt or truncated archive cannot pass with
+/// fewer checks.
+fn volume_backup_passed(checks: &[VerificationCheck]) -> bool {
+    ["file_exists", "extract_success", "file_count"]
+        .iter()
+        .all(|req| checks.iter().any(|c| c.name == *req && c.passed))
+}
+
 /// Verify a volume backup: extract to temp dir, check contents.
 pub async fn verify_volume_backup(
     container_name: &str,
     filename: &str,
 ) -> Result<VerificationResult, String> {
-    let start = std::time::Instant::now();
-    let mut checks = Vec::new();
-
     if !super::volume_backup::is_valid_docker_name(container_name) {
         return Err("Invalid container name".to_string());
     }
@@ -553,13 +591,29 @@ pub async fn verify_volume_backup(
     }
 
     let backup_path = format!("/var/backups/dockpanel/volumes/{container_name}/{filename}");
-    if !std::path::Path::new(&backup_path).exists() {
+    let path = std::path::Path::new(&backup_path);
+    if !path.exists() {
         return Err("Backup file not found".to_string());
     }
 
+    verify_volume_archive(path).await
+}
+
+/// Archive-level volume backup verification, factored out from
+/// [`verify_volume_backup`] so unit tests can exercise real `.tar.gz` archives
+/// (populated, legitimately empty, zero-entry, and corrupt) without touching
+/// `/var/backups/dockpanel/volumes`.
+async fn verify_volume_archive(
+    backup_path: &std::path::Path,
+) -> Result<VerificationResult, String> {
+    let start = std::time::Instant::now();
+    let mut checks = Vec::new();
+    let backup_path_str = backup_path
+        .to_str()
+        .ok_or_else(|| "Invalid backup path encoding".to_string())?;
+
     // Check 1: File size
-    let meta = std::fs::metadata(&backup_path)
-        .map_err(|e| format!("Cannot read file: {e}"))?;
+    let meta = std::fs::metadata(backup_path).map_err(|e| format!("Cannot read file: {e}"))?;
     checks.push(VerificationCheck {
         name: "file_exists".into(),
         passed: meta.len() > 50,
@@ -573,7 +627,15 @@ pub async fn verify_volume_backup(
     let extract_ok = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         safe_command("tar")
-            .args(["xzf", &backup_path, "-C", &temp_dir, "--no-same-owner", "--no-same-permissions"])
+            .args([
+                "xzf",
+                backup_path_str,
+                "-C",
+                &temp_dir,
+                "--no-same-owner",
+                "--no-same-permissions",
+            ])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -583,24 +645,59 @@ pub async fn verify_volume_backup(
     checks.push(VerificationCheck {
         name: "extract_success".into(),
         passed: extract_ok,
-        message: if extract_ok { "Archive extracts cleanly".into() } else { "Failed to extract archive".into() },
+        message: if extract_ok {
+            "Archive extracts cleanly".into()
+        } else {
+            "Failed to extract archive".into()
+        },
     });
 
-    // Check 3: Count files
+    // Check 3: Count extracted files, and distinguish a legitimately empty
+    // Docker volume (valid tar containing at least `./` or subdirectories) from
+    // a zero-entry EOF-only tar stream (e.g. gzipped all-zero blocks where
+    // `tar xzf` exits 0 but `tar tzf` lists 0 entries).
     if extract_ok {
         let count_output = safe_command("find")
             .args([&temp_dir, "-type", "f"])
+            .kill_on_drop(true)
             .output()
             .await;
         let file_count = count_output
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
             .unwrap_or(0);
 
-        checks.push(VerificationCheck {
-            name: "file_count".into(),
-            passed: file_count > 0,
-            message: format!("{file_count} files in volume backup"),
-        });
+        if file_count > 0 {
+            checks.push(VerificationCheck {
+                name: "file_count".into(),
+                passed: true,
+                message: format!("{file_count} files in volume backup"),
+            });
+        } else {
+            let archive_entries = tar_archive_entry_count(backup_path).await;
+
+            let (passed, message) = if archive_entries > 0 {
+                let noun = if archive_entries == 1 {
+                    "archive entry"
+                } else {
+                    "archive entries"
+                };
+                (
+                    true,
+                    format!("0 files in volume backup (empty volume; {archive_entries} {noun})"),
+                )
+            } else {
+                (
+                    false,
+                    "0 files and 0 archive entries in volume backup".into(),
+                )
+            };
+
+            checks.push(VerificationCheck {
+                name: "file_count".into(),
+                passed,
+                message,
+            });
+        }
     }
 
     // Cleanup
@@ -608,9 +705,10 @@ pub async fn verify_volume_backup(
 
     let checks_run = checks.len() as i32;
     let checks_passed = checks.iter().filter(|c| c.passed).count() as i32;
+    let passed = volume_backup_passed(&checks);
 
     Ok(VerificationResult {
-        passed: checks_passed == checks_run,
+        passed,
         checks_run,
         checks_passed,
         details: checks,
@@ -669,5 +767,151 @@ mod tests {
             chk("has_entry_point", true),
         ];
         assert!(site_backup_passed(&checks));
+    }
+
+    #[test]
+    fn volume_backup_passed_requires_all_three_checks() {
+        assert!(!volume_backup_passed(&[
+            chk("file_exists", true),
+            chk("extract_success", false),
+        ]));
+        assert!(!volume_backup_passed(&[
+            chk("file_exists", false),
+            chk("extract_success", true),
+            chk("file_count", true),
+        ]));
+        assert!(!volume_backup_passed(&[
+            chk("file_exists", true),
+            chk("extract_success", true),
+            chk("file_count", false),
+        ]));
+        assert!(volume_backup_passed(&[
+            chk("file_exists", true),
+            chk("extract_success", true),
+            chk("file_count", true),
+        ]));
+    }
+
+    #[tokio::test]
+    async fn verify_volume_archive_passes_for_legitimately_empty_volume() {
+        let base = std::env::temp_dir().join(format!("dp-vol-empty-{}", uuid::Uuid::new_v4()));
+        let vol_dir = base.join("vol");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        let archive = base.join("empty-vol.tar.gz");
+
+        let status = std::process::Command::new("tar")
+            .args([
+                "czf",
+                archive.to_str().unwrap(),
+                "-C",
+                vol_dir.to_str().unwrap(),
+                ".",
+            ])
+            .status()
+            .expect("tar");
+        assert!(status.success());
+
+        let res = verify_volume_archive(&archive)
+            .await
+            .expect("verify result");
+        assert!(
+            res.passed,
+            "legitimately empty volume archive must pass: {:?}",
+            res.details
+                .iter()
+                .map(|c| (&c.name, c.passed, &c.message))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(res.checks_run, 3);
+        assert_eq!(res.checks_passed, 3);
+        let fc = res.details.iter().find(|c| c.name == "file_count").unwrap();
+        assert!(fc.passed);
+        assert!(fc.message.contains("empty volume"), "got: {}", fc.message);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn verify_volume_archive_passes_for_populated_volume() {
+        let base = std::env::temp_dir().join(format!("dp-vol-pop-{}", uuid::Uuid::new_v4()));
+        let vol_dir = base.join("vol");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        std::fs::write(vol_dir.join("plugin.json"), b"{\"name\":\"demo\"}").unwrap();
+        let archive = base.join("pop-vol.tar.gz");
+
+        let status = std::process::Command::new("tar")
+            .args([
+                "czf",
+                archive.to_str().unwrap(),
+                "-C",
+                vol_dir.to_str().unwrap(),
+                ".",
+            ])
+            .status()
+            .expect("tar");
+        assert!(status.success());
+
+        let res = verify_volume_archive(&archive)
+            .await
+            .expect("verify result");
+        assert!(res.passed);
+        assert_eq!(res.checks_run, 3);
+        assert_eq!(res.checks_passed, 3);
+        let fc = res.details.iter().find(|c| c.name == "file_count").unwrap();
+        assert_eq!(fc.message, "1 files in volume backup");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn verify_volume_archive_fails_for_zero_entry_tar_stream() {
+        // A gzipped block of all-zero tar EOF records can exceed 50 bytes AND
+        // make `tar xzf` exit 0 while carrying zero archive entries at all.
+        let base = std::env::temp_dir().join(format!("dp-vol-zero-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let raw = base.join("zeros.tar");
+        // 20 KiB of zeros compressed at -1 produces >50 bytes with 0 tar entries.
+        std::fs::write(&raw, vec![0u8; 20 * 1024]).unwrap();
+        let status = std::process::Command::new("gzip")
+            .args(["-1", "-f", raw.to_str().unwrap()])
+            .status()
+            .expect("gzip");
+        assert!(status.success());
+        let archive = base.join("zeros.tar.gz");
+        assert!(std::fs::metadata(&archive).unwrap().len() > 50);
+
+        let res = verify_volume_archive(&archive)
+            .await
+            .expect("verify result");
+        assert!(
+            !res.passed,
+            "zero-entry tar stream must NOT pass verification"
+        );
+        let fc = res.details.iter().find(|c| c.name == "file_count").unwrap();
+        assert!(!fc.passed);
+        assert!(
+            fc.message.contains("0 archive entries"),
+            "got: {}",
+            fc.message
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn verify_volume_archive_fails_for_corrupt_archive() {
+        let base = std::env::temp_dir().join(format!("dp-vol-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("corrupt.tar.gz");
+        std::fs::write(&archive, vec![b'X'; 256]).unwrap();
+
+        let res = verify_volume_archive(&archive)
+            .await
+            .expect("verify result");
+        assert!(!res.passed, "corrupt archive must fail verification");
+        assert_eq!(res.checks_run, 2);
+        assert_eq!(res.checks_passed, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

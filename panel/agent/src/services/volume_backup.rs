@@ -28,12 +28,50 @@ fn backup_dir(container_name: &str) -> PathBuf {
     PathBuf::from(format!("{BACKUP_DIR}/{container_name}"))
 }
 
+/// Classify a non-zero `docker volume inspect` failure so a missing named
+/// volume maps cleanly to a 404 refusal while daemon/permission faults stay 5xx.
+fn classify_volume_inspect_failure(volume_name: &str, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.to_ascii_lowercase().contains("no such volume") {
+        format!("Docker volume not found: {volume_name}")
+    } else if trimmed.is_empty() {
+        format!("Failed to inspect Docker volume {volume_name}")
+    } else {
+        format!("Failed to inspect Docker volume {volume_name}: {trimmed}")
+    }
+}
+
+/// Verify a named Docker volume exists before mounting it in `docker run`.
+/// Without this preflight, `docker run -v {volume}:/volume:ro` silently
+/// auto-creates a missing volume as an empty directory, which would then pass
+/// empty-volume verification instead of surfacing that the volume is gone.
+async fn ensure_volume_exists(volume_name: &str) -> Result<(), String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        safe_command("docker")
+            .args(["volume", "inspect", volume_name])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("Timed out inspecting Docker volume {volume_name}"))?
+    .map_err(|e| format!("Failed to inspect Docker volume {volume_name}: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(classify_volume_inspect_failure(volume_name, &stderr));
+    }
+    Ok(())
+}
+
 /// Backup a Docker volume by running a temporary container that mounts
 /// the volume and tars its contents.
 pub async fn backup_volume(
     volume_name: &str,
     container_name: &str,
 ) -> Result<BackupInfo, String> {
+    ensure_volume_exists(volume_name).await?;
+
     let dest_dir = backup_dir(container_name);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Failed to create backup dir: {e}"))?;
@@ -233,5 +271,31 @@ mod tests {
             assert!(!is_valid_docker_name(bad), "{bad:?}");
         }
         assert!(!is_valid_docker_name(&"a".repeat(101)));
+    }
+
+    #[test]
+    fn classify_volume_inspect_failure_distinguishes_missing_volume_from_daemon_fault() {
+        assert_eq!(
+            classify_volume_inspect_failure(
+                "nosuch-vol",
+                "Error response from daemon: get nosuch-vol: no such volume\n",
+            ),
+            "Docker volume not found: nosuch-vol"
+        );
+        assert_eq!(
+            classify_volume_inspect_failure("nosuch-vol", "Error: No such volume: nosuch-vol\n"),
+            "Docker volume not found: nosuch-vol"
+        );
+        assert_eq!(
+            classify_volume_inspect_failure(
+                "live-vol",
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock\n",
+            ),
+            "Failed to inspect Docker volume live-vol: Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        );
+        assert_eq!(
+            classify_volume_inspect_failure("live-vol", "   "),
+            "Failed to inspect Docker volume live-vol"
+        );
     }
 }

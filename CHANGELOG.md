@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — concurrent site backups raced on staging and empty Docker volumes failed verification and drills
+
+- Concurrent backups of the same site (for example, a site backup schedule and a backup policy running at the same minute) shared a deterministic SQLite staging directory and same-second archive filename, causing one run's cleanup to delete the other's files mid-flight. `create_backup` now serializes per domain under a dedicated `backup:{domain}` lock (without blocking unrelated nginx, SSL, analytics, or alias operations), uses UUID-prefixed staging and temporary tar paths, and disambiguates same-second archive filenames (`-2`, `-3`, …).
+- Verifying or running a restore drill against a backup of an empty Docker volume (valid `.tar.gz` containing `./` with 0 regular files) failed with `0 files in volume backup` / `no files in restored volume`. Both verification and volume restore drills now pass legitimately empty volumes when `tar tzf` confirms archive entries exist, while still failing zero-entry EOF tar streams and corrupt archives.
+- Backing up a Docker volume that does not exist now fails upfront via `docker volume inspect` (HTTP 404) instead of letting `docker run -v` silently auto-create an empty volume.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log
@@ -65,6 +71,11 @@ A service deployed from a compose file lives on its own Docker network, where th
 
 - A recreated container now keeps every network it was on, including ones you attached by hand.
 - A container that already lost its network goes back on it at its next Update, Version or environment edit. On servers added as remote agents, update the agent first.
+
+### Fixed — concurrent site backups raced on SQLite staging and empty Docker volumes failed verification
+
+- When a site's daily backup schedule and a backup policy fired in the same second, both runs shared the same timestamp-keyed staging directory under `/var/backups/dockpanel/.staging/`, so one run's teardown deleted the other's live SQLite snapshot mid-flight (`Failed restoring SQLite snapshot mode: No such file or directory`), and fast sites without SQLite overwrote each other's archive filename. `create_backup` now serializes per site via `site_lock`, `make_staging` creates a UUID-prefixed `0700` directory (preserving the `-sqlite` suffix for startup orphan cleanup), two-pass SQLite temp archives use a per-run UUID, and same-second archives get a numeric suffix (`-2`, `-3`, …) instead of clobbering the previous file.
+- Volume backup verification now inspects `tar tzf` entries when `find -type f` counts zero regular files: a legitimately empty Docker volume (such as an unused plugins volume whose archive extracts cleanly and contains `./`) passes verification, while a corrupt or zero-entry tar stream still fails. On servers added as remote agents, update the agent first.
 
 ## [2.274.3] - 2027-01-01
 
