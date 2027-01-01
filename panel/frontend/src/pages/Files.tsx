@@ -53,6 +53,16 @@ export default function Files() {
   const [renameTo, setRenameTo] = useState("");
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // Static Website Upgrade Wizard
+  const [showUpgradeWizard, setShowUpgradeWizard] = useState(false);
+  const [upgradeFile, setUpgradeFile] = useState<File | null>(null);
+  const [upgradeBackupFirst, setUpgradeBackupFirst] = useState(true);
+  const [upgradeTargetDir, setUpgradeTargetDir] = useState(".");
+  const [upgradeWorking, setUpgradeWorking] = useState(false);
+  const [upgradeStatus, setUpgradeStatus] = useState("");
+  const [upgradeDone, setUpgradeDone] = useState(false);
+  const [upgradeWarning, setUpgradeWarning] = useState("");
+  const [upgradeMessage, setUpgradeMessage] = useState("");
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
@@ -181,6 +191,88 @@ export default function Files() {
     }
   };
 
+  const openUpgradeWizard = () => {
+    setShowUpgradeWizard(true);
+    setUpgradeFile(null);
+    setUpgradeBackupFirst(true);
+    setUpgradeTargetDir(".");
+    setUpgradeWorking(false);
+    setUpgradeStatus("");
+    setUpgradeDone(false);
+    setUpgradeWarning("");
+    setError("");
+  };
+
+  const handleExecuteSiteUpgrade = async () => {
+    if (!upgradeFile || upgradeWorking) return;
+    if (upgradeFile.size > UPLOAD_MAX_FILE_BYTES) {
+      setError(uploadTooLargeMessage(upgradeFile.name, upgradeFile.size));
+      return;
+    }
+
+    setUpgradeWorking(true);
+    setUpgradeDone(false);
+    setUpgradeWarning("");
+    setError("");
+
+    const lower = upgradeFile.name.toLowerCase();
+    const ext = lower.endsWith(".tar.gz")
+      ? ".tar.gz"
+      : lower.endsWith(".tgz")
+        ? ".tgz"
+        : lower.endsWith(".tar")
+          ? ".tar"
+          : ".zip";
+    const stagedName = `.dockpanel-upgrade-${Date.now()}${ext}`;
+
+    try {
+      if (upgradeBackupFirst) {
+        setUpgradeStatus("Creating pre-deployment backup...");
+        await api.post(`/sites/${id}/backups`);
+      }
+
+      setUpgradeStatus("Uploading archive...");
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve((reader.result as string).split(",")[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(upgradeFile);
+      });
+      await api.post(`/sites/${id}/files/upload`, {
+        path: ".",
+        filename: stagedName,
+        content: base64,
+      });
+
+      setUpgradeStatus("Extracting archive into site directory...");
+      await api.post(`/sites/${id}/files/extract`, {
+        archive: stagedName,
+        target_dir: upgradeTargetDir.trim() || ".",
+        overwrite: true,
+      });
+
+      setUpgradeStatus("Cleaning up staged archive...");
+      try {
+        await api.delete(`/sites/${id}/files?path=${encodeURIComponent(stagedName)}`);
+      } catch (cleanupErr) {
+        setUpgradeWarning(
+          cleanupErr instanceof Error
+            ? `Site deployed, but temporary archive ${stagedName} could not be removed: ${cleanupErr.message}`
+            : `Site deployed, but temporary archive ${stagedName} could not be removed.`
+        );
+      }
+
+      setUpgradeDone(true);
+      setUpgradeMessage("Static site upgraded successfully");
+      loadDir(currentPath);
+      setTimeout(() => setUpgradeMessage(""), 5000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Site upgrade failed");
+    } finally {
+      setUpgradeWorking(false);
+    }
+  };
+
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
 
   return (
@@ -204,6 +296,12 @@ export default function Files() {
           <p className="text-sm text-dark-200 mt-1 font-mono">{site?.domain}</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={openUpgradeWizard}
+            className="px-3 py-2 bg-accent-500 text-white rounded-lg text-sm font-medium hover:bg-accent-600 transition-colors"
+          >
+            Upgrade Site
+          </button>
           <label className={`px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 cursor-pointer transition-colors ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
             {uploading ? "Uploading..." : "Upload"}
             <input
@@ -320,6 +418,15 @@ export default function Files() {
             : "bg-rust-500/10 text-rust-400 border-rust-500/20"
         }`}>
           {uploadMessage}
+        </div>
+      )}
+
+      {upgradeMessage && (
+        <div className="mb-4 px-4 py-3 rounded-lg text-sm border bg-rust-500/10 text-rust-400 border-rust-500/20 flex items-center justify-between">
+          <span>{upgradeMessage}</span>
+          <button onClick={() => setUpgradeMessage("")} className="ml-2 underline">
+            dismiss
+          </button>
         </div>
       )}
 
@@ -614,6 +721,120 @@ export default function Files() {
                 Delete
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Static Website Upgrade Wizard modal */}
+      {showUpgradeWizard && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 dp-modal-overlay">
+          <div className="bg-dark-800 rounded-lg shadow-xl p-6 w-full max-w-md dp-modal">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">
+                Upgrade Static Website
+              </h3>
+              <button
+                onClick={() => !upgradeWorking && setShowUpgradeWizard(false)}
+                disabled={upgradeWorking}
+                aria-label="Close upgrade wizard"
+                className="p-1 text-dark-300 hover:text-dark-50 disabled:opacity-50"
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            {upgradeDone ? (
+              <div className="space-y-4 text-center py-2">
+                <p className="text-sm font-medium text-rust-400">
+                  Website deployed successfully
+                </p>
+                <p className="text-xs text-dark-200 font-mono">
+                  {site?.domain}
+                </p>
+                {upgradeWarning && (
+                  <p className="text-xs text-warn-400 bg-warn-500/10 border border-warn-500/20 rounded-lg p-2.5 text-left">
+                    {upgradeWarning}
+                  </p>
+                )}
+                <div className="flex justify-center pt-2">
+                  <button
+                    onClick={() => setShowUpgradeWizard(false)}
+                    className="px-5 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : upgradeWorking ? (
+              <div className="py-8 text-center space-y-3">
+                <div className="w-8 h-8 border-2 border-dark-600 border-t-rust-500 rounded-full animate-spin mx-auto" />
+                <p className="text-sm text-dark-100 font-medium">{upgradeStatus}</p>
+                <p className="text-xs text-dark-300">Do not close this dialog until deployment completes.</p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div>
+                  <label htmlFor="upgrade-archive" className="block text-xs font-medium text-dark-200 mb-1.5">
+                    Site archive (.zip, .tar.gz, .tgz, .tar — max {(UPLOAD_MAX_FILE_BYTES / 1_000_000).toFixed(1)} MB)
+                  </label>
+                  <input
+                    id="upgrade-archive"
+                    type="file"
+                    accept=".zip,.tar,.tar.gz,.tgz"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setUpgradeFile(f);
+                      if (f && f.size > UPLOAD_MAX_FILE_BYTES) {
+                        setError(uploadTooLargeMessage(f.name, f.size));
+                      } else {
+                        setError("");
+                      }
+                    }}
+                    className="w-full text-xs text-dark-200 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-dark-700 file:text-dark-100 hover:file:bg-dark-600"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="upgrade-target-dir" className="block text-xs font-medium text-dark-200 mb-1.5">
+                    Target directory (<span className="font-mono">.</span> = site root)
+                  </label>
+                  <input
+                    id="upgrade-target-dir"
+                    type="text"
+                    value={upgradeTargetDir}
+                    onChange={(e) => setUpgradeTargetDir(e.target.value)}
+                    className="w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-sm text-dark-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={upgradeBackupFirst}
+                    onChange={(e) => setUpgradeBackupFirst(e.target.checked)}
+                    className="rounded border-dark-500 bg-dark-900 text-rust-500 focus:ring-rust-500"
+                  />
+                  Create a site backup before deploying
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    onClick={() => setShowUpgradeWizard(false)}
+                    className="px-4 py-2 text-sm text-dark-200 hover:text-dark-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleExecuteSiteUpgrade}
+                    disabled={!upgradeFile || upgradeFile.size > UPLOAD_MAX_FILE_BYTES}
+                    className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Deploy Archive
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
