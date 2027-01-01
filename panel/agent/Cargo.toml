@@ -39,7 +39,7 @@ subtle = "2"
 hex = "0.4"
 # Offline IP-to-country lookups for site analytics (services::geoip).
 maxminddb = "0.34"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.9"
 rustix = { version = "1", features = ["termios", "pty", "fs", "process"] }
 libc = "0.2"
