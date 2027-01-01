@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::services::agent::{AgentHandle, AgentRegistry};
+use crate::services::due_minutes::DueMinutes;
 use crate::services::notifications;
 
 /// Row from the policy query.
@@ -247,11 +248,12 @@ pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shut
     tracing::info!("Backup policy executor started");
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut due = DueMinutes::new(chrono::Utc::now());
 
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = tick(&db, &agents, &jwt_secret).await {
+                if let Err(e) = tick(&db, &agents, &jwt_secret, &mut due).await {
                     tracing::error!("Backup policy executor error: {e}");
                 }
             }
@@ -266,8 +268,11 @@ pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shut
 /// Track last stale-backup check to avoid spamming (once per hour).
 static LAST_STALE_CHECK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(), String> {
+async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str, due: &mut DueMinutes) -> Result<(), String> {
     let now = chrono::Utc::now();
+    // Every minute since the previous tick: a backup that ran long must not make the
+    // schedules that fell due behind it vanish.
+    let minutes = due.advance(now);
 
     // Fetch all enabled policies
     let policies: Vec<PolicyRow> = sqlx::query_as(
@@ -278,8 +283,8 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
     .fetch_all(db).await.map_err(|e| e.to_string())?;
 
     for policy in &policies {
-        // Check if cron matches current time
-        if !cron_matches_now(&policy.schedule, &now) {
+        // Check if cron matched in any of the minutes being examined
+        if !minutes.iter().any(|m| cron_matches_now(&policy.schedule, m)) {
             continue;
         }
 

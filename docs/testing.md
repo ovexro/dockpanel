@@ -401,7 +401,7 @@ that reads the source and fails if the fix is undone — including the shapes th
 are easy to undo by accident. The mail pins assert, among other things, that the
 sandbox was **not** widened to include `/etc/opendkim.conf`, since widening it
 would have "fixed" the bug while destroying the reason the bug was
-survivable. Two-hundred-twelve suites, **5559 assertions**, all green at the current commit:
+survivable. Two-hundred-twelve suites, **5569 assertions**, all green at the current commit:
 
 | Suite | Assertions |
 |---|---|
@@ -596,7 +596,7 @@ survivable. Two-hundred-twelve suites, **5559 assertions**, all green at the cur
 | `mail-smtps-webmail-pin-e2e.sh` | 13 |
 | `selinux-pipe-capture-pin-e2e.sh` | 19 |
 | `backup-live-sqlite-and-tar-exit1-pin-e2e.sh` | 14 |
-| `backend-long-ops-timeout-pin-e2e.sh` | 19 |
+| `backend-long-ops-timeout-pin-e2e.sh` | 29 |
 | `stack-database-backups-pin-e2e.sh` | 11 |
 | `backup-verifier-drain-pin-e2e.sh` | 7 |
 | `backup-verifier-error-alert-pin-e2e.sh` | 3 |

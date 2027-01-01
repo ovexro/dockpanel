@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::services::agent::AgentRegistry;
+use crate::services::due_minutes::DueMinutes;
 
 /// Row from the scheduler query (join of schedules + destinations + sites).
 #[derive(sqlx::FromRow)]
@@ -37,11 +38,12 @@ pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shut
     tracing::info!("Backup scheduler started");
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut due = DueMinutes::new(chrono::Utc::now());
 
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = tick(&db, &agents, &jwt_secret).await {
+                if let Err(e) = tick(&db, &agents, &jwt_secret, &mut due).await {
                     tracing::error!("Backup scheduler error: {e}");
                 }
             }
@@ -53,8 +55,11 @@ pub async fn run(db: PgPool, agents: AgentRegistry, jwt_secret: String, mut shut
     }
 }
 
-async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(), String> {
+async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str, due: &mut DueMinutes) -> Result<(), String> {
     let now = chrono::Utc::now();
+    // Every minute since the previous tick: a backup that ran long must not make the
+    // schedules that fell due behind it vanish.
+    let minutes = due.advance(now);
 
     // Fetch all enabled schedules with their destination and site info
     let rows: Vec<ScheduleRow> = sqlx::query_as(
@@ -72,7 +77,7 @@ async fn tick(db: &PgPool, agents: &AgentRegistry, jwt_secret: &str) -> Result<(
     .map_err(|e| e.to_string())?;
 
     for row in &rows {
-        if !cron_matches_now(&row.schedule, &now) {
+        if !minutes.iter().any(|m| cron_matches_now(&row.schedule, m)) {
             continue;
         }
 
@@ -222,8 +227,11 @@ async fn run_scheduled_backup(
     let agent_body = serde_json::json!({ "databases": site_dbs.specs });
 
     let agent_path = format!("/backups/{}/create", row.domain);
+    // `post_long`, not `post`: `post` gives up after 60s while the agent goes on and
+    // finishes, which filed a large site's backup as failed and left the archive with
+    // no row. See `BACKUP_OP_TIMEOUT_SECS`.
     let backup_result = agent
-        .post(&agent_path, Some(agent_body))
+        .post_long(&agent_path, Some(agent_body), crate::services::agent::BACKUP_OP_TIMEOUT_SECS)
         .await
         .map_err(|e| format!("Backup creation failed: {e}"))?;
 

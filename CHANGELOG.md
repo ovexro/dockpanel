@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a scheduled backup of a large site was recorded as failed after 60 s
+
+A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do. The snapshot Git Deploy takes before a deploy had the same 60 s limit.
+
+Archives left this way are still in `/var/backups/dockpanel/<domain>/`: compare that folder with the backups the site lists.
+
+### Fixed — a schedule that fell due while another backup was running was skipped
+
+The site backup schedules and the backup policies matched only the current minute, and run one backup after another. A schedule falling due in the meantime did not run, with nothing in the log. Each now runs when the backup ahead of it finishes; a schedule that fell due more than once meanwhile runs once.
+
 ## [2.275.0] - 2027-01-01
 
 ### Added — analytics for every site

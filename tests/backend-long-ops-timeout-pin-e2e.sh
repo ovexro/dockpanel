@@ -92,6 +92,41 @@ long_call routes/backup_orchestrator.rs '"/backups/verify/site"'                
 long_call routes/backup_orchestrator.rs '"/backups/verify/volume"'                    $B "on-demand volume verification" 1 1
 long_call routes/docker_apps.rs     '"/apps/deploy"'                                  $B "app deploy (image pull)" 1 1
 
+# The anchors above name the calls somebody remembered. The per-site schedule
+# (backup_scheduler.rs) and both Git Deploy snapshots were not among them and kept the
+# 60s cap until 2027-01. This arm takes EVERY backup-create call, wherever it is.
+echo "── 2b. no backup-create call anywhere uses the 60s post ──"
+n_calls=0
+while IFS=: read -r file line _; do
+  n_calls=$((n_calls + 1))
+  from=$((line - 3))
+  [ "$from" -lt 1 ] && from=1
+  win=$(sed -n "${from},$((line + 6))p" "$file")
+  rel=${file#"$SRC/"}
+  if grep -q 'post_long' <<< "$win" \
+    && grep -q '_TIMEOUT_SECS' <<< "$win" \
+    && ! grep -Eq '\.post\(' <<< "$win"; then
+    ok "backup create waits with a named budget ($rel:$line)"
+  else
+    bad "backup create uses the 60s post or no named budget ($rel:$line)"
+  fi
+done < <(grep -rnE '/backups/[{][a-z_]*[}]/create' "$SRC" --include='*.rs')
+[ "$n_calls" -ge 8 ] || bad "only $n_calls backup-create calls found: the sweep has gone blind"
+
+# A backup that now waits as long as the agent works holds its scheduler's tick for that
+# long: matching only the current minute would drop whatever fell due behind it.
+echo "── 2c. a long backup does not make the next due schedule vanish ──"
+for f in services/backup_scheduler.rs services/backup_policy_executor.rs; do
+  body=$(cat "$SRC/$f")
+  if grep -q 'due\.advance(now)' <<< "$body" \
+    && grep -Eq 'minutes\.iter\(\)\.any\(\|m\| cron_matches_now\(' <<< "$body" \
+    && ! grep -Eq 'cron_matches_now\([^)]*&now\)' <<< "$body"; then
+    ok "$f examines every minute since its last tick"
+  else
+    bad "$f matches only the current minute"
+  fi
+done
+
 echo "── 3. handlers that await the call themselves stay under the router's 300s ──"
 D=DB_RESTORE_TIMEOUT_SECS
 long_call routes/backup_orchestrator.rs 'post_long(dump_path'                          $D "manual database backup" 0 0
