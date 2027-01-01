@@ -130,6 +130,7 @@ async fn main() {
     // atomic deploy from an earlier version is root's, and would answer 403.
     services::deploy::heal_link_owners().await;
     services::nginx::retrofit_symlink_guard().await;
+    services::nginx::retrofit_challenge_page().await;
 
     // Single-writer version-disclosure hardening: ensure the global nginx
     // drop-in and PHP expose_php = Off ini exist at startup (covering

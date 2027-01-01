@@ -496,16 +496,41 @@ pub fn patch_symlink_guard(body: &str, domain: &str) -> Option<String> {
 /// Retrofit [`patch_symlink_guard`] onto site vhosts already on disk. Without it
 /// a site keeps serving, through a link its own user made, a file that user
 /// cannot read (measured: another site's file, 200), until something re-renders
-/// its vhost. A disabled site's parked vhost comes back as it was, so it is
-/// patched too.
+/// its vhost.
 pub async fn retrofit_symlink_guard() {
+    retrofit_vhosts(&live_and_parked_dirs(), patch_symlink_guard, "symlink guard").await;
+}
+
+/// What a JS Challenge vhost answered with before [`CHALLENGE_PAGE`].
+const OLD_CHALLENGE: &str = "    if ($bot_challenge) {\n        return 200 '<!DOCTYPE html><html><head><title>Verifying</title><script>document.cookie=\"dp_verified=1;path=/;max-age=86400\";location.reload();</script></head><body>Verifying browser...</body></html>';\n    }\n";
+
+/// The JS Challenge answer the three site templates include.
+const CHALLENGE_PAGE: &str = include_str!("../templates/nginx/challenge.conf");
+
+/// Give a vhost written before [`CHALLENGE_PAGE`] the current answer. The old
+/// one was sent as `application/octet-stream` on a name without an extension,
+/// and it also answered the certificate authority.
+pub fn patch_challenge_page(body: &str, _domain: &str) -> Option<String> {
+    body.contains(OLD_CHALLENGE)
+        .then(|| body.replace(OLD_CHALLENGE, CHALLENGE_PAGE))
+}
+
+/// Retrofit [`patch_challenge_page`] onto site vhosts already on disk: nothing
+/// re-renders them on upgrade.
+pub async fn retrofit_challenge_page() {
+    retrofit_vhosts(&live_and_parked_dirs(), patch_challenge_page, "JS Challenge page").await;
+}
+
+/// Where site vhosts live, disabled sites' parked ones included: those come
+/// back as they were.
+fn live_and_parked_dirs() -> Vec<&'static str> {
     let uses_sites_enabled = std::path::Path::new("/etc/nginx/sites-enabled").is_dir();
     let mut dirs = vec![sites_dir_for(uses_sites_enabled)];
     let parked = parked_dir_for(uses_sites_enabled);
     if !dirs.contains(&parked) {
         dirs.push(parked);
     }
-    retrofit_vhosts(&dirs, patch_symlink_guard, "symlink guard").await;
+    dirs
 }
 
 /// Rewrite the site vhosts `patch` has something to add to, keeping the result
@@ -712,6 +737,9 @@ fn detect_bind_ip() -> String {
 /// Initialize Tera templates with embedded nginx templates.
 pub fn init_templates() -> Arc<Tera> {
     let mut tera = Tera::default();
+
+    tera.add_raw_template("challenge.conf", CHALLENGE_PAGE)
+        .expect("Failed to load challenge.conf template");
 
     tera.add_raw_template("http.conf", include_str!("../templates/nginx/http.conf"))
         .expect("Failed to load http.conf template");
@@ -2502,6 +2530,26 @@ mod tests {
         .unwrap();
         assert_eq!(proxy_https.matches("server_tokens off;").count(), 2);
         assert!(proxy_https.contains("proxy_hide_header X-Powered-By;"));
+    }
+
+    #[test]
+    fn every_template_sends_the_challenge_as_a_page_and_old_vhosts_follow() {
+        let templates = init_templates();
+        for (runtime, ssl) in [("static", false), ("static", true), ("proxy", false)] {
+            let config: SiteConfig = serde_json::from_value(serde_json::json!({
+                "runtime": runtime, "ssl": ssl, "proxy_port": 3000,
+                "bot_protection": "challenge"
+            }))
+            .unwrap();
+            let body = render_site_config_with(&templates, "a.example", &config, &[]).unwrap();
+            assert!(body.contains(CHALLENGE_PAGE), "{runtime} ssl={ssl}: {body}");
+            assert!(!body.contains(OLD_CHALLENGE), "{runtime} ssl={ssl}");
+            assert!(patch_challenge_page(&body, "a.example").is_none());
+
+            // The retrofit gives an old vhost exactly what a fresh render has.
+            let old = body.replace(CHALLENGE_PAGE, OLD_CHALLENGE);
+            assert_eq!(patch_challenge_page(&old, "a.example").unwrap(), body);
+        }
     }
 
     #[test]

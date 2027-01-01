@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — JS Challenge made browsers download the site instead of opening it
+
+With Bot Protection set to JS Challenge, the verification page was sent as `application/octet-stream` for any address without a file extension, such as `/` or `/about`, so a browser saved a file and never reached the site. It is now sent as `text/html`.
+
+The same page also answered the certificate authority: on a site without SSL, JS Challenge blocked issuing a certificate. `/.well-known/acme-challenge/` is now left alone.
+
+Existing sites are updated when the agent starts; nothing needs to be saved again. On servers added as remote agents, update the agent too.
+
+### Changed
+
+- Password hashing now uses argon2 0.6. Existing passwords keep working.
+
 ## [2.274.2] - 2026-12-31
 
 ### Fixed — editing a stack deleted the data in its images' own volumes
