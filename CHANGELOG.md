@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a deploy that failed with an error left nothing in the deploy log
+
+- When the agent answered a site deploy with an error, or did not answer, no log row was written: the reason was shown once, and a deploy started by a webhook push showed nothing. Such a deploy is now recorded as failed, with the message and an alert in the notification center.
+- A deploy script that cannot be run (missing, not a regular file, past the 5 minute limit) now fails the deploy with that reason in its log, instead of "Operation failed". An atomic deploy also removes the unfinished release.
+- The duration of a non-atomic deploy counts the deploy script, not the git step alone.
+
 ### Fixed — an atomic deploy with a missing deploy script reported success
 
 - When the deploy script set for a site was not in the new release, an atomic deploy skipped it, switched the site to the unbuilt release and reported success. It now fails, says which file it did not find, and leaves the release in use unchanged, as a non-atomic deploy already refused to continue.

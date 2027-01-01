@@ -607,6 +607,8 @@ async fn execute_deploy(
     config: &DeployConfig,
     triggered_by: &str,
 ) -> Result<DeployLog, ApiError> {
+    let start = std::time::Instant::now();
+
     // A standard deploy changes the site in place, so its files are archived first and
     // put back if it fails. A failed atomic deploy never switches `current`: there is
     // nothing to put back.
@@ -669,14 +671,23 @@ async fn execute_deploy(
             // Only an answer from the agent proves it has stopped working on the site.
             // After a timeout or a lost connection it may still be writing, so nothing
             // is restored over it and the copy stays on disk.
+            let mut note = "";
             if let Some(Ok(filename)) = &snapshot {
                 if matches!(e, AgentError::Status(..)) {
-                    settle_snapshot(db, agent, site_id, domain, filename, false).await;
+                    note = settle_snapshot(db, agent, site_id, domain, filename, false).await;
                 } else {
                     tracing::warn!("Deploy of {domain} ended without an answer; the copy taken before it is kept: {filename}");
+                    note = "==> The agent may still be working, so nothing was restored. The copy taken before this deploy is kept on the server.\n";
                 }
             }
-            return Err(agent_error(what, e));
+            // The log and the alert say what the caller is told, and no more.
+            let failure = agent_error(what, e);
+            let why = failure.1.0.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+            let output = format!("==> {what} failed: {why}\n{note}");
+            let duration_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+            // A log that cannot be written must not replace the failure it records.
+            let _ = record_deploy(db, site_id, domain, None, "failed", &output, triggered_by, duration_ms).await;
+            return Err(failure);
         }
     };
 
@@ -847,6 +858,21 @@ async fn execute_deploy(
         }
     }
 
+    record_deploy(db, site_id, domain, commit_hash, status, output, triggered_by, duration_ms).await
+}
+
+/// Write a finished deploy down: its log row, the site's last status and the alert.
+#[allow(clippy::too_many_arguments)]
+async fn record_deploy(
+    db: &sqlx::PgPool,
+    site_id: Uuid,
+    domain: &str,
+    commit_hash: Option<&str>,
+    status: &str,
+    output: &str,
+    triggered_by: &str,
+    duration_ms: i32,
+) -> Result<DeployLog, ApiError> {
     // Record log
     let log: DeployLog = sqlx::query_as(
         "INSERT INTO deploy_logs (site_id, commit_hash, status, output, triggered_by, duration_ms) \
@@ -878,7 +904,7 @@ async fn execute_deploy(
     let user_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT user_id FROM sites WHERE id = $1")
         .bind(site_id).fetch_optional(db).await
         .map_err(|e| internal_error("deploy notification user lookup", e))?;
-    if success {
+    if status == "success" {
         notifications::notify_panel(db, user_id, &format!("Deploy complete: {}", domain), "Site deployment completed successfully", "info", "deploy", Some(&format!("/sites/{site_id}"))).await;
     } else {
         notifications::notify_panel(db, user_id, &format!("Deploy failed: {}", domain), output, "critical", "deploy", Some(&format!("/sites/{site_id}"))).await;

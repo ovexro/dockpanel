@@ -951,29 +951,38 @@ pub async fn atomic_deploy(
                 return Err(format!("Could not hand the release to the site's user: {e}"));
             }
 
-            let script_out = tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                script_shell(&site_dir, script_as_root)?
-                    .arg(canon_script.to_string_lossy().as_ref())
-                    .current_dir(&release_dir)
-                    .env("HOME", &release_dir)
-                    .env("NODE_ENV", "production")
-                    .env("RELEASE_DIR", &release_dir)
-                    .env("SHARED_DIR", &shared_dir)
-                    .output(),
-            )
-            .await
-            .map_err(|_| "Deploy script timed out (5 min)".to_string())?
-            .map_err(|e| format!("Failed to run deploy script: {e}"))?;
+            // A script that cannot run or does not finish is a failed deploy like
+            // one that exits non-zero: same log, and the release goes.
+            let ran = match script_shell(&site_dir, script_as_root) {
+                Ok(mut shell) => tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    shell
+                        .arg(canon_script.to_string_lossy().as_ref())
+                        .current_dir(&release_dir)
+                        .env("HOME", &release_dir)
+                        .env("NODE_ENV", "production")
+                        .env("RELEASE_DIR", &release_dir)
+                        .env("SHARED_DIR", &shared_dir)
+                        .output(),
+                )
+                .await
+                .map_err(|_| "Deploy script timed out (5 min)".to_string())
+                .and_then(|out| out.map_err(|e| format!("Failed to run deploy script: {e}"))),
+                Err(why) => Err(why),
+            };
+            let script_ok = match ran {
+                Ok(script_out) => {
+                    output_buf.push_str(&String::from_utf8_lossy(&script_out.stdout));
+                    output_buf.push_str(&String::from_utf8_lossy(&script_out.stderr));
+                    script_out.status.success()
+                }
+                Err(why) => {
+                    output_buf.push_str(&format!("==> {why}\n"));
+                    false
+                }
+            };
 
-            let out = format!(
-                "{}{}",
-                String::from_utf8_lossy(&script_out.stdout),
-                String::from_utf8_lossy(&script_out.stderr),
-            );
-            output_buf.push_str(&out);
-
-            if !script_out.status.success() {
+            if !script_ok {
                 output_buf.push_str("\n==> Deploy script failed, removing release\n");
                 let _ = releases.remove(&release_id);
                 return Ok(DeployResult {

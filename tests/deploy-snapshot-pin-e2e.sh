@@ -54,6 +54,22 @@ if [ -n "$GIT_CODE" ] && ! grep -q '"/backups/' <<<"$GIT_CODE"; then
   ok "Git Deploy asks for no site backup (its domain has no site folder)"
 else bad "Git Deploy asks the agent for a site backup that is always refused"; fi
 
+# A deploy that ended in an error of the agent's left no log row, so the reason was
+# gone with the request, and a push that failed that way showed nothing at all.
+if grep -q 'record_deploy(.*"failed"' <<<"$EXEC"; then
+  ok "a deploy the agent answered with an error is written to the deploy log"
+else bad "a deploy that ends in an agent error leaves no log row again"; fi
+
+AGENT_SRC=${AGENT_DEPLOY_SRC:-panel/agent/src/routes/deploy.rs}
+RUN=$(awk '/^async fn run_deploy/,/^}/' <<<"$(code_of "$AGENT_SRC")")
+if grep -q 'run_script(.*) \.await \.unwrap_or_else' <<<"$(tr -s ' \n' ' ' <<<"$RUN")"; then
+  ok "a script that cannot run is a failed deploy with its reason, not an agent error"
+else bad "a script that cannot run is an HTTP 500 again: the panel hides its reason"; fi
+
+if [ "$(grep -c '"duration_ms": elapsed()' <<<"$RUN")" -eq 2 ]; then
+  ok "the duration of a site deploy includes its script"
+else bad "a deploy with a script reports the git time alone as its duration"; fi
+
 echo
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

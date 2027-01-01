@@ -89,6 +89,9 @@ async fn run_deploy(
 
     tracing::info!("Deploying {} from {} ({})", body.domain, body.repo_url, body.branch);
 
+    let start = std::time::Instant::now();
+    let elapsed = move || start.elapsed().as_millis() as u64;
+
     // 1. Clone or pull
     let git_result = deploy::clone_or_pull(
         &body.domain,
@@ -111,16 +114,17 @@ async fn run_deploy(
     }
 
     let mut total_output = git_result.output;
-    let total_duration = git_result.duration_ms;
 
     // 2. Run deploy script (if provided)
     if let Some(ref script) = body.deploy_script {
         if !script.trim().is_empty() {
             total_output.push_str("\n--- Deploy Script ---\n");
 
+            // A script that cannot be run is a failed deploy, with the reason in
+            // its log: the panel does not pass an error of the agent's on.
             let (script_ok, script_output) = deploy::run_script(&body.domain, script, body.script_as_root)
                 .await
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+                .unwrap_or_else(|why| (false, format!("==> {why}\n")));
 
             total_output.push_str(&script_output);
 
@@ -129,7 +133,7 @@ async fn run_deploy(
                     "success": false,
                     "output": total_output,
                     "commit_hash": git_result.commit_hash,
-                    "duration_ms": total_duration,
+                    "duration_ms": elapsed(),
                     "stage": "script",
                 })));
             }
@@ -146,7 +150,7 @@ async fn run_deploy(
         "success": true,
         "output": total_output,
         "commit_hash": git_result.commit_hash,
-        "duration_ms": total_duration,
+        "duration_ms": elapsed(),
     })))
 }
 
