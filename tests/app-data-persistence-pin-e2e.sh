@@ -140,7 +140,7 @@ if S=$(subj "$AGENT_SVC"); then
   # A recreate path is a function that BOTH removes a container and creates one.
   # Derived from the source, so a fourth one added later is judged automatically.
   removers=$(fns_matching "$S" 'remove_container[(]')
-  creators=$(fns_matching "$S" 'create_container[(]')
+  creators=$(fns_matching "$S" 'create_container[(]|create_on_networks[(]')
   recreate=$(comm -12 <(sort <<< "$removers") <(sort <<< "$creators"))
   n_recreate=$(grep -c . <<< "$recreate")
 
@@ -222,6 +222,20 @@ if S=$(subj "$AGENT_SVC"); then
       ok "A3 $fn propagates a migration failure instead of removing anyway"
     else
       bad "A3 $fn swallows a migration failure and removes the container regardless"
+    fi
+  done <<< "$recreate"
+
+  # A7 — the replacement goes back on the old container's networks. A path that
+  # asks only for its template's sidecar leaves a compose service on the default
+  # bridge, unable to resolve its siblings. Judged for blue-green too; the other
+  # three names never replace a container somebody was running.
+  while read -r fn; do
+    case "$fn" in ''|deploy_app|read_file_from_image|seed_volume_from_image) continue ;; esac
+    body=$(fnbody "$S" "$fn")
+    if grep -q 'replacement_networks[(]' <<< "$body" && grep -q 'create_on_networks[(]' <<< "$body"; then
+      ok "A7 $fn recreates on the old container's networks"
+    else
+      bad "A7 $fn recreates without the old container's networks"
     fi
   done <<< "$recreate"
 

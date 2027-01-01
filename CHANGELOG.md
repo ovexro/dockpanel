@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — Update, Version and environment edits took a compose service off its network
+
+A service deployed from a compose file lives on its own Docker network, where the other services reach it by name. **Update**, **Version** and saving the environment of one of its containers recreated it on Docker's default network instead, so it could no longer find its database (or be found), and usually restarted in a loop. This affected containers deployed with `POST /api/apps/compose/deploy`, which appear in the Apps list, and stack containers changed through the API.
+
+- A recreated container now keeps every network it was on, including ones you attached by hand.
+- A container that already lost its network goes back on it at its next Update, Version or environment edit. On servers added as remote agents, update the agent first.
+
 ## [2.274.3] - 2027-01-01
 
 ### Fixed — JS Challenge made browsers download the site instead of opening it
