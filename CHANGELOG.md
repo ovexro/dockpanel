@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.274.3] - 2027-01-01
+
 ### Fixed — JS Challenge made browsers download the site instead of opening it
 
 With Bot Protection set to JS Challenge, the verification page was sent as `application/octet-stream` for any address without a file extension, such as `/` or `/about`, so a browser saved a file and never reached the site. It is now sent as `text/html`.
