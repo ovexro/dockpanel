@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
+import { useAuth } from "../context/AuthContext";
 import { formatSize, timeAgo } from "../utils/format";
 import AreaChart, { type ChartPoint } from "./AreaChart";
 
@@ -30,6 +31,7 @@ interface Totals {
 }
 
 interface Analytics {
+  enabled: true;
   range: Range;
   source: Source;
   bucket: "hour" | "day";
@@ -48,6 +50,9 @@ interface Analytics {
   problem: "agent_outdated" | "unavailable" | null;
   script: { enabled: boolean; last_seen: string | null };
 }
+
+/** What the API answers; off is the default, and then there is nothing to show. */
+type Answer = Analytics | { enabled: false };
 
 const RANGES: { id: Range; label: string }[] = [
   { id: "24h", label: "24 hours" },
@@ -273,6 +278,63 @@ function SnippetPanel({ siteId, script, onChanged }: { siteId: string; script: A
   );
 }
 
+/** Collection on or off. Only administrators may change it. */
+function CollectionPanel({ siteId, enabled, onChanged }: { siteId: string; enabled: boolean; onChanged: () => void }) {
+  const isAdmin = useAuth().user?.role === "admin";
+  const [asking, setAsking] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const save = async () => {
+    setSaving(true);
+    setError("");
+    try {
+      await api.put(`/sites/${siteId}/analytics`, { enabled: !enabled });
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not change analytics for this site");
+    } finally {
+      setSaving(false);
+      setAsking(false);
+    }
+  };
+
+  if (enabled && !isAdmin) return null;
+  const quiet = "px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50 bg-dark-700 text-dark-100 hover:bg-dark-600";
+  return (
+    <div className="bg-dark-800 rounded-lg border border-dark-500 p-5 space-y-3">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div className="max-w-2xl">
+          <h2 className="text-sm font-medium text-dark-50">{enabled ? "Collection" : "Analytics are off for this site"}</h2>
+          <p className="text-sm text-dark-200 mt-1">
+            {enabled
+              ? "Turning analytics off stops reading this site's log and deletes everything collected for it."
+              : "When they are on, the panel reads this site's access log every 5 minutes and keeps its page views for 90 days, without visitor addresses. The site's server also downloads a country database from db-ip.com once a month."}
+          </p>
+          {!isAdmin && <p className="text-sm text-dark-200 mt-2">An administrator can turn them on.</p>}
+        </div>
+        {isAdmin && !enabled && (
+          <button type="button" onClick={save} disabled={saving} className="px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50 bg-rust-500 text-white hover:bg-rust-600">
+            {saving ? "Saving..." : "Turn on analytics"}
+          </button>
+        )}
+        {isAdmin && enabled && !asking && (
+          <button type="button" onClick={() => setAsking(true)} className={quiet}>Turn off analytics</button>
+        )}
+        {asking && (
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={save} disabled={saving} className="px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50 bg-danger-600 text-white hover:bg-danger-700">
+              {saving ? "Deleting..." : "Turn off and delete data"}
+            </button>
+            <button type="button" onClick={() => setAsking(false)} disabled={saving} className={quiet}>Cancel</button>
+          </div>
+        )}
+      </div>
+      {error && <p role="alert" className="text-sm text-danger-400">{error}</p>}
+    </div>
+  );
+}
+
 export default function SiteAnalytics({ siteId }: { siteId: string }) {
   const [range, setRange] = useState<Range>("7d");
   /** Unset until chosen: the server picks the script once it has data. */
@@ -280,7 +342,7 @@ export default function SiteAnalytics({ siteId }: { siteId: string }) {
   const [filters, setFilters] = useState<Filters>({});
   const [metric, setMetric] = useState<Metric>("visitors");
   const [client, setClient] = useState<"browser" | "os" | "device">("browser");
-  const [data, setData] = useState<Analytics | null>(null);
+  const [data, setData] = useState<Answer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -293,7 +355,7 @@ export default function SiteAnalytics({ siteId }: { siteId: string }) {
     if (source) query.set("source", source);
     setLoading(true);
     api
-      .get<Analytics>(`/sites/${siteId}/analytics?${query}`)
+      .get<Answer>(`/sites/${siteId}/analytics?${query}`)
       .then((d) => {
         if (mine !== latest.current) return;
         setData(d);
@@ -323,6 +385,14 @@ export default function SiteAnalytics({ siteId }: { siteId: string }) {
       <div className="mt-6 animate-pulse space-y-4" aria-label="Loading analytics">
         <div className="h-8 w-64 bg-dark-700 rounded" />
         <div className="h-96 bg-dark-800 border border-dark-500 rounded-lg" />
+      </div>
+    );
+  }
+
+  if (!data.enabled) {
+    return (
+      <div className="mt-6">
+        <CollectionPanel siteId={siteId} enabled={false} onChanged={() => setReload(reload + 1)} />
       </div>
     );
   }
@@ -441,6 +511,7 @@ export default function SiteAnalytics({ siteId }: { siteId: string }) {
       </div>
 
       <SnippetPanel siteId={siteId} script={data.script} onChanged={() => setReload(reload + 1)} />
+      <CollectionPanel siteId={siteId} enabled onChanged={() => setReload(reload + 1)} />
 
       <p className="text-xs text-dark-200">
         {data.collected_at && `Updated ${timeAgo(data.collected_at)}. `}
@@ -451,14 +522,14 @@ export default function SiteAnalytics({ siteId }: { siteId: string }) {
   );
 }
 
-/** The last seven days in one row, for the site's overview. */
+/** The last seven days in one row, for the overview of a site with analytics on. */
 export function SiteTrafficSummary({ siteId, onOpen }: { siteId: string; onOpen: () => void }) {
-  const [data, setData] = useState<Analytics | null>(null);
+  const [data, setData] = useState<Answer | null>(null);
 
   useEffect(() => {
     let current = true;
     api
-      .get<Analytics>(`/sites/${siteId}/analytics?range=7d`)
+      .get<Answer>(`/sites/${siteId}/analytics?range=7d`)
       .then((d) => current && setData(d))
       .catch(() => current && setData(null));
     return () => {
@@ -466,7 +537,7 @@ export function SiteTrafficSummary({ siteId, onOpen }: { siteId: string; onOpen:
     };
   }, [siteId]);
 
-  if (!data) return null;
+  if (!data?.enabled) return null;
   return (
     <div className="mt-6 bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
       <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between gap-3">

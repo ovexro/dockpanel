@@ -504,15 +504,20 @@ pub async fn retrofit_symlink_guard() {
 /// What a JS Challenge vhost answered with before [`CHALLENGE_PAGE`].
 const OLD_CHALLENGE: &str = "    if ($bot_challenge) {\n        return 200 '<!DOCTYPE html><html><head><title>Verifying</title><script>document.cookie=\"dp_verified=1;path=/;max-age=86400\";location.reload();</script></head><body>Verifying browser...</body></html>';\n    }\n";
 
-/// The JS Challenge answer the three site templates include.
+/// The JS Challenge answer the three site templates include. It is a 202, not a
+/// 200: the access log has to tell it from the page itself (`services::analytics`).
 const CHALLENGE_PAGE: &str = include_str!("../templates/nginx/challenge.conf");
 
 /// Give a vhost written before [`CHALLENGE_PAGE`] the current answer. The old
 /// one was sent as `application/octet-stream` on a name without an extension,
-/// and it also answered the certificate authority.
+/// and it also answered the certificate authority. 2.274.3 wrote the current one
+/// with status 200.
 pub fn patch_challenge_page(body: &str, _domain: &str) -> Option<String> {
-    body.contains(OLD_CHALLENGE)
-        .then(|| body.replace(OLD_CHALLENGE, CHALLENGE_PAGE))
+    let with_200 = CHALLENGE_PAGE.replace("return 202 '", "return 200 '");
+    [OLD_CHALLENGE, with_200.as_str()]
+        .into_iter()
+        .find(|old| body.contains(old))
+        .map(|old| body.replace(old, CHALLENGE_PAGE))
 }
 
 /// Retrofit [`patch_challenge_page`] onto site vhosts already on disk: nothing
@@ -2684,6 +2689,9 @@ mod tests {
             // The retrofit gives an old vhost exactly what a fresh render has.
             let old = body.replace(CHALLENGE_PAGE, OLD_CHALLENGE);
             assert_eq!(patch_challenge_page(&old, "a.example").unwrap(), body);
+            let with_200 = body.replace("return 202 '", "return 200 '");
+            assert_ne!(with_200, body);
+            assert_eq!(patch_challenge_page(&with_200, "a.example").unwrap(), body);
         }
     }
 

@@ -34,7 +34,7 @@ echo "── A: both routes check whose site it is ──"
 GET_BODY=$(fn_body "$API" get_analytics)
 PUT_BODY=$(fn_body "$API" set_script)
 has "$GET_BODY" "site_domain_for_caller(&state, id, &claims).await?" "reading analytics is scoped to the caller"
-has "$PUT_BODY" "site_agent_for_caller(&state, id, &claims).await?" "changing the snippet is scoped to the caller"
+has "$PUT_BODY" "site_domain_for_caller(&state, id, &claims).await?" "changing the snippet is scoped to the caller"
 first_query=$(grep -n "sqlx::" <<<"$GET_BODY" | head -1 | cut -d: -f1)
 check=$(grep -n "site_domain_for_caller" <<<"$GET_BODY" | head -1 | cut -d: -f1)
 if [ -n "$first_query" ] && [ -n "$check" ] && [ "$check" -lt "$first_query" ]; then
@@ -43,11 +43,24 @@ else
   bad "a query runs before the ownership check"
 fi
 
+SWITCH=$(fn_body "$API" set_enabled)
+has "$SWITCH" "AdminUser(claims)" "only an administrator switches collection on or off"
+has "$SWITCH" "site_domain_for_caller(&state, id, &claims).await?" "and only for a site they may manage"
+
+echo "── A2: off unless switched on ──"
+MIGRATION_SQL=$(sed 's,--.*,,' panel/backend/migrations/*_site_analytics.sql)
+if grep -qE "analytics_enabled_at TIMESTAMPTZ;" <<<"$MIGRATION_SQL"; then ok "a site starts with analytics off"; else bad "analytics_enabled_at has a default"; fi
+has "$(fn_body "$COLLECTOR" collect_all)" "WHERE analytics_enabled_at IS NOT NULL" "only sites that are on are collected"
+has "$(fn_body "$COLLECTOR" store)" "analytics_enabled_at = \$2 FOR SHARE" "a chunk read before the switch went off is not stored"
+n=$(grep -rlE "geoip::ensure_fresh" panel/agent/src | wc -l)
+[ "$n" -eq 1 ] && has "$(fn_body "$AGENT_ROUTES" site_analytics_delta)" "geoip::ensure_fresh" "the country database is fetched only by a collection" || bad "something else downloads the country database"
+
 echo "── B: a chunk is stored whole or not at all ──"
 STORE=$(fn_body "$COLLECTOR" store)
 has "$STORE" "pool.begin()" "store() opens a transaction"
 has "$STORE" "INSERT INTO site_analytics_offsets" "the checkpoint is written there"
 has "$STORE" "rollup_from = LEAST(t.rollup_from" "days whose sums fall behind are marked there"
+has "$(fn_body "$COLLECTOR" roll_up_pending)" "rollup_from < \$3" "a day is summed only once it is over"
 lacks "$STORE" ".execute(pool)" "nothing in store() bypasses the transaction"
 
 echo "── C: bandwidth quotas do not depend on analytics ──"

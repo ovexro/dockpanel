@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 858 REST endpoints (555 backend + 303 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 862 REST endpoints (557 backend + 305 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -173,6 +173,7 @@ returns, and a certificate that is real and healthy sits behind it.
 | GET | `/api/sites/{id}/health` | HTTP health check |
 | GET | `/api/sites/{id}/stats` | Bandwidth/traffic stats |
 | GET | `/api/sites/{id}/analytics` | Visitors, page views, requests and their breakdowns (`range`, `source` and filters: see [Site Analytics](guides/site-analytics.md)) |
+| PUT | `/api/sites/{id}/analytics` | Administrators: turn analytics on for a site (`{"enabled": true}`; off by default), or off, which deletes what was collected |
 | PUT | `/api/sites/{id}/analytics/script` | Turn the tracking script on or off (`{"enabled": true}`) |
 | GET | `/api/sites/{id}/access-logs` | Nginx access logs |
 | GET | `/api/sites/{id}/php-errors` | PHP error log |

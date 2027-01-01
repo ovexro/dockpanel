@@ -122,7 +122,7 @@
 | `telemetry_collector` | daily | Collect anonymous usage telemetry (opt-in, off by default) |
 | `cleanup` | 3600s | Expire provision logs and their deploy-owner rows |
 | `traffic_accounting_scheduler` | 300s | Accumulate per-site monthly bandwidth from access logs, enforce `bandwidth_quota_mb` |
-| `analytics_collector` | 300s | Collect page views and request totals from each site's logs, delete page views after 90 days |
+| `analytics_collector` | 300s | Collect page views and request totals from the logs of each site with analytics on, delete page views after 90 days |
 
 ## CLI Commands
 
@@ -245,11 +245,11 @@ honest:
 | Panel services RAM (agent + API) | ~49 MB | measured | 2026-11-25 |
 | Full-stack RAM (with bundled PostgreSQL) | ~120 MB | measured | 2026-11-25 |
 | App templates | 144 | derived | every commit |
-| HTTP routes | 858 (555 backend + 303 agent) | derived | every commit |
-| Regression-pin assertions | 5536 (211 suites) | derived | every commit |
+| HTTP routes | 862 (557 backend + 305 agent) | derived | every commit |
+| Regression-pin assertions | 5557 (212 suites) | derived | every commit |
 | Frontend pages | 52 | derived | every commit |
-| DB migrations | 152 | derived | every commit |
-| Supervised background services | 18 | derived | every commit |
+| DB migrations | 153 | derived | every commit |
+| Supervised background services | 19 | derived | every commit |
 
 Five of these were wrong when the register was built (s272), some by a factor of
 three, and one — the panel's own memory footprint, the headline claim of the

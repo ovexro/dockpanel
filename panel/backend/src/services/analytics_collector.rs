@@ -1,5 +1,6 @@
-//! Site analytics collection: every five minutes, asks each site's agent for the
-//! page views and request totals logged since the last checkpoint.
+//! Site analytics collection: every five minutes, asks the agent of each site that
+//! has analytics switched on for the page views and request totals logged since
+//! the last checkpoint. Other sites are never asked about.
 //!
 //! The logs live on the server that owns the site, so this takes the registry,
 //! like `traffic_accounting_scheduler`. Each site is independent.
@@ -30,7 +31,7 @@ struct CollectSite {
     id: Uuid,
     domain: String,
     server_id: Uuid,
-    created_at: DateTime<Utc>,
+    enabled_at: DateTime<Utc>,
     analytics_script_enabled: bool,
 }
 
@@ -94,7 +95,8 @@ pub async fn run(pool: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sy
 
 async fn collect_all(pool: &PgPool, agents: &AgentRegistry) {
     let sites: Vec<CollectSite> = match sqlx::query_as(
-        "SELECT id, domain, server_id, created_at, analytics_script_enabled FROM sites",
+        "SELECT id, domain, server_id, analytics_enabled_at AS enabled_at, analytics_script_enabled \
+         FROM sites WHERE analytics_enabled_at IS NOT NULL",
     )
     .fetch_all(pool)
     .await
@@ -127,7 +129,7 @@ async fn collect_server(pool: &PgPool, agents: &AgentRegistry, sites: Vec<Collec
                 "unavailable"
             } else {
                 let result = collect_one(pool, agents, site, source).await;
-                if let Err(e) = roll_up_pending(pool, site.id, source).await {
+                if let Err(e) = roll_up_pending(pool, site.id, source, Utc::now().date_naive()).await {
                     tracing::warn!("Analytics: daily sums of {} ({source}) failed: {e}", site.domain);
                 }
                 match result {
@@ -147,12 +149,14 @@ async fn collect_server(pool: &PgPool, agents: &AgentRegistry, sites: Vec<Collec
                 }
             };
             sqlx::query(
-                "INSERT INTO site_analytics_offsets (site_id, source, problem) VALUES ($1, $2, $3) \
+                "INSERT INTO site_analytics_offsets (site_id, source, problem) \
+                 SELECT id, $2, $3 FROM sites WHERE id = $1 AND analytics_enabled_at = $4 FOR SHARE \
                  ON CONFLICT (site_id, source) DO UPDATE SET problem = $3",
             )
             .bind(site.id)
             .bind(source)
             .bind(problem)
+            .bind(site.enabled_at)
             .execute(pool)
             .await
             .ok();
@@ -194,7 +198,11 @@ async fn collect_one(pool: &PgPool, agents: &AgentRegistry, site: &CollectSite, 
     .bind(source)
     .fetch_optional(pool)
     .await?;
+    // What was logged while analytics were off is not collected, so on the first
+    // call a rotated log that ended before they were switched on is old news.
+    let enabled_at = site.enabled_at.timestamp();
     let (mut inode, mut offset, mut read_until) = checkpoint.unwrap_or_default();
+    read_until = read_until.or(Some(enabled_at));
 
     for _ in 0..MAX_CHUNKS {
         let reply = agent
@@ -205,15 +213,15 @@ async fn collect_one(pool: &PgPool, agents: &AgentRegistry, site: &CollectSite, 
                     "inode": inode,
                     "offset": offset,
                     "read_until": read_until,
-                    "not_before": site.created_at.timestamp(),
+                    "not_before": enabled_at,
                     "salts": &salts,
                 })),
             )
             .await
             .map_err(CollectError::Agent)?;
         let delta: Delta = serde_json::from_value(reply).map_err(CollectError::Reply)?;
-        store(pool, site.id, source, &delta).await?;
-        if !delta.more {
+        let stored = store(pool, site, source, &delta).await?;
+        if !stored || !delta.more {
             break;
         }
         (inode, offset, read_until) = (Some(delta.inode), Some(delta.offset), Some(delta.read_until));
@@ -221,11 +229,9 @@ async fn collect_one(pool: &PgPool, agents: &AgentRegistry, site: &CollectSite, 
     Ok(())
 }
 
-/// Today's and yesterday's salts, created on first use. Older ones are deleted
-/// here: once a salt is gone, that day's visitor hashes lead nowhere.
+/// Today's and yesterday's salts, created on first use. `prune` deletes older ones.
 async fn current_salts(pool: &PgPool, today: NaiveDate) -> Result<HashMap<String, String>, sqlx::Error> {
     let yesterday = today - Days::new(1);
-    sqlx::query("DELETE FROM analytics_salts WHERE day < $1").bind(yesterday).execute(pool).await?;
     for day in [yesterday, today] {
         sqlx::query("INSERT INTO analytics_salts (day, salt) VALUES ($1, $2) ON CONFLICT (day) DO NOTHING")
             .bind(day)
@@ -239,10 +245,22 @@ async fn current_salts(pool: &PgPool, today: NaiveDate) -> Result<HashMap<String
 }
 
 /// Rows and checkpoint in ONE transaction. Apart, a crash in between either
-/// counts a chunk twice or never.
-async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Result<(), CollectError> {
+/// counts a chunk twice or never. `false`: analytics were switched off while the
+/// agent was reading, and nothing was stored.
+async fn store(pool: &PgPool, site: &CollectSite, source: &str, delta: &Delta) -> Result<bool, CollectError> {
+    let site_id = site.id;
     let time = |t: i64| DateTime::<Utc>::from_timestamp(t, 0).unwrap_or_default();
     let mut tx = pool.begin().await?;
+
+    // Locked, so switching off waits for this and then deletes it too.
+    let on: Option<i32> = sqlx::query_scalar("SELECT 1 FROM sites WHERE id = $1 AND analytics_enabled_at = $2 FOR SHARE")
+        .bind(site_id)
+        .bind(site.enabled_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if on.is_none() {
+        return Ok(false);
+    }
 
     if !delta.pageviews.is_empty() {
         let v = &delta.pageviews;
@@ -306,19 +324,21 @@ async fn store(pool: &PgPool, site_id: Uuid, source: &str, delta: &Delta) -> Res
     .await?;
 
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
-/// Rewrite the daily sums that `store` marked as behind. Distinct visitors
-/// cannot be added to, so those days are counted again; once per tick, because
-/// that reads every row of the day. A crash before this leaves the mark.
-async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str) -> Result<(), sqlx::Error> {
+/// Write the daily sums of the days that are over. Distinct visitors cannot be
+/// added to, so a day is counted from all its rows, which is why today is not
+/// summed at every tick: readers count today's rows themselves. Rows that arrive
+/// late move `rollup_from` back, and their day is counted again.
+async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str, today: NaiveDate) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let from: Option<NaiveDate> = sqlx::query_scalar(
-        "SELECT rollup_from FROM site_analytics_offsets WHERE site_id = $1 AND source = $2 FOR UPDATE",
+        "SELECT rollup_from FROM site_analytics_offsets WHERE site_id = $1 AND source = $2 AND rollup_from < $3 FOR UPDATE",
     )
     .bind(site_id)
     .bind(source)
+    .bind(today)
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
@@ -337,23 +357,31 @@ async fn roll_up_pending(pool: &PgPool, site_id: Uuid, source: &str) -> Result<(
             ('total', ''), ('path', p.path), ('referrer', p.referrer), ('country', COALESCE(p.country, '')), \
             ('browser', p.browser), ('os', p.os), ('device', p.device)) AS d(dimension, value) \
          WHERE p.site_id = $1 AND p.source = $2 AND d.value IS NOT NULL \
-           AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' \
+           AND p.ts >= $3::date::timestamp AT TIME ZONE 'UTC' AND p.ts < $4::date::timestamp AT TIME ZONE 'UTC' \
          GROUP BY 3, d.dimension, d.value",
     )
     .bind(site_id)
     .bind(source)
     .bind(from)
+    .bind(today)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE site_analytics_offsets SET rollup_from = NULL WHERE site_id = $1 AND source = $2")
+    sqlx::query("UPDATE site_analytics_offsets SET rollup_from = $3 WHERE site_id = $1 AND source = $2")
         .bind(site_id)
         .bind(source)
+        .bind(today)
         .execute(&mut *tx)
         .await?;
     tx.commit().await
 }
 
 async fn prune(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // Once a salt is gone, that day's visitor hashes lead nowhere. First, and here
+    // rather than where salts are made, so it also happens when no site is on.
+    sqlx::query("DELETE FROM analytics_salts WHERE day < $1")
+        .bind(Utc::now().date_naive() - Days::new(1))
+        .execute(pool)
+        .await?;
     // Bounded per tick; whatever is left goes on the next one.
     for _ in 0..25 {
         let gone = sqlx::query(

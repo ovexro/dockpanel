@@ -1,6 +1,9 @@
 -- Per-site analytics, collected by services::analytics_collector from the logs
 -- on each site's own server.
 
+-- When collection was switched on for the site; NULL, the default, is off: its logs
+-- are not read, and the tables below hold nothing for it.
+ALTER TABLE sites ADD COLUMN IF NOT EXISTS analytics_enabled_at TIMESTAMPTZ;
 -- Whether the site's vhost serves the opt-in snippet.
 ALTER TABLE sites ADD COLUMN IF NOT EXISTS analytics_script_enabled BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -26,10 +29,10 @@ CREATE INDEX IF NOT EXISTS idx_site_pageviews_site ON site_pageviews (site_id, s
 -- For the retention sweep. Rows arrive in time order, so BRIN stays tiny.
 CREATE INDEX IF NOT EXISTS idx_site_pageviews_ts ON site_pageviews USING brin (ts);
 
--- site_pageviews summed per UTC day and dimension ('total' has value ''). Exact
+-- site_pageviews summed per finished UTC day and dimension ('total' has value ''). Exact
 -- when added up over days, because a visitor's hash never spans two of them.
--- Rewritten after a day gets new rows (site_analytics_offsets.rollup_from); kept
--- as long as they are.
+-- Written once a day is over (site_analytics_offsets.rollup_from); kept as long as
+-- the rows are.
 CREATE TABLE IF NOT EXISTS site_pageviews_daily (
     site_id   UUID NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
     source    TEXT NOT NULL,
@@ -67,7 +70,8 @@ CREATE TABLE IF NOT EXISTS site_analytics_offsets (
     collected_at TIMESTAMPTZ,
     -- 'agent_outdated' or 'unavailable'; NULL after a successful collection.
     problem      TEXT,
-    -- First day whose site_pageviews_daily rows are behind; NULL when none are.
+    -- First day not yet in site_pageviews_daily, or not with all its rows. From
+    -- here on, readers count site_pageviews. NULL before the first page view.
     rollup_from  DATE,
     PRIMARY KEY (site_id, source)
 );

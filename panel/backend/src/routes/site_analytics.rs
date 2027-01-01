@@ -6,12 +6,12 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Duration, DurationRound, NaiveDate, Utc};
+use chrono::{DateTime, Duration, DurationRound, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::auth::AuthUser;
+use crate::auth::{AdminUser, AuthUser, Claims};
 use crate::error::{agent_error, err, internal_error, ApiError};
 use crate::helpers::{site_agent_for_caller, site_domain_for_caller};
 use crate::services::activity;
@@ -117,9 +117,10 @@ struct Reader<'a> {
     site_id: Uuid,
     source: &'static str,
     filter: &'a AnalyticsQuery,
-    /// Read whole days from `site_pageviews_daily`: possible when nothing is
-    /// filtered, and what keeps 90 days of a busy site fast.
-    daily: bool,
+    /// Days before this one are read from `site_pageviews_daily`, which is what
+    /// keeps 90 days of a busy site fast. `None` when something is filtered or the
+    /// buckets are hours: the sums know neither.
+    summed_until: Option<DateTime<Utc>>,
 }
 
 macro_rules! bind_matching {
@@ -139,27 +140,31 @@ macro_rules! bind_matching {
 }
 
 impl Reader<'_> {
+    /// Up to here the period `from..to` comes from `site_pageviews_daily`, and after
+    /// it from the rows.
+    fn cut(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> DateTime<Utc> {
+        match self.summed_until {
+            // `to` may fall within a day, and that day has to come from the rows.
+            Some(day) => day.min(to.duration_trunc(Duration::days(1)).unwrap_or(from)).max(from),
+            None => from,
+        }
+    }
+
     /// A visitor's hash changes every UTC day, so over several days this is the
     /// sum of each day's visitors.
     async fn totals(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Totals, sqlx::Error> {
-        // `to` may fall within a day, and that day has to come from the rows.
-        let whole_until = if self.daily { to.duration_trunc(Duration::days(1)).unwrap_or(from) } else { from };
-        let sql = format!("SELECT COUNT(DISTINCT visitor) AS visitors, COUNT(*) AS views FROM site_pageviews WHERE {MATCHING}");
-        let mut totals: Totals = bind_matching!(sqlx::query_as(&sql), self, whole_until, to).fetch_one(self.db).await?;
-        if self.daily {
-            let (visitors, views): (i64, i64) = sqlx::query_as(
-                "SELECT COALESCE(SUM(visitors), 0)::bigint, COALESCE(SUM(views), 0)::bigint FROM site_pageviews_daily \
-                 WHERE site_id = $1 AND source = $2 AND dimension = 'total' AND day >= $3 AND day < $4",
-            )
-            .bind(self.site_id)
-            .bind(self.source)
+        let cut = self.cut(from, to);
+        let sql = format!(
+            "SELECT (r.visitors + d.visitors)::bigint AS visitors, (r.views + d.views)::bigint AS views FROM \
+                (SELECT COUNT(DISTINCT visitor) AS visitors, COUNT(*) AS views FROM site_pageviews WHERE {MATCHING}) r, \
+                (SELECT COALESCE(SUM(visitors), 0) AS visitors, COALESCE(SUM(views), 0) AS views FROM site_pageviews_daily \
+                 WHERE site_id = $1 AND source = $2 AND dimension = 'total' AND day >= $11 AND day < $12) d"
+        );
+        let mut totals: Totals = bind_matching!(sqlx::query_as(&sql), self, cut, to)
             .bind(from.date_naive())
-            .bind(whole_until.date_naive())
+            .bind(cut.date_naive())
             .fetch_one(self.db)
             .await?;
-            totals.visitors += visitors;
-            totals.views += views;
-        }
         (totals.requests, totals.bytes) = sqlx::query_as(
             "SELECT COALESCE(SUM(requests), 0)::bigint, COALESCE(SUM(bytes), 0)::bigint \
              FROM site_requests_hourly WHERE site_id = $1 AND hour >= $2 AND hour < $3",
@@ -178,25 +183,20 @@ impl Reader<'_> {
             .map(|i| Point { t: p.start + p.bucket * i, visitors: 0, views: 0, requests: 0 })
             .collect();
         let secs = p.bucket.num_seconds() as f64;
-        let views: Vec<(DateTime<Utc>, i64, i64)> = if self.daily {
-            let days: Vec<(NaiveDate, i64, i64)> = sqlx::query_as(
-                "SELECT day, visitors, views FROM site_pageviews_daily \
-                 WHERE site_id = $1 AND source = $2 AND dimension = 'total' AND day >= $3 AND day < $4",
-            )
-            .bind(self.site_id)
-            .bind(self.source)
+        let cut = self.cut(p.start, p.end());
+        let sql = format!(
+            "SELECT date_bin(make_interval(secs => $13), ts, $3), COUNT(DISTINCT visitor), COUNT(*) \
+             FROM site_pageviews WHERE {MATCHING} GROUP BY 1 \
+             UNION ALL \
+             SELECT day::timestamp AT TIME ZONE 'UTC', visitors, views FROM site_pageviews_daily \
+             WHERE site_id = $1 AND source = $2 AND dimension = 'total' AND day >= $11 AND day < $12"
+        );
+        let views: Vec<(DateTime<Utc>, i64, i64)> = bind_matching!(sqlx::query_as(&sql), self, cut, p.end())
             .bind(p.start.date_naive())
-            .bind(p.end().date_naive())
+            .bind(cut.date_naive())
+            .bind(secs)
             .fetch_all(self.db)
             .await?;
-            days.into_iter().map(|(d, a, b)| (d.and_time(chrono::NaiveTime::MIN).and_utc(), a, b)).collect()
-        } else {
-            let sql = format!(
-                "SELECT date_bin(make_interval(secs => $11), ts, $3), COUNT(DISTINCT visitor), COUNT(*) \
-                 FROM site_pageviews WHERE {MATCHING} GROUP BY 1"
-            );
-            bind_matching!(sqlx::query_as(&sql), self, p.start, p.end()).bind(secs).fetch_all(self.db).await?
-        };
         for (t, visitors, count) in views {
             if let Some(i) = p.index(t) {
                 (points[i].visitors, points[i].views) = (visitors, count);
@@ -222,30 +222,25 @@ impl Reader<'_> {
 
     /// `column` is one of the literals below, never input.
     async fn top(&self, column: &'static str, p: Period) -> Result<Vec<Row>, sqlx::Error> {
-        if self.daily {
-            return sqlx::query_as(
-                "SELECT value, SUM(visitors)::bigint AS visitors, SUM(views)::bigint AS views FROM site_pageviews_daily \
-                 WHERE site_id = $1 AND source = $2 AND dimension = $3 AND day >= $4 AND day < $5 \
-                 GROUP BY 1 ORDER BY 2 DESC, 3 DESC, 1 LIMIT $6",
-            )
-            .bind(self.site_id)
-            .bind(self.source)
-            .bind(column)
-            .bind(p.start.date_naive())
-            .bind(p.end().date_naive())
-            .bind(TOP)
-            .fetch_all(self.db)
-            .await;
-        }
+        let cut = self.cut(p.start, p.end());
         let value = if column == "country" { "COALESCE(country, '')" } else { column };
         // Grouped by visitor first: COUNT(DISTINCT) would sort every row.
         let sql = format!(
-            "SELECT value, COUNT(*) AS visitors, SUM(n)::bigint AS views FROM (\
-                SELECT {value} AS value, visitor, COUNT(*) AS n FROM site_pageviews \
-                WHERE {MATCHING} AND {value} IS NOT NULL GROUP BY 1, 2) v \
+            "SELECT value, SUM(visitors)::bigint AS visitors, SUM(views)::bigint AS views FROM (\
+                SELECT value, COUNT(*) AS visitors, SUM(n) AS views FROM (\
+                    SELECT {value} AS value, visitor, COUNT(*) AS n FROM site_pageviews \
+                    WHERE {MATCHING} AND {value} IS NOT NULL GROUP BY 1, 2) v GROUP BY 1 \
+                UNION ALL \
+                SELECT value, visitors, views FROM site_pageviews_daily \
+                WHERE site_id = $1 AND source = $2 AND dimension = $13 AND day >= $11 AND day < $12) u \
              GROUP BY 1 ORDER BY 2 DESC, 3 DESC, 1 LIMIT {TOP}"
         );
-        bind_matching!(sqlx::query_as(&sql), self, p.start, p.end()).fetch_all(self.db).await
+        bind_matching!(sqlx::query_as(&sql), self, cut, p.end())
+            .bind(p.start.date_naive())
+            .bind(cut.date_naive())
+            .bind(column)
+            .fetch_all(self.db)
+            .await
     }
 
     async fn statuses(&self, p: Period) -> Result<(i64, i64, i64, i64), sqlx::Error> {
@@ -268,6 +263,7 @@ struct Collection {
     since: DateTime<Utc>,
     collected_at: Option<DateTime<Utc>>,
     problem: Option<String>,
+    rollup_from: Option<NaiveDate>,
 }
 
 /// GET /api/sites/{id}/analytics — visitors, page views and requests of a site.
@@ -284,8 +280,8 @@ pub async fn get_analytics(
     let period = Period::parse(range, Utc::now())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "range must be 24h, 7d, 30d or 90d"))?;
 
-    let (script_enabled, script_last_seen): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT s.analytics_script_enabled, \
+    let (enabled, script_enabled, script_last_seen): (bool, bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT s.analytics_enabled_at IS NOT NULL, s.analytics_script_enabled, \
                 (SELECT MAX(ts) FROM site_pageviews p WHERE p.site_id = s.id AND p.source = 'script') \
          FROM sites s WHERE s.id = $1",
     )
@@ -293,6 +289,9 @@ pub async fn get_analytics(
     .fetch_one(&state.db)
     .await
     .map_err(fail)?;
+    if !enabled {
+        return Ok(Json(serde_json::json!({ "enabled": false })));
+    }
 
     let source = match q.source.as_deref() {
         Some("log") => "log",
@@ -303,7 +302,7 @@ pub async fn get_analytics(
     };
 
     let collections: Vec<Collection> = sqlx::query_as(
-        "SELECT source, since, collected_at, problem FROM site_analytics_offsets WHERE site_id = $1",
+        "SELECT source, since, collected_at, problem, rollup_from FROM site_analytics_offsets WHERE site_id = $1",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -311,7 +310,11 @@ pub async fn get_analytics(
     .map_err(fail)?;
     let collection = collections.iter().find(|c| c.source == source);
 
-    let r = Reader { db: &state.db, site_id: id, source, filter: &q, daily: period.bucket == Duration::days(1) && !q.is_filtered() };
+    let today = period.now.date_naive();
+    let summed_until = (period.bucket == Duration::days(1) && !q.is_filtered()).then(|| {
+        collection.and_then(|c| c.rollup_from).map_or(today, |d| d.min(today)).and_time(NaiveTime::MIN).and_utc()
+    });
+    let r = Reader { db: &state.db, site_id: id, source, filter: &q, summed_until };
     let prev = period.previous();
     // Without a full earlier period there is nothing honest to compare with.
     let comparable = range != "90d" && collection.is_some_and(|c| c.since <= prev.start);
@@ -331,6 +334,7 @@ pub async fn get_analytics(
     };
 
     Ok(Json(serde_json::json!({
+        "enabled": true,
         "range": range,
         "source": source,
         "bucket": if period.bucket == Duration::hours(1) { "hour" } else { "day" },
@@ -352,8 +356,67 @@ pub async fn get_analytics(
 }
 
 #[derive(Deserialize)]
-pub struct ScriptBody {
+pub struct Switch {
     enabled: bool,
+}
+
+/// PUT /api/sites/{id}/analytics — start collecting a site, or stop and delete what
+/// was collected. For administrators: it is the panel's database that fills up.
+pub async fn set_enabled(
+    State(state): State<AppState>,
+    AdminUser(claims): AdminUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Switch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let domain = site_domain_for_caller(&state, id, &claims).await?;
+    let fail = |e| internal_error("site analytics switch", e);
+    if body.enabled {
+        sqlx::query("UPDATE sites SET analytics_enabled_at = COALESCE(analytics_enabled_at, NOW()), updated_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(fail)?;
+    } else {
+        let script: bool = sqlx::query_scalar("SELECT analytics_script_enabled FROM sites WHERE id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(fail)?;
+        // Otherwise the site's nginx goes on logging events nobody collects.
+        if script {
+            serve_script(&state, id, &claims, false).await?;
+        }
+        let mut tx = state.db.begin().await.map_err(fail)?;
+        sqlx::query("UPDATE sites SET analytics_enabled_at = NULL, analytics_script_enabled = FALSE, updated_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        // The offsets first: a roll-up in progress holds that row, and has to end
+        // before its sums can be deleted.
+        for delete in [
+            "DELETE FROM site_analytics_offsets WHERE site_id = $1",
+            "DELETE FROM site_pageviews_daily WHERE site_id = $1",
+            "DELETE FROM site_requests_hourly WHERE site_id = $1",
+            "DELETE FROM site_pageviews WHERE site_id = $1",
+        ] {
+            sqlx::query(delete).bind(id).execute(&mut *tx).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+    }
+    let action = if body.enabled { "site.analytics_enabled" } else { "site.analytics_disabled" };
+    activity::log_activity(&state.db, claims.sub, &claims.email, action, Some("site"), Some(&domain), None, None, claims.key_id).await;
+    Ok(Json(serde_json::json!({ "enabled": body.enabled })))
+}
+
+/// Have the site's nginx serve the snippet, or stop. Returns the site's domain.
+async fn serve_script(state: &AppState, id: Uuid, claims: &Claims, enabled: bool) -> Result<String, ApiError> {
+    let (domain, agent) = site_agent_for_caller(state, id, claims).await?;
+    agent
+        .put(&format!("/nginx/site-analytics-script/{domain}"), serde_json::json!({ "enabled": enabled }))
+        .await
+        .map_err(|e| agent_error("Site analytics", e))?;
+    Ok(domain)
 }
 
 /// PUT /api/sites/{id}/analytics/script — serve the snippet from the site, or stop.
@@ -361,13 +424,18 @@ pub async fn set_script(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
-    Json(body): Json<ScriptBody>,
+    Json(body): Json<Switch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (domain, agent) = site_agent_for_caller(&state, id, &claims).await?;
-    agent
-        .put(&format!("/nginx/site-analytics-script/{domain}"), serde_json::json!({ "enabled": body.enabled }))
+    site_domain_for_caller(&state, id, &claims).await?;
+    let on: bool = sqlx::query_scalar("SELECT analytics_enabled_at IS NOT NULL FROM sites WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.db)
         .await
-        .map_err(|e| agent_error("Site analytics", e))?;
+        .map_err(|e| internal_error("site analytics script", e))?;
+    if body.enabled && !on {
+        return Err(err(StatusCode::CONFLICT, "Analytics are off for this site. An administrator has to turn them on first."));
+    }
+    let domain = serve_script(&state, id, &claims, body.enabled).await?;
     sqlx::query("UPDATE sites SET analytics_script_enabled = $2, updated_at = NOW() WHERE id = $1")
         .bind(id)
         .bind(body.enabled)
@@ -409,5 +477,21 @@ mod tests {
         assert_eq!(p.index(at("2026-12-26T23:59:59Z")), Some(6));
         assert_eq!(p.index(at("2026-12-27T00:00:00Z")), None);
         assert_eq!(p.index(at("2026-12-19T23:59:59Z")), None);
+    }
+
+    #[tokio::test]
+    async fn sums_serve_finished_days_and_rows_the_rest() {
+        let db = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused").unwrap();
+        let filter = AnalyticsQuery::default();
+        let reader = |summed_until| Reader { db: &db, site_id: Uuid::nil(), source: "log", filter: &filter, summed_until };
+        let (from, to) = (at("2026-12-20T00:00:00Z"), at("2026-12-27T00:00:00Z"));
+        let today = at("2026-12-26T00:00:00Z");
+        assert_eq!(reader(Some(today)).cut(from, to), today);
+        // The sums are behind: every day they lack comes from the rows.
+        assert_eq!(reader(Some(at("2026-12-24T00:00:00Z"))).cut(from, to), at("2026-12-24T00:00:00Z"));
+        assert_eq!(reader(Some(at("2026-12-01T00:00:00Z"))).cut(from, to), from);
+        // The previous period ends within a day.
+        assert_eq!(reader(Some(today)).cut(from, at("2026-12-23T15:30:00Z")), at("2026-12-23T00:00:00Z"));
+        assert_eq!(reader(None).cut(from, to), from);
     }
 }

@@ -7,13 +7,23 @@ row to filter the page by it, and click the filter to remove it.
 
 It covers sites, not Docker apps or Git Deploys.
 
+## Turning it on
+
+Analytics are off for every site until an administrator presses **Turn on
+analytics** in that site's tab. While a site is off, the panel does not read its
+log or store anything for it, and a server downloads the country database only
+once one of its sites is on.
+
+Collection starts at that moment: what was logged before is not counted. Turning
+analytics off again also turns the tracking script off and **deletes everything
+collected for the site**. Remove the script's line from your pages too.
+
 ## Two sources
 
-**Server logs** work for every site without any setup. The panel reads each
-site's nginx access log every 5 minutes. A page view is a successful `GET` for a
+**Server logs** need no change to the site. The panel reads the site's nginx access
+log every 5 minutes. A page view is a successful `GET` for a
 page: images, scripts, API calls, feeds, WordPress admin pages and known bots are
-left out. The first collection reaches back into the previous rotated log, so a
-site starts with up to about two days of history.
+left out.
 
 **The tracking script** is optional. It counts what the logs cannot see: page
 changes inside a single-page app, and pages a CDN or the browser served from its
@@ -41,7 +51,7 @@ bots, and are not affected by filters.
   shows the sum of its days.
 - Query strings are dropped from pages, and only the host of a referrer is kept.
 - Countries are looked up on the site's own server, so no address is sent to
-  anyone. The server downloads the database monthly from `download.db-ip.com`. If it
+  anyone. A server with analytics on downloads the database monthly from `download.db-ip.com`. If it
   cannot, countries show as *Unknown* and the rest works.
 
 Page views are kept for 90 days and request totals for 13 months. Deleting a site
@@ -74,6 +84,9 @@ the tab says so, and collection starts by itself afterwards.
   `90d`), `source` (`log`, `script`) and the filters `path`, `referrer`, `country`,
   `browser`, `os` and `device`. An empty `referrer` means a direct visit, an empty
   `country` an unknown one.
+  While analytics are off for the site, the answer is only `{"enabled": false}`.
+- `PUT /api/sites/{id}/analytics` with `{"enabled": true}` turns analytics on, and
+  `false` turns them off and deletes the site's data. Administrators only.
 - `PUT /api/sites/{id}/analytics/script` with `{"enabled": true}` turns the script
   on or off.
 
