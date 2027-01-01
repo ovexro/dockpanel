@@ -56,6 +56,21 @@ export default function Files() {
   // Upload
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  // Navigation, tree, view mode, sorting, hidden files & context menu
+  const [showHidden, setShowHidden] = useState(true);
+  const [viewMode, setViewMode] = useState<"table" | "grid">("table");
+  const [sortBy, setSortBy] = useState<"name" | "size" | "modified">("name");
+  const [sortAsc, setSortAsc] = useState(true);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [treeChildren, setTreeChildren] = useState<Record<string, FileEntry[]>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set(["."]));
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    entry: FileEntry | null;
+  } | null>(null);
+  const [copyToast, setCopyToast] = useState("");
 
   useEffect(() => {
     api.get<Site>(`/sites/${id}`).then(setSite).catch(() => {});
@@ -71,6 +86,10 @@ export default function Files() {
         );
         setEntries(data);
         setCurrentPath(path);
+        setTreeChildren((prev) => ({
+          ...prev,
+          [path]: data.filter((e) => e.is_dir),
+        }));
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to load directory");
       } finally {
@@ -79,6 +98,30 @@ export default function Files() {
     },
     [id]
   );
+
+  const toggleTreeFolder = async (dirPath: string) => {
+    const next = new Set(expandedDirs);
+    if (next.has(dirPath)) {
+      next.delete(dirPath);
+      setExpandedDirs(next);
+      return;
+    }
+    next.add(dirPath);
+    setExpandedDirs(next);
+    if (!treeChildren[dirPath]) {
+      try {
+        const data = await api.get<FileEntry[]>(
+          `/sites/${id}/files?path=${encodeURIComponent(dirPath)}`
+        );
+        setTreeChildren((prev) => ({
+          ...prev,
+          [dirPath]: data.filter((e) => e.is_dir),
+        }));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to load folder tree");
+      }
+    }
+  };
 
   useEffect(() => {
     loadDir(".");
@@ -181,10 +224,147 @@ export default function Files() {
     }
   };
 
+  const uploadFileList = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    setUploadMessage("");
+    let success = 0;
+    let failed = 0;
+    let firstError = "";
+    for (const file of Array.from(files)) {
+      // Refuse an oversize file HERE, before spending the upload.
+      if (file.size > UPLOAD_MAX_FILE_BYTES) {
+        failed++;
+        if (!firstError) firstError = uploadTooLargeMessage(file.name, file.size);
+        continue;
+      }
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve((reader.result as string).split(",")[1]);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        await api.post(`/sites/${id}/files/upload`, {
+          path: currentPath,
+          filename: file.name,
+          content: base64,
+        });
+        success++;
+      } catch (err) {
+        failed++;
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : `Could not upload ${file.name}`;
+        }
+      }
+    }
+    setUploading(false);
+    if (failed > 0) {
+      setUploadMessage(
+        success > 0 ? `${success} uploaded, ${failed} failed — ${firstError}` : firstError
+      );
+    } else {
+      setUploadMessage(`${success} file(s) uploaded`);
+    }
+    loadDir(currentPath);
+    if (failed === 0) setTimeout(() => setUploadMessage(""), 3000);
+  };
+
+  const visibleEntries = [...entries]
+    .filter((e) => showHidden || !e.name.startsWith("."))
+    .sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      let cmp = 0;
+      if (sortBy === "name") {
+        cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      } else if (sortBy === "size") {
+        cmp = a.size - b.size;
+      } else {
+        cmp = new Date(a.modified).getTime() - new Date(b.modified).getTime();
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+
+  const handleSortColumn = (col: "name" | "size" | "modified") => {
+    if (sortBy === col) setSortAsc(!sortAsc);
+    else {
+      setSortBy(col);
+      setSortAsc(true);
+    }
+  };
+
   const breadcrumbs = currentPath === "." ? [] : currentPath.split("/");
 
+  const renderTree = (parentPath: string, depth: number): React.ReactNode => {
+    const dirs = (treeChildren[parentPath] || []).filter(
+      (d) => showHidden || !d.name.startsWith(".")
+    );
+    return dirs.map((dir) => {
+      const fullPath = parentPath === "." ? dir.name : `${parentPath}/${dir.name}`;
+      const isExpanded = expandedDirs.has(fullPath);
+      const isActive = currentPath === fullPath;
+      return (
+        <div key={fullPath}>
+          <div
+            className={`flex items-center gap-1 py-1 px-2 rounded text-xs font-mono cursor-pointer transition-colors ${
+              isActive
+                ? "bg-rust-500/15 text-rust-400"
+                : "text-dark-200 hover:bg-dark-700/50 hover:text-dark-50"
+            }`}
+            style={{ paddingLeft: `${depth * 12 + 8}px` }}
+          >
+            <button
+              type="button"
+              onClick={() => toggleTreeFolder(fullPath)}
+              aria-label={`Toggle ${dir.name}`}
+              className="w-4 text-center text-dark-300 hover:text-dark-50 shrink-0"
+            >
+              {isExpanded ? "▾" : "▸"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                loadDir(fullPath);
+                setEditing(null);
+              }}
+              className="truncate text-left flex-1"
+            >
+              📁 {dir.name}
+            </button>
+          </div>
+          {isExpanded && renderTree(fullPath, depth + 1)}
+        </div>
+      );
+    });
+  };
+
   return (
-    <div className="p-6 lg:p-8">
+    <div
+      className="p-6 lg:p-8 relative"
+      onClick={() => setContextMenu(null)}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        uploadFileList(e.dataTransfer.files);
+      }}
+    >
+      {dragOver && (
+        <div className="fixed inset-0 z-40 bg-rust-500/15 border-4 border-dashed border-rust-500 flex items-center justify-center pointer-events-none">
+          <div className="bg-dark-800 border border-rust-500 rounded-xl px-8 py-6 shadow-2xl text-center">
+            <p className="text-base font-medium text-dark-50">Drop files to upload</p>
+            <p className="text-xs font-mono text-dark-200 mt-1">
+              Target: {currentPath === "." ? "/" : `/${currentPath}`}
+            </p>
+          </div>
+        </div>
+      )}
       {/* Breadcrumb */}
       <div className="mb-6">
         <Link
@@ -203,7 +383,53 @@ export default function Files() {
           <h1 className="text-sm font-medium text-dark-300 uppercase font-mono tracking-widest">File Manager</h1>
           <p className="text-sm text-dark-200 mt-1 font-mono">{site?.domain}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setTreeOpen(!treeOpen)}
+            className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors ${
+              treeOpen
+                ? "bg-rust-500/15 border-rust-500/40 text-rust-400"
+                : "bg-dark-700 border-dark-600 text-dark-100 hover:bg-dark-600"
+            }`}
+          >
+            Tree
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHidden(!showHidden)}
+            className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors ${
+              showHidden
+                ? "bg-dark-700 border-dark-500 text-dark-100"
+                : "bg-dark-800 border-dark-600 text-dark-300 hover:text-dark-100"
+            }`}
+          >
+            {showHidden ? "Dotfiles: On" : "Dotfiles: Off"}
+          </button>
+          <div className="flex rounded-lg border border-dark-600 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setViewMode("table")}
+              className={`px-2.5 py-2 text-xs font-medium ${
+                viewMode === "table"
+                  ? "bg-dark-600 text-dark-50"
+                  : "bg-dark-800 text-dark-300 hover:text-dark-100"
+              }`}
+            >
+              List
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("grid")}
+              className={`px-2.5 py-2 text-xs font-medium ${
+                viewMode === "grid"
+                  ? "bg-dark-600 text-dark-50"
+                  : "bg-dark-800 text-dark-300 hover:text-dark-100"
+              }`}
+            >
+              Grid
+            </button>
+          </div>
           <label className={`px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 cursor-pointer transition-colors ${uploading ? "opacity-50 pointer-events-none" : ""}`}>
             {uploading ? "Uploading..." : "Upload"}
             <input
@@ -212,59 +438,8 @@ export default function Files() {
               multiple
               disabled={uploading}
               onChange={async (e) => {
-                const files = e.target.files;
-                if (!files || files.length === 0) return;
-                setUploading(true);
-                setUploadMessage("");
-                let success = 0;
-                let failed = 0;
-                let firstError = "";
-                for (const file of Array.from(files)) {
-                  // Refuse an oversize file HERE, before spending the upload.
-                  // The server refuses it too, but only after the whole body
-                  // has travelled — and its refusal used to be discarded by the
-                  // bare catch below, which is exactly what #121 reported: a
-                  // 33 MB upload that failed with no message of any kind.
-                  if (file.size > UPLOAD_MAX_FILE_BYTES) {
-                    failed++;
-                    if (!firstError) firstError = uploadTooLargeMessage(file.name, file.size);
-                    continue;
-                  }
-                  try {
-                    const base64 = await new Promise<string>((resolve, reject) => {
-                      const reader = new FileReader();
-                      reader.onload = () => resolve((reader.result as string).split(",")[1]);
-                      reader.onerror = reject;
-                      reader.readAsDataURL(file);
-                    });
-                    await api.post(`/sites/${id}/files/upload`, {
-                      path: currentPath,
-                      filename: file.name,
-                      content: base64,
-                    });
-                    success++;
-                  } catch (err) {
-                    failed++;
-                    if (!firstError) {
-                      firstError = err instanceof Error ? err.message : `Could not upload ${file.name}`;
-                    }
-                  }
-                }
-                setUploading(false);
-                if (failed > 0) {
-                  // A count is not a reason. Carry the first failure's sentence
-                  // — it is the only part that says what to do next.
-                  setUploadMessage(
-                    success > 0 ? `${success} uploaded, ${failed} failed — ${firstError}` : firstError
-                  );
-                } else {
-                  setUploadMessage(`${success} file(s) uploaded`);
-                }
-                loadDir(currentPath);
+                await uploadFileList(e.target.files);
                 e.target.value = "";
-                // Success may erase itself; a failure must not. Three seconds
-                // is not reading time for a sentence the operator has to act on.
-                if (failed === 0) setTimeout(() => setUploadMessage(""), 3000);
               }}
             />
           </label>
@@ -278,31 +453,46 @@ export default function Files() {
       </div>
 
       {/* Path breadcrumb bar */}
-      <div className="bg-dark-800 rounded-lg border border-dark-500 px-4 py-2.5 mb-4 flex items-center gap-1 text-sm overflow-x-auto">
+      <div className="bg-dark-800 rounded-lg border border-dark-500 px-4 py-2.5 mb-4 flex items-center justify-between gap-2 text-sm overflow-x-auto">
+        <div className="flex items-center gap-1 min-w-0">
+          <button
+            onClick={() => loadDir(".")}
+            className="text-rust-400 hover:text-rust-300 font-medium shrink-0 font-mono"
+          >
+            /
+          </button>
+          {breadcrumbs.map((part, i) => (
+            <span key={i} className="flex items-center gap-1 shrink-0">
+              <span className="text-dark-300">/</span>
+              {i < breadcrumbs.length - 1 ? (
+                <button
+                  onClick={() =>
+                    loadDir(breadcrumbs.slice(0, i + 1).join("/"))
+                  }
+                  className="text-rust-400 hover:text-rust-300 font-mono"
+                >
+                  {part}
+                </button>
+              ) : (
+                <span className="text-dark-50 font-medium font-mono">{part}</span>
+              )}
+            </span>
+          ))}
+        </div>
         <button
-          onClick={() => loadDir(".")}
-          className="text-rust-400 hover:text-rust-300 font-medium shrink-0 font-mono"
+          type="button"
+          onClick={() => loadDir(currentPath)}
+          className="text-xs font-mono text-dark-200 hover:text-dark-50 shrink-0"
         >
-          /
+          Refresh
         </button>
-        {breadcrumbs.map((part, i) => (
-          <span key={i} className="flex items-center gap-1 shrink-0">
-            <span className="text-dark-300">/</span>
-            {i < breadcrumbs.length - 1 ? (
-              <button
-                onClick={() =>
-                  loadDir(breadcrumbs.slice(0, i + 1).join("/"))
-                }
-                className="text-rust-400 hover:text-rust-300 font-mono"
-              >
-                {part}
-              </button>
-            ) : (
-              <span className="text-dark-50 font-medium font-mono">{part}</span>
-            )}
-          </span>
-        ))}
       </div>
+
+      {copyToast && (
+        <div className="mb-4 px-4 py-2 rounded-lg text-xs font-mono border bg-rust-500/10 text-rust-400 border-rust-500/20">
+          {copyToast}
+        </div>
+      )}
 
       {error && (
         <div className="mb-4 px-4 py-3 bg-danger-500/10 text-danger-400 rounded-lg border border-danger-500/20 text-sm">
@@ -324,24 +514,93 @@ export default function Files() {
       )}
 
       <div className="flex gap-6">
+        {treeOpen && (
+          <aside className="w-60 shrink-0 bg-dark-800 rounded-lg border border-dark-500 p-2 max-h-[70vh] overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => {
+                loadDir(".");
+                setEditing(null);
+              }}
+              className={`w-full text-left px-2 py-1.5 rounded text-xs font-mono mb-1 ${
+                currentPath === "."
+                  ? "bg-rust-500/15 text-rust-400"
+                  : "text-dark-100 hover:bg-dark-700/50"
+              }`}
+            >
+              / (site root)
+            </button>
+            {renderTree(".", 0)}
+          </aside>
+        )}
+
         {/* File listing */}
-        <div className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "w-full"}`}>
+        <div
+          className={`bg-dark-800 rounded-lg border border-dark-500 overflow-x-auto ${editing ? "w-1/2" : "flex-1 min-w-0"}`}
+          onContextMenu={(e) => {
+            if (!(e.target as HTMLElement).closest("tr,[data-grid-card]")) {
+              e.preventDefault();
+              setContextMenu({ x: e.clientX, y: e.clientY, entry: null });
+            }
+          }}
+        >
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <div className="w-6 h-6 border-2 border-dark-600 border-t-rust-500 rounded-full animate-spin" />
+            </div>
+          ) : viewMode === "grid" ? (
+            <div className="p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+              {currentPath !== "." && (
+                <button
+                  type="button"
+                  onClick={goUp}
+                  className="p-3 rounded-lg border border-dark-600 bg-dark-900 hover:bg-dark-700/40 text-left font-mono text-xs text-dark-100"
+                >
+                  .. (Parent)
+                </button>
+              )}
+              {visibleEntries.map((entry) => (
+                <div
+                  key={entry.name}
+                  data-grid-card="1"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({ x: e.clientX, y: e.clientY, entry });
+                  }}
+                  onClick={() =>
+                    entry.is_dir ? navigateTo(entry.name) : openFile(entry.name)
+                  }
+                  className="p-3 rounded-lg border border-dark-600 bg-dark-900 hover:border-rust-500/60 cursor-pointer transition-colors"
+                >
+                  <div className="text-sm font-mono text-dark-50 truncate">
+                    {entry.is_dir ? "📁 " : "📄 "}
+                    {entry.name}
+                  </div>
+                  <div className="text-xs font-mono text-dark-300 mt-1">
+                    {entry.is_dir ? "Folder" : formatSize(entry.size)}
+                  </div>
+                </div>
+              ))}
             </div>
           ) : (
             <table className="w-full">
               <thead>
                 <tr className="bg-dark-900 border-b border-dark-500">
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3">
-                    Name
+                    <button type="button" onClick={() => handleSortColumn("name")} className="hover:text-dark-50">
+                      Name {sortBy === "name" ? (sortAsc ? "▲" : "▼") : ""}
+                    </button>
                   </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-24">
-                    Size
+                    <button type="button" onClick={() => handleSortColumn("size")} className="hover:text-dark-50">
+                      Size {sortBy === "size" ? (sortAsc ? "▲" : "▼") : ""}
+                    </button>
                   </th>
                   <th scope="col" className="text-left text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-36">
-                    Modified
+                    <button type="button" onClick={() => handleSortColumn("modified")} className="hover:text-dark-50">
+                      Modified {sortBy === "modified" ? (sortAsc ? "▲" : "▼") : ""}
+                    </button>
                   </th>
                   <th scope="col" className="text-right text-xs font-medium text-dark-200 uppercase font-mono tracking-widest px-4 py-3 w-28">
                     Actions
@@ -362,21 +621,21 @@ export default function Files() {
                     </td>
                   </tr>
                 )}
-                {entries.length === 0 && currentPath === "." && (
+                {visibleEntries.length === 0 && currentPath === "." && (
                   <tr>
                     <td colSpan={4} className="px-4 py-12 text-center text-dark-300 text-sm">
                       Empty directory
                     </td>
                   </tr>
                 )}
-                {entries
-                  .sort((a, b) => {
-                    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-                    return a.name.localeCompare(b.name);
-                  })
-                  .map((entry) => (
+                {visibleEntries.map((entry) => (
                     <tr
                       key={entry.name}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setContextMenu({ x: e.clientX, y: e.clientY, entry });
+                      }}
                       className="hover:bg-dark-700/30 transition-colors group"
                     >
                       <td className="px-4 py-3">
@@ -615,6 +874,108 @@ export default function Files() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* Right-click context menu */}
+      {contextMenu && (
+        <div
+          className="fixed z-50 bg-dark-800 border border-dark-500 rounded-lg shadow-2xl py-1.5 w-48 text-xs font-mono"
+          style={{
+            left: Math.min(contextMenu.x, window.innerWidth - 200),
+            top: Math.min(contextMenu.y, window.innerHeight - 240),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {contextMenu.entry ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  if (target.is_dir) navigateTo(target.name);
+                  else openFile(target.name);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                {contextMenu.entry.is_dir ? "Open Folder" : "Edit File"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  setRenaming(target.name);
+                  setRenameTo(target.name);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                Rename
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  const rel =
+                    currentPath === "." ? target.name : `${currentPath}/${target.name}`;
+                  navigator.clipboard.writeText(rel);
+                  setContextMenu(null);
+                  setCopyToast(`Copied path: ${rel}`);
+                  setTimeout(() => setCopyToast(""), 2500);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                Copy Path
+              </button>
+              <div className="my-1 border-t border-dark-600" />
+              <button
+                type="button"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  setDeleteTarget(target.name);
+                }}
+                className="w-full text-left px-3 py-1.5 text-danger-400 hover:bg-dark-700"
+              >
+                Delete
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  setCreateType("file");
+                  setShowCreate(true);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                New File
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  setCreateType("dir");
+                  setShowCreate(true);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                New Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  loadDir(currentPath);
+                }}
+                className="w-full text-left px-3 py-1.5 text-dark-100 hover:bg-dark-700"
+              >
+                Refresh
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
