@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - When the deploy script set for a site was not in the new release, an atomic deploy skipped it, switched the site to the unbuilt release and reported success. It now fails, says which file it did not find, and leaves the release in use unchanged, as a non-atomic deploy already refused to continue.
 - **What changes for you:** a site whose deploy script path is wrong will now see its deploys fail. Correct the path in the site's Git Deploy settings, or clear it if the site needs no script.
 
+### Fixed — two deploys of one site could run at the same time
+
+- A second deploy started while one was running worked in the same folders. A deploy that then failed put its pre-deploy copy back over what the other had just deployed, which stayed recorded as successful; atomic deploys shared one staging folder and one or both failed.
+- **What changes for you:** one deploy of a site runs at a time. **Deploy** answers that a deploy is already running. A webhook push waits for the running deploy and then deploys the newest commit; further pushes in the meantime are covered by that one. A push still waiting when the panel restarts is not deployed.
+
 ## [2.275.1] - 2027-01-01
 
 ### Fixed — a failed site deploy restored an old backup over the site

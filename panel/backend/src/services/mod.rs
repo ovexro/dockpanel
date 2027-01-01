@@ -10,6 +10,7 @@ pub mod backup_scheduler;
 pub mod backup_verifier;
 pub mod chain_report;
 pub mod deploy_scheduler;
+pub mod deploy_turns;
 pub mod domain_claim;
 pub mod drift;
 pub mod due_minutes;

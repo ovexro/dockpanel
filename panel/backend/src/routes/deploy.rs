@@ -256,6 +256,10 @@ pub async fn trigger(
     .map_err(|e| internal_error("trigger", e))?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "No deploy config found"))?;
 
+    let turn = state.deploy_turns.now(id).ok_or_else(|| {
+        err(StatusCode::CONFLICT, "A deploy of this site is already running. Try again when it has finished.")
+    })?;
+
     let deploy_id = Uuid::new_v4();
 
     crate::helpers::register_provision_log(
@@ -288,7 +292,10 @@ pub async fn trigger(
 
         emit("deploy", "Running deployment", "in_progress", None);
 
-        match execute_deploy(&db, &agent, id, &domain_clone, &config, "manual").await {
+        let outcome = execute_deploy(&db, &agent, id, &domain_clone, &config, "manual").await;
+        // Before the report: whoever reads "complete" may deploy again at once.
+        drop(turn);
+        match outcome {
             Ok(log) => {
                 let ok = log.status == "success";
                 emit("deploy", "Running deployment", if ok { "done" } else { "error" },
@@ -477,14 +484,46 @@ pub async fn webhook(
         }
     };
 
+    let Some(queued) = state.deploy_turns.queue(site_id) else {
+        return Ok(Json(serde_json::json!({ "ok": true, "message": "A deploy is already waiting and will take this push" })));
+    };
+
     // Execute deploy in background (webhook should return quickly)
     let db = state.db.clone();
-    let domain_clone = domain.clone();
     tokio::spawn(async move {
-        let _ = execute_deploy(&db, &agent, site_id, &domain_clone, &config, "webhook").await;
+        let _turn = queued.turn().await;
+        // The wait can be minutes: what the deploy goes by is read again now.
+        let Some((domain, config)) = queued_target(&db, site_id).await else {
+            return;
+        };
+        let _ = execute_deploy(&db, &agent, site_id, &domain, &config, "webhook").await;
     });
 
     Ok(Json(serde_json::json!({ "ok": true, "message": "Deployment triggered" })))
+}
+
+/// The domain and settings a push that waited its turn deploys with. `None` when
+/// there is no longer anything to deploy, or an incident opened meanwhile.
+async fn queued_target(db: &sqlx::PgPool, site_id: Uuid) -> Option<(String, DeployConfig)> {
+    let config: Result<Option<DeployConfig>, _> = sqlx::query_as(
+        "SELECT * FROM deploy_configs WHERE site_id = $1 AND auto_deploy = true",
+    )
+    .bind(site_id)
+    .fetch_optional(db)
+    .await;
+    let domain: Result<Option<String>, _> = sqlx::query_scalar("SELECT domain FROM sites WHERE id = $1")
+        .bind(site_id)
+        .fetch_optional(db)
+        .await;
+    let (Ok(Some(config)), Ok(Some(domain))) = (config, domain) else {
+        tracing::warn!("Queued deploy of site {site_id} dropped: its settings could not be read or it no longer deploys on push");
+        return None;
+    };
+    if crate::helpers::site_has_open_incident(db, site_id).await {
+        tracing::warn!("Queued deploy of {domain} blocked: active incident in progress");
+        return None;
+    }
+    Some((domain, config))
 }
 
 /// Whether a deploy of this site has ever succeeded. A failed read is "no": the
