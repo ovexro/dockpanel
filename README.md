@@ -178,6 +178,7 @@ found, including what is still broken.
 
 ### Hosting
 - **Sites** — Static, PHP (8.1–8.5), Node.js, Python, reverse proxy. Automatic Nginx config, SSL, PHP-FPM pools.
+- **Site Analytics** — Visitors, page views, referrers, countries and status codes per site, from the server's own logs. Off by default; optional cookieless tracking script.
 - **Databases** — MariaDB/PostgreSQL in Docker. Built-in SQL browser, visual schema browser, scheduled dump/restore. Auto-cleanup on site delete.
 - **Docker Apps** — 144 templates across 14 categories (AI, CMS, Database, Media, Monitoring, and more). Compose stacks. Resource limits. GPU passthrough.
 - **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments. Deploy from GitHub Actions with OIDC, no stored secret.
