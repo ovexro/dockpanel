@@ -1280,8 +1280,9 @@ limit_req_zone $binary_remote_addr zone=dockpanel_events:5m rate=5r/s;
 
 /// What a page loads from `/_dockpanel/insights.js`. It is served from a
 /// single-quoted nginx string, so it must hold no `'`, `$` or backslash.
-/// No cookie, no storage: it reports the path and the referring host.
-const ANALYTICS_SCRIPT: &str = r#"(function(){var w=window,d=document,l=location,last=null;if(w.__dpInsights||navigator.webdriver)return;w.__dpInsights=1;function send(){var p=l.pathname;if(p===last)return;var r=last===null?(d.referrer.split("/")[2]||""):l.host;last=p;var u="/_dockpanel/e?p="+encodeURIComponent(p)+"&r="+encodeURIComponent(r)+"&t="+Date.now();if(w.fetch)fetch(u,{keepalive:true,cache:"no-store"}).catch(function(){});else new Image().src=u}["pushState","replaceState"].forEach(function(n){var f=history[n];history[n]=function(){var x=f.apply(this,arguments);send();return x}});w.addEventListener("popstate",send);send()})();"#;
+/// No cookie, no storage: it reports the path and the referring host. The answer
+/// is read: an unread one leaves the request pending for as long as the page lives.
+const ANALYTICS_SCRIPT: &str = r#"(function(){var w=window,d=document,l=location,last=null;if(w.__dpInsights||navigator.webdriver)return;w.__dpInsights=1;function send(){var p=l.pathname;if(p===last)return;var r=last===null?(d.referrer.split("/")[2]||""):l.host;last=p;var u="/_dockpanel/e?p="+encodeURIComponent(p)+"&r="+encodeURIComponent(r)+"&t="+Date.now();if(w.fetch)fetch(u,{keepalive:true,cache:"no-store"}).then(function(r){return r.blob()}).catch(function(){});else new Image().src=u}["pushState","replaceState"].forEach(function(n){var f=history[n];history[n]=function(){var x=f.apply(this,arguments);send();return x}});w.addEventListener("popstate",send);send()})();"#;
 
 pub fn has_analytics_block(body: &str) -> bool {
     body.lines().any(|l| l.trim_end() == ANALYTICS_BEGIN)
@@ -2729,6 +2730,7 @@ mod analytics_block_tests {
     #[test]
     fn the_script_survives_an_nginx_single_quoted_string() {
         assert!(!ANALYTICS_SCRIPT.contains(['\'', '$', '\\', '\n']));
+        assert!(ANALYTICS_SCRIPT.contains("return r.blob()"), "the beacon's answer must be read");
     }
 
     #[test]
