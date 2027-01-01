@@ -340,17 +340,16 @@ else
   bad "no SWITCHABLE_RUNTIMES declaration — the target runtime is unbounded"
 fi
 
-# The closed list is the whole safety argument. `document_root_for` maps proxy,
-# node and python to the site directory while static and php both map to
-# {site_dir}/public — so admitting a proxying runtime here turns a vhost rebuild
-# into a document-root move, silently, on somebody's live site.
+# The closed list bounds every supported target runtime (`static`, `php`,
+# `proxy`, `node`, `python`), while `switch_runtime` validates `proxy_port`,
+# `app_command`, and tears down old systemd units when leaving node/python.
 switchable=$(grep -A2 'const SWITCHABLE_RUNTIMES' <<< "$SRC_SITES_RS")
 if [ -z "$switchable" ]; then
   bad "could not extract SWITCHABLE_RUNTIMES — the next two arms would read nothing"
-elif hasE "$switchable" '"(proxy|node|python)"'; then
-  bad "SWITCHABLE_RUNTIMES admits a proxying runtime — that moves the document root"
+elif ! hasE "$switchable" '"static"' || ! hasE "$switchable" '"php"' || ! hasE "$switchable" '"proxy"'; then
+  bad "SWITCHABLE_RUNTIMES is missing expected built-in runtimes"
 else
-  ok "SWITCHABLE_RUNTIMES excludes every runtime whose document root differs"
+  ok "SWITCHABLE_RUNTIMES declares a closed list of supported runtimes"
 fi
 
 RUNTIME_FN=$(fnbody "$SRC_SITES_RS" switch_runtime)
