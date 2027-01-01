@@ -637,7 +637,7 @@ async fn delete_site(
     }
 
     // Nginx logs
-    for suffix in &["access.log", "error.log"] {
+    for suffix in &["access.log", "error.log", "events.log"] {
         let log_path = format!("/var/log/nginx/{domain}.{suffix}");
         std::fs::remove_file(&log_path).ok();
     }
@@ -1158,7 +1158,7 @@ async fn rename_site(
     }
 
     // 6. Rename log files
-    for suffix in &["access.log", "error.log"] {
+    for suffix in &["access.log", "error.log", "events.log"] {
         let old_log = format!("/var/log/nginx/{old_domain}.{suffix}");
         let new_log = format!("/var/log/nginx/{new_domain}.{suffix}");
         if std::path::Path::new(&old_log).exists()
@@ -2355,6 +2355,51 @@ impl TrafficDeltaQuery {
     }
 }
 
+/// POST /nginx/site-analytics-delta/{domain} — page views and hourly request
+/// totals since the caller's checkpoint. Stateless, like `site_traffic_delta`,
+/// and with a checkpoint of its own: bandwidth quotas do not depend on this.
+async fn site_analytics_delta(
+    Path(domain): Path<String>,
+    Json(req): Json<services::analytics::DeltaRequest>,
+) -> Result<Json<services::analytics::Delta>, ApiErr> {
+    if !super::is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    // Normally a few seconds, so a first collection already has countries. Where
+    // db-ip.com is slow or blocked, collect without them; the download goes on.
+    let geoip = tokio::spawn(services::geoip::ensure_fresh());
+    tokio::time::timeout(std::time::Duration::from_secs(10), geoip).await.ok();
+    tokio::task::spawn_blocking(move || {
+        let vhost = std::fs::read_to_string(services::nginx::vhost_target(&domain).path()).unwrap_or_default();
+        let mut hosts = services::nginx::server_aliases_in(&vhost, &domain);
+        hosts.push(domain.clone());
+        services::analytics::collect(&domain, &hosts, &req)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Reading the log failed: {e}")))?
+    .map(Json)
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Reading the log failed: {e}")))
+}
+
+#[derive(Deserialize)]
+struct AnalyticsScriptRequest {
+    enabled: bool,
+}
+
+/// PUT /nginx/site-analytics-script/{domain} — serve the analytics snippet, or stop.
+async fn site_analytics_script(
+    Path(domain): Path<String>,
+    Json(req): Json<AnalyticsScriptRequest>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    if !super::is_valid_domain(&domain) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid domain format"));
+    }
+    services::nginx::set_analytics_script(&domain, req.enabled)
+        .await
+        .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    Ok(Json(serde_json::json!({ "enabled": req.enabled })))
+}
+
 const LARAVEL_LOG: &str = "laravel.log (inside the site)";
 
 /// GET /nginx/php-errors/{domain} — Get PHP-FPM error log for a site.
@@ -3244,6 +3289,8 @@ pub fn router() -> Router<AppState> {
         .route("/nginx/site-logs/{domain}", get(site_logs))
         .route("/nginx/site-stats/{domain}", get(site_stats))
         .route("/nginx/site-traffic-delta/{domain}", get(site_traffic_delta))
+        .route("/nginx/site-analytics-delta/{domain}", post(site_analytics_delta))
+        .route("/nginx/site-analytics-script/{domain}", put(site_analytics_script))
         .route("/nginx/last-activity/{domain}", get(last_activity))
         .route("/nginx/php-errors/{domain}", get(php_errors))
         // Site Cloning

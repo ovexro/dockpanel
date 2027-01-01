@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — analytics for every site
+
+- A site now has an **Analytics** tab: visitors, page views and requests over 24 hours, 7, 30 or 90 days, compared with the period before, with its pages, referrers, countries, browsers, operating systems, devices and status codes. Click a row to filter by it. The numbers come from the site's nginx access log, and known bots are left out. API: `GET /api/sites/{id}/analytics`.
+- It is **off by default**. An administrator turns it on for a site in that tab, or with `PUT /api/sites/{id}/analytics`. While a site is off its log is not read and nothing is stored for it, and turning it off deletes what was collected.
+- An optional tracking script, served from the site's own domain and without cookies, also counts page changes inside single-page apps and pages served from a cache. Turn it on in the tab, or with `PUT /api/sites/{id}/analytics/script`.
+- Visitor addresses are not stored: a visitor is a hash under a key that is deleted within two days. Countries are looked up on the site's own server with the DB-IP Lite database, which a server downloads monthly from `download.db-ip.com` once one of its sites has analytics on.
+- Remote servers need their agent updated before their sites have analytics.
+- The page shown by the **JS Challenge** bot protection is now sent with status 202 instead of 200, so that analytics do not count it as a page view. Existing sites are updated when the agent starts.
+
+### Changed — the site page is divided into tabs
+
+- Overview, Analytics, Domains & SSL, Performance, Security, Logs and Settings replace one long page. Rename, Clone, Transfer and Delete are at the end of **Settings**. The **Traffic Stats** card is replaced by the Analytics tab; `GET /api/sites/{id}/stats` is unchanged.
+
 ### Fixed — Update, Version and environment edits took a compose service off its network
 
 A service deployed from a compose file lives on its own Docker network, where the other services reach it by name. **Update**, **Version** and saving the environment of one of its containers recreated it on Docker's default network instead, so it could no longer find its database (or be found), and usually restarted in a loop. This affected containers deployed with `POST /api/apps/compose/deploy`, which appear in the Apps list, and stack containers changed through the API.

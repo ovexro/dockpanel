@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { api, ApiError } from "../api";
 import { formatDate } from "../utils/format";
@@ -7,6 +7,8 @@ import { PrereqCallout, useDnsPrereq, prereqBlocks } from "../components/Prerequ
 import PhpVersionPicker from "../components/PhpVersionPicker";
 import SiteAppCard from "../components/SiteAppCard";
 import SiteIsolationCard from "../components/SiteIsolationCard";
+import SiteAnalytics, { SiteTrafficSummary } from "../components/SiteAnalytics";
+import SiteTabs, { useSiteTab } from "../components/SiteTabs";
 import { useAuth } from "../context/AuthContext";
 
 interface Site {
@@ -56,6 +58,7 @@ interface StagingInfo {
 export default function SiteDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [tab, setTab] = useSiteTab();
   const { user } = useAuth();
   /** Holds sites, cannot claim a new domain — see `domain_claim::ensure_claimable`. */
   const isClient = user?.role === "client";
@@ -153,20 +156,8 @@ export default function SiteDetail() {
   const [errorLogs, setErrorLogs] = useState("");
   const [phpErrors, setPhpErrors] = useState("");
   const [logsLoading, setLogsLoading] = useState(false);
-  const [showAccessLogs, setShowAccessLogs] = useState(false);
+  const [showAccessLogs, setShowAccessLogs] = useState(true);
   const [logType, setLogType] = useState<"access" | "error" | "php">("access");
-
-  // Traffic Stats
-  interface TrafficStats {
-    requests: number;
-    unique_ips: number;
-    bandwidth_mb: string;
-    top_pages?: { path: string; count: number }[];
-    status_codes?: Record<string, number>;
-  }
-  const [stats, setStats] = useState<TrafficStats | null>(null);
-  const [statsLoading, setStatsLoading] = useState(false);
-  const [showStats, setShowStats] = useState(false);
 
   // Health Check
   const [health, setHealth] = useState<{ healthy: boolean; status: number; response_time_ms: number } | null>(null);
@@ -358,6 +349,14 @@ export default function SiteDetail() {
     finally { setLogsLoading(false); }
   };
 
+  // The tab holds nothing else, so it opens with the log already loaded.
+  useEffect(() => {
+    if (tab !== "logs" || !showAccessLogs) return;
+    if (logType === "php") loadPhpErrors();
+    else loadLogs(logType as "access" | "error");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, id]);
+
   const loadPhpErrors = async () => {
     setLogsLoading(true);
     try {
@@ -367,18 +366,6 @@ export default function SiteDetail() {
       setPhpErrors("");
     } finally {
       setLogsLoading(false);
-    }
-  };
-
-  const loadStats = async () => {
-    setStatsLoading(true);
-    try {
-      const data = await api.get<TrafficStats>(`/sites/${id}/stats`);
-      setStats(data);
-    } catch {
-      setStats(null);
-    } finally {
-      setStatsLoading(false);
     }
   };
 
@@ -502,6 +489,13 @@ export default function SiteDetail() {
       .catch(() => setBandwidthUsage(null));
   }, [id]);
 
+  // Rename, clone and transfer sit at the end of the Settings tab, and what they
+  // answer is shown above the tabs: bring it into view.
+  const notices = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (renameNotice || cloneMsg || transferMsg) notices.current?.scrollIntoView({ block: "center" });
+  }, [renameNotice, cloneMsg, transferMsg]);
+
   const handleDelete = async () => {
     if (!confirmDelete) {
       setConfirmDelete(true);
@@ -604,7 +598,7 @@ export default function SiteDetail() {
   }
 
   return (
-    <div className="p-6 lg:p-8">
+    <div className="dp-site p-6 lg:p-8">
       {/* Breadcrumb */}
       <div className="mb-6">
         <Link to="/sites" className="text-sm text-dark-200 hover:text-dark-100">
@@ -615,10 +609,10 @@ export default function SiteDetail() {
       </div>
 
       {/* Header */}
-      <div className="flex items-start justify-between mb-6">
+      <div className="flex items-start justify-between gap-4 flex-wrap mb-6">
         <div>
-          <h1 className="text-sm font-medium text-dark-300 uppercase font-mono tracking-widest">{site.domain}</h1>
-          <div className="flex items-center gap-3 mt-2">
+          <h1 className="text-xl font-semibold text-dark-50 break-all">{site.domain}</h1>
+          <div className="flex items-center gap-3 mt-2 flex-wrap">
             <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
               site.enabled === false ? "bg-warn-500/10 text-warn-400" : statusColors[site.status] || "bg-dark-700 text-dark-200"
             }`}>
@@ -627,14 +621,6 @@ export default function SiteDetail() {
             <span className="text-sm text-dark-200">
               {runtimeLabels[site.runtime] || site.runtime}
             </span>
-            <button disabled={checkingHealth} onClick={async () => {
-              setCheckingHealth(true);
-              try { const data = await api.get<{ healthy: boolean; status: number; response_time_ms: number }>(`/sites/${id}/health`); setHealth(data); }
-              catch { setHealth({ healthy: false, status: 0, response_time_ms: 0 }); }
-              finally { setCheckingHealth(false); }
-            }} className="px-3 py-1.5 bg-dark-700 text-dark-100 rounded text-xs font-medium hover:bg-dark-600 disabled:opacity-50 transition-colors">
-              {checkingHealth ? "Checking..." : "Health Check"}
-            </button>
             {health && (
               <span className={`text-xs font-mono ${health.healthy ? "text-rust-400" : "text-danger-400"}`}>
                 {health.status > 0 ? `${health.status}` : "Down"} · {health.response_time_ms}ms
@@ -660,158 +646,34 @@ export default function SiteDetail() {
             )}
           </div>
         </div>
-        <div>
-          {confirmDelete ? (
-            <div className="flex items-center gap-2">
-              <span className="text-sm text-danger-400">Are you sure?</span>
-              <button
-                onClick={handleDelete}
-                disabled={deleting}
-                className="px-3 py-1.5 bg-danger-500 text-white rounded-lg text-sm hover:bg-danger-600 disabled:opacity-50"
-              >
-                {deleting ? "Deleting..." : "Yes, delete"}
-              </button>
-              <button
-                onClick={() => setConfirmDelete(false)}
-                className="px-3 py-1.5 bg-dark-600 text-dark-100 rounded-lg text-sm hover:bg-dark-500"
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              {/* Enable/Disable toggle */}
-              <button disabled={toggling} onClick={async () => {
-                setToggling(true);
-                try {
-                  await api.put(`/sites/${id}/toggle`, { enabled: !site?.enabled });
-                  setSite(s => s ? { ...s, enabled: !s.enabled } : s);
-                } catch (e) { setError(e instanceof Error ? e.message : "Toggle failed"); }
-                finally { setToggling(false); }
-              }} className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 ${
-                site?.enabled !== false
-                  ? "bg-warn-500/10 text-warn-400 hover:bg-warn-500/20"
-                  : "bg-rust-500/10 text-rust-400 hover:bg-rust-500/20"
-              }`}>
-                {toggling ? "..." : site?.enabled !== false ? "Disable" : "Enable"}
-              </button>
-              {/* Rename */}
-              <button onClick={() => { setNewDomain(site?.domain || ""); setShowRename(true); setRenameMsg(""); }}
-                className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors">
-                Rename
-              </button>
-              {/* Clone */}
-              {showCloneInput ? (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={cloneDomainValue}
-                    onChange={(e) => setCloneDomainValue(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && cloneDomainValue) {
-                        setShowCloneInput(false);
-                        setCloning(true);
-                        setCloneMsg("");
-                        api.post(`/sites/${id}/clone`, { domain: cloneDomainValue })
-                          .then(() => setCloneMsg(`Site cloned to ${cloneDomainValue}`))
-                          .catch((err) => setCloneMsg(err instanceof Error ? err.message : "Clone failed"))
-                          .finally(() => setCloning(false));
-                      }
-                      if (e.key === "Escape") setShowCloneInput(false);
-                    }}
-                    autoFocus
-                    className="w-48 px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm font-mono text-dark-100"
-                    placeholder="Clone to domain"
-                  />
-                  <button
-                    disabled={!cloneDomainValue || cloning}
-                    onClick={() => {
-                      setShowCloneInput(false);
-                      setCloning(true);
-                      setCloneMsg("");
-                      api.post(`/sites/${id}/clone`, { domain: cloneDomainValue })
-                        .then(() => setCloneMsg(`Site cloned to ${cloneDomainValue}`))
-                        .catch((err) => setCloneMsg(err instanceof Error ? err.message : "Clone failed"))
-                        .finally(() => setCloning(false));
-                    }}
-                    className="px-3 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium disabled:opacity-50"
-                  >
-                    {cloning ? "Cloning..." : "Clone"}
-                  </button>
-                  <button onClick={() => setShowCloneInput(false)} className="px-3 py-2 bg-dark-600 text-dark-200 rounded-lg text-sm font-medium">Cancel</button>
-                </div>
-              ) : (
-                /* Clone, Create Staging and Add Alias all end in
-                   `domain_claim::ensure_claimable`, so all three are refusals for a
-                   `client` — on the site they DO own, which is what made them read
-                   as a fault rather than a rule. Hidden rather than disabled: a
-                   disabled control still says "this is for you, later", and for
-                   this role there is no later. */
-                !isClient && (
-                  <button disabled={cloning} onClick={() => { setCloneDomainValue(`clone-${site?.domain}`); setShowCloneInput(true); }}
-                    className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 disabled:opacity-50 transition-colors">
-                    {cloning ? "Cloning..." : "Clone"}
-                  </button>
-                )
-              )}
-              {user?.role === "admin" && (
-                showTransfer ? (
-                  <div className="flex items-center gap-2">
-                    {/* Picked, not typed. The endpoint answers 404 "No account
-                        with that email" on a typo, so a text field could only
-                        fail late — and an operator does not carry their clients'
-                        addresses in their head. */}
-                    <select
-                      value={transferEmail}
-                      onChange={(e) => setTransferEmail(e.target.value)}
-                      autoFocus
-                      className="w-64 px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm text-dark-100"
-                    >
-                      <option value="">Choose an account…</option>
-                      {transferTargets.map((u) => (
-                        <option key={u.id} value={u.email}>{u.email} ({u.role})</option>
-                      ))}
-                    </select>
-                    <button
-                      disabled={!transferEmail || transferring}
-                      onClick={() => {
-                        setTransferring(true);
-                        setTransferMsg("");
-                        api.post(`/sites/${id}/transfer`, { email: transferEmail })
-                          .then(() => {
-                            setShowTransfer(false);
-                            setTransferMsg(
-                              `Transferred to ${transferEmail}. You no longer own this site — ` +
-                              `find it again under Sites → "All sites on this server".`
-                            );
-                          })
-                          .catch((err) => setTransferMsg(err instanceof Error ? err.message : "Transfer failed"))
-                          .finally(() => setTransferring(false));
-                      }}
-                      className="px-3 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium disabled:opacity-50"
-                    >
-                      {transferring ? "Transferring..." : "Transfer"}
-                    </button>
-                    <button onClick={() => setShowTransfer(false)} className="px-3 py-2 bg-dark-600 text-dark-200 rounded-lg text-sm font-medium">Cancel</button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => setShowTransfer(true)}
-                    title="Hand this site to another account. Ownership is exclusive — the current owner loses access."
-                    className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors"
-                  >
-                    Transfer
-                  </button>
-                )
-              )}
-              <button
-                onClick={handleDelete}
-                className="px-4 py-2 bg-danger-500/10 text-danger-400 rounded-lg text-sm font-medium hover:bg-danger-500/20 transition-colors"
-              >
-                Delete
-              </button>
-            </div>
-          )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <a href={`${site.ssl_enabled ? "https" : "http"}://${site.domain}`} target="_blank" rel="noopener noreferrer"
+            className="dp-action px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors">
+            Visit
+          </a>
+          <button disabled={checkingHealth} onClick={async () => {
+            setCheckingHealth(true);
+            try { const data = await api.get<{ healthy: boolean; status: number; response_time_ms: number }>(`/sites/${id}/health`); setHealth(data); }
+            catch { setHealth({ healthy: false, status: 0, response_time_ms: 0 }); }
+            finally { setCheckingHealth(false); }
+          }} className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 disabled:opacity-50 transition-colors">
+            {checkingHealth ? "Checking..." : "Health Check"}
+          </button>
+          {/* Enable/Disable toggle */}
+          <button disabled={toggling} onClick={async () => {
+            setToggling(true);
+            try {
+              await api.put(`/sites/${id}/toggle`, { enabled: !site?.enabled });
+              setSite(s => s ? { ...s, enabled: !s.enabled } : s);
+            } catch (e) { setError(e instanceof Error ? e.message : "Toggle failed"); }
+            finally { setToggling(false); }
+          }} className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 ${
+            site?.enabled !== false
+              ? "bg-warn-500/10 text-warn-400 hover:bg-warn-500/20"
+              : "bg-rust-500/10 text-rust-400 hover:bg-rust-500/20"
+          }`}>
+            {toggling ? "..." : site?.enabled !== false ? "Disable" : "Enable"}
+          </button>
         </div>
       </div>
       {/* Disabled banner */}
@@ -819,7 +681,7 @@ export default function SiteDetail() {
         <div className="mb-4 px-4 py-3 rounded-lg text-sm bg-warn-500/10 text-warn-500 border border-warn-500/20 flex items-center justify-between">
           <span>
             {site.bandwidth_suspended_at
-              ? `This site was automatically disabled on ${formatDate(site.bandwidth_suspended_at)} for exceeding its monthly bandwidth quota (${site.bandwidth_quota_mb} MB). Visitors see a 503 maintenance page. Raise the quota below to restore it immediately, or it restores automatically next month.`
+              ? `This site was automatically disabled on ${formatDate(site.bandwidth_suspended_at)} for exceeding its monthly bandwidth quota (${site.bandwidth_quota_mb} MB). Visitors see a 503 maintenance page. Raise the quota on the Performance tab to restore it immediately, or it restores automatically next month.`
               : "This site is currently disabled. Visitors see a 503 maintenance page."}
           </span>
           <button disabled={toggling} onClick={async () => {
@@ -835,44 +697,8 @@ export default function SiteDetail() {
         </div>
       )}
 
-      {/* Rename modal */}
-      {showRename && (
-        <div className="mb-4 p-4 rounded-lg bg-dark-800 border border-dark-600">
-          <h3 className="text-sm font-medium text-dark-100 mb-3">Rename Domain</h3>
-          {site.ssl_enabled && (
-            <p className="mb-3 text-xs text-warn-400">
-              This site has an SSL certificate. A rename moves it but cannot re-issue it: it keeps naming {site.domain} until you issue a new one for the new domain.
-            </p>
-          )}
-          <div className="flex items-center gap-3">
-            <input type="text" value={newDomain} onChange={e => setNewDomain(e.target.value)}
-              placeholder="new-domain.com"
-              className="flex-1 bg-dark-700 text-dark-50 border border-dark-500 rounded-lg px-3 py-2 text-sm font-mono focus:ring-1 focus:ring-rust-500 focus:border-rust-500 outline-none" />
-            <button disabled={renaming || !newDomain || newDomain === site.domain} onClick={async () => {
-              setRenaming(true);
-              setRenameMsg("");
-              try {
-                const r = await api.put<{ ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
-                setRenameNotice(r?.ssl_reissue_needed
-                  ? `Domain renamed to ${newDomain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one in the SSL section below.`
-                  : `Domain renamed to ${newDomain}.`);
-                setSite(s => s ? { ...s, domain: newDomain } : s);
-                setShowRename(false);
-              } catch (e) { setRenameMsg(e instanceof Error ? e.message : "Rename failed"); }
-              finally { setRenaming(false); }
-            }} className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50">
-              {renaming ? "Renaming..." : "Rename"}
-            </button>
-            <button onClick={() => setShowRename(false)} className="px-4 py-2 bg-dark-600 text-dark-100 rounded-lg text-sm hover:bg-dark-500">
-              Cancel
-            </button>
-          </div>
-          {renameMsg && (
-            <p className={`mt-2 text-xs ${renameMsg.includes("renamed") ? "text-rust-400" : "text-danger-400"}`}>{renameMsg}</p>
-          )}
-        </div>
-      )}
 
+      <div ref={notices}>
       {renameNotice && (
         <div className={`mb-4 px-4 py-3 rounded-lg text-sm flex items-start justify-between gap-3 ${
           renameNotice.includes("SSL certificate") ? "bg-warn-500/10 text-warn-400 border border-warn-500/20" : "bg-rust-500/10 text-rust-400 border border-rust-500/20"
@@ -893,16 +719,42 @@ export default function SiteDetail() {
         }`}>{transferMsg}</div>
       )}
 
+      </div>
+
+      <SiteTabs current={tab} onSelect={setTab} />
+
       {/* Details */}
-      <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
-        <dl className="divide-y divide-dark-600">
-          <div className="px-5 py-4 grid grid-cols-3">
+      {(tab === "overview" || tab === "domains" || tab === "settings") && (
+      <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
+        <dl className={tab === "overview" ? "grid lg:grid-cols-2 -mb-px [&>div]:border-b [&>div]:border-dark-600" : ""}>
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
             <dt className="text-sm font-medium text-dark-200">Domain</dt>
             <dd className="text-sm text-dark-50 col-span-2 font-mono">{site.domain}</dd>
           </div>
-          <div className="px-5 py-4 grid grid-cols-3">
+          )}
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
             <dt className="text-sm font-medium text-dark-200">Runtime</dt>
             <dd className="text-sm text-dark-50 col-span-2">
+              {runtimeLabels[site.runtime] || site.runtime}{site.runtime === "php" && site.php_version && ` ${site.php_version}`}
+            </dd>
+          </div>
+          )}
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
+            <dt className="text-sm font-medium text-dark-200">SSL</dt>
+            <dd className="text-sm text-dark-50 col-span-2">
+              <button type="button" onClick={() => setTab("domains")} className="underline underline-offset-2 decoration-dark-400 hover:decoration-current">
+                {site.ssl_enabled ? "Enabled" : "Not enabled"}
+              </button>
+            </dd>
+          </div>
+          )}
+          {tab === "settings" && (
+          <div>
+            <dt className="px-5 py-4 border-b border-dark-600 text-sm font-medium text-dark-50">Runtime</dt>
+            <dd className="p-5 text-sm text-dark-50">
               <div className="space-y-2">
                 <div className="flex items-center gap-3 flex-wrap">
                   <span>{runtimeLabels[site.runtime] || site.runtime}</span>
@@ -1031,14 +883,15 @@ export default function SiteDetail() {
               </div>
             </dd>
           </div>
-          {site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && (
-            <div className="px-5 py-4 grid grid-cols-3">
+          )}
+          {tab === "overview" && site.proxy_port && site.runtime !== "node" && site.runtime !== "python" && (
+            <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
               <dt className="text-sm font-medium text-dark-200">Proxy Port</dt>
               <dd className="text-sm text-dark-50 col-span-2 font-mono">{site.proxy_port}</dd>
             </div>
           )}
-          {site.runtime === "php" && (
-            <div className="px-5 py-4 grid grid-cols-3">
+          {tab === "settings" && site.runtime === "php" && (
+            <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
               <dt className="text-sm font-medium text-dark-200">PHP Version</dt>
               <dd className="text-sm col-span-2">
                 <div className="space-y-2">
@@ -1088,15 +941,16 @@ export default function SiteDetail() {
               </dd>
             </div>
           )}
-          {site.runtime === "php" && site.php_preset && site.php_preset !== "generic" && (
-            <div className="px-5 py-4 grid grid-cols-3">
+          {tab === "overview" && site.runtime === "php" && site.php_preset && site.php_preset !== "generic" && (
+            <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
               <dt className="text-sm font-medium text-dark-200">Framework</dt>
               <dd className="text-sm text-dark-50 col-span-2 capitalize">{site.php_preset}</dd>
             </div>
           )}
-          <div className="px-5 py-4 grid grid-cols-3">
-            <dt className="text-sm font-medium text-dark-200">SSL</dt>
-            <dd className="text-sm col-span-2">
+          {tab === "domains" && (
+          <div>
+            <dt className="px-5 py-4 border-b border-dark-600 text-sm font-medium text-dark-50">SSL</dt>
+            <dd className="p-5 text-sm">
               {site.ssl_enabled ? (
                 <div className="space-y-1">
                   <span className="inline-flex items-center gap-1 text-rust-400">
@@ -1354,7 +1208,9 @@ export default function SiteDetail() {
               )}
             </dd>
           </div>
-          <div className="px-5 py-4 grid grid-cols-3">
+          )}
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
             <dt className="text-sm font-medium text-dark-200">Status</dt>
             <dd className="text-sm col-span-2">
               <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${statusColors[site.status] || "bg-dark-700 text-dark-200"}`}>
@@ -1362,27 +1218,37 @@ export default function SiteDetail() {
               </span>
             </dd>
           </div>
-          <div className="px-5 py-4 grid grid-cols-3">
+          )}
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
             <dt className="text-sm font-medium text-dark-200">Created</dt>
             <dd className="text-sm text-dark-50 col-span-2">
               {formatDate(site.created_at)}
             </dd>
           </div>
-          <div className="px-5 py-4 grid grid-cols-3">
+          )}
+          {tab === "overview" && (
+          <div className="px-5 py-3.5 grid grid-cols-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)] items-baseline">
             <dt className="text-sm font-medium text-dark-200">Last Updated</dt>
             <dd className="text-sm text-dark-50 col-span-2">
               {formatDate(site.updated_at)}
             </dd>
           </div>
+          )}
         </dl>
       </div>
+      )}
 
-      {(site.runtime === "node" || site.runtime === "python") && (
+      {tab === "settings" && (site.runtime === "node" || site.runtime === "python") && (
         <SiteAppCard key={site.id} site={site} onSaved={setSite} />
       )}
 
+      {tab === "analytics" && <SiteAnalytics key={site.id} siteId={site.id} />}
+      {tab === "overview" && <SiteTrafficSummary siteId={site.id} onOpen={() => setTab("analytics")} />}
+
       {/* Quick actions */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mt-6">
+      {tab === "overview" && (
+      <div className={`grid grid-cols-2 sm:grid-cols-3 gap-4 mt-6 ${site.php_preset === "wordpress" ? "xl:grid-cols-6" : "xl:grid-cols-5"}`}>
         <Link
           to={`/sites/${id}/files`}
           className="bg-dark-800 rounded-lg border border-dark-500 p-5 hover:border-accent-400 hover:shadow-sm transition-all group"
@@ -1482,15 +1348,16 @@ export default function SiteDetail() {
           </Link>
         )}
       </div>
+      )}
 
       {/* Resource Limits */}
-      {site.status === "active" && (
+      {tab === "performance" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Resource Limits</h2>
+            <h2 className="text-sm font-medium text-dark-50">Resource Limits</h2>
           </div>
           <div className="p-5 space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div className={`grid grid-cols-1 sm:grid-cols-3 gap-4 ${site.runtime === "php" ? "xl:grid-cols-5" : ""}`}>
               <div>
                 <label className="block text-xs font-medium text-dark-200 mb-1">Rate Limit (req/s per IP)</label>
                 <input
@@ -1650,10 +1517,10 @@ export default function SiteDetail() {
       )}
 
       {/* FastCGI Cache — PHP sites only */}
-      {site.runtime === "php" && site.status === "active" && (
+      {tab === "performance" && site.runtime === "php" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">FastCGI Cache</h2>
+            <h2 className="text-sm font-medium text-dark-50">FastCGI Cache</h2>
             <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
               site.fastcgi_cache ? "bg-rust-500/10 text-rust-400" : "bg-dark-700 text-dark-300"
             }`}>
@@ -1719,10 +1586,10 @@ export default function SiteDetail() {
       )}
 
       {/* Redis Object Cache — PHP sites only */}
-      {site.runtime === "php" && site.status === "active" && (
+      {tab === "performance" && site.runtime === "php" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Redis Object Cache</h2>
+            <h2 className="text-sm font-medium text-dark-50">Redis Object Cache</h2>
             <div className="flex items-center gap-2">
               {site.redis_cache && (
                 <span className="text-[10px] font-mono text-dark-400">DB {site.redis_db}</span>
@@ -1792,13 +1659,13 @@ export default function SiteDetail() {
         </div>
       )}
 
-      {site.status === "active" && <SiteIsolationCard key={site.id} site={site} onChanged={setSite} />}
+      {tab === "security" && site.status === "active" && <SiteIsolationCard key={site.id} site={site} onChanged={setSite} />}
 
       {/* SFTP Access */}
-      {site.status === "active" && (
+      {tab === "security" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">SFTP Access</h2>
+            <h2 className="text-sm font-medium text-dark-50">SFTP Access</h2>
             <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
               site.sftp_enabled ? "bg-rust-500/10 text-rust-400" : "bg-dark-700 text-dark-300"
             }`}>
@@ -1915,10 +1782,10 @@ export default function SiteDetail() {
       )}
 
       {/* WAF (ModSecurity) */}
-      {site.status === "active" && (
+      {tab === "security" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Web Application Firewall</h2>
+            <h2 className="text-sm font-medium text-dark-50">Web Application Firewall</h2>
             <div className="flex items-center gap-2">
               {site.waf_enabled && (
                 <span className={`text-[10px] font-mono ${site.waf_mode === "prevention" ? "text-danger-400" : "text-warn-400"}`}>
@@ -2070,9 +1937,10 @@ export default function SiteDetail() {
       )}
 
       {/* Security Headers (CSP) */}
+      {tab === "security" && (
       <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
         <div className="px-5 py-4 border-b border-dark-600">
-          <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Security Headers</h2>
+          <h2 className="text-sm font-medium text-dark-50">Security Headers</h2>
           <p className="text-xs text-dark-200 mt-1">Content-Security-Policy and Permissions-Policy headers per site</p>
         </div>
         <div className="p-5 space-y-4">
@@ -2127,12 +1995,14 @@ export default function SiteDetail() {
           >{headersSaving ? "Saving..." : "Save Headers"}</button>
         </div>
       </div>
+      )}
 
       {/* Bot Protection */}
+      {tab === "security" && (
       <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
         <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
           <div>
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Bot Protection</h2>
+            <h2 className="text-sm font-medium text-dark-50">Bot Protection</h2>
             <p className="text-xs text-dark-200 mt-1">Block scrapers and bad bots. Legitimate search engines (Google, Bing) are always allowed.</p>
           </div>
           <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
@@ -2176,12 +2046,13 @@ export default function SiteDetail() {
           {botMsg && <p className="text-xs text-rust-400">{botMsg}</p>}
         </div>
       </div>
+      )}
 
       {/* Image Optimization */}
-      {site.status === "active" && (site.runtime === "php" || site.runtime === "static") && (
+      {tab === "performance" && site.status === "active" && (site.runtime === "php" || site.runtime === "static") && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Image Optimization</h2>
+            <h2 className="text-sm font-medium text-dark-50">Image Optimization</h2>
           </div>
           <div className="p-5 space-y-4">
             <p className="text-sm text-dark-200">
@@ -2235,10 +2106,10 @@ export default function SiteDetail() {
       )}
 
       {/* Staging Environment */}
-      {site.status === "active" && !site.parent_site_id && (
+      {tab === "domains" && site.status === "active" && !site.parent_site_id && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Staging Environment</h2>
+            <h2 className="text-sm font-medium text-dark-50">Staging Environment</h2>
             {staging?.exists && staging.site && (
               <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${statusColors[staging.site.status] || "bg-dark-700 text-dark-200"}`}>
                 {staging.site.status}
@@ -2450,13 +2321,13 @@ export default function SiteDetail() {
       )}
 
       {/* Redirect Rules */}
-      {site.status === "active" && (
+      {tab === "domains" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <button
             onClick={() => setShowRedirects(!showRedirects)}
-            className="w-full px-5 py-4 border-b border-dark-600 flex items-center justify-between text-left"
+            className={`w-full px-5 py-4 flex items-center justify-between text-left hover:bg-dark-700/30 transition-colors ${showRedirects ? "border-b border-dark-600" : ""}`}
           >
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Redirect Rules</h2>
+            <h2 className="text-sm font-medium text-dark-50">Redirect Rules</h2>
             <div className="flex items-center gap-2">
               {redirects.length > 0 && (
                 <span className="text-xs text-dark-200">{redirects.length} rule{redirects.length !== 1 ? "s" : ""}</span>
@@ -2573,13 +2444,13 @@ export default function SiteDetail() {
       )}
 
       {/* Password Protection */}
-      {site.status === "active" && (
+      {tab === "security" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <button
             onClick={() => setShowProtect(!showProtect)}
-            className="w-full px-5 py-4 border-b border-dark-600 flex items-center justify-between text-left"
+            className={`w-full px-5 py-4 flex items-center justify-between text-left hover:bg-dark-700/30 transition-colors ${showProtect ? "border-b border-dark-600" : ""}`}
           >
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Password Protection</h2>
+            <h2 className="text-sm font-medium text-dark-50">Password Protection</h2>
             <div className="flex items-center gap-2">
               {protectedPaths.length > 0 && (
                 <span className="text-xs text-dark-200">{protectedPaths.length} path{protectedPaths.length !== 1 ? "s" : ""}</span>
@@ -2695,13 +2566,13 @@ export default function SiteDetail() {
       )}
 
       {/* Domain Aliases */}
-      {site.status === "active" && (
+      {tab === "domains" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <button
             onClick={() => setShowAliases(!showAliases)}
-            className="w-full px-5 py-4 border-b border-dark-600 flex items-center justify-between text-left"
+            className={`w-full px-5 py-4 flex items-center justify-between text-left hover:bg-dark-700/30 transition-colors ${showAliases ? "border-b border-dark-600" : ""}`}
           >
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Domain Aliases</h2>
+            <h2 className="text-sm font-medium text-dark-50">Domain Aliases</h2>
             <div className="flex items-center gap-2">
               {aliases.length > 0 && (
                 <span className="text-xs text-dark-200">{aliases.length} alias{aliases.length !== 1 ? "es" : ""}</span>
@@ -2792,11 +2663,11 @@ export default function SiteDetail() {
       )}
 
       {/* Access Logs */}
-      {site.status === "active" && (
+      {tab === "logs" && site.status === "active" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <button onClick={() => { setShowAccessLogs(!showAccessLogs); if (!showAccessLogs) loadLogs(logType === "php" ? "access" : logType as "access" | "error"); }}
             className="w-full px-5 py-4 flex items-center justify-between hover:bg-dark-700/30 transition-colors">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Access Logs</h2>
+            <h2 className="text-sm font-medium text-dark-50">Access Logs</h2>
             <svg className={`w-4 h-4 text-dark-300 transition-transform ${showAccessLogs ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
             </svg>
@@ -2818,7 +2689,7 @@ export default function SiteDetail() {
                   {logsLoading ? "Loading..." : "Refresh"}
                 </button>
               </div>
-              <pre className="p-4 text-[11px] font-mono text-dark-200 bg-dark-950 max-h-80 overflow-y-auto overflow-x-auto whitespace-pre-wrap">
+              <pre className="p-4 text-[11px] font-mono text-dark-200 bg-dark-950 max-h-[60vh] overflow-y-auto overflow-x-auto whitespace-pre-wrap">
                 {logsLoading ? "Loading logs..." : (logType === "access" ? accessLogs : logType === "error" ? errorLogs : phpErrors) || "No logs available"}
               </pre>
             </div>
@@ -2826,79 +2697,12 @@ export default function SiteDetail() {
         </div>
       )}
 
-      {/* Traffic Stats */}
-      {site.status === "active" && (
-        <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
-          <button onClick={() => { setShowStats(!showStats); if (!showStats) loadStats(); }}
-            className="w-full px-5 py-4 flex items-center justify-between hover:bg-dark-700/30 transition-colors">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Traffic Stats</h2>
-            <svg className={`w-4 h-4 text-dark-300 transition-transform ${showStats ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
-            </svg>
-          </button>
-          {showStats && statsLoading && (
-            <div className="border-t border-dark-600 p-5">
-              <div className="animate-pulse space-y-3">
-                <div className="grid grid-cols-3 gap-4">
-                  <div className="h-12 bg-dark-700 rounded" />
-                  <div className="h-12 bg-dark-700 rounded" />
-                  <div className="h-12 bg-dark-700 rounded" />
-                </div>
-              </div>
-            </div>
-          )}
-          {showStats && !statsLoading && stats && (
-            <div className="border-t border-dark-600 p-5">
-              <div className="grid grid-cols-3 gap-4 mb-4">
-                <div className="text-center">
-                  <p className="text-2xl font-bold text-dark-50">{stats.requests.toLocaleString()}</p>
-                  <p className="text-xs text-dark-300">Requests</p>
-                </div>
-                <div className="text-center">
-                  <p className="text-2xl font-bold text-dark-50">{stats.unique_ips.toLocaleString()}</p>
-                  <p className="text-xs text-dark-300">Unique IPs</p>
-                </div>
-                <div className="text-center">
-                  <p className="text-2xl font-bold text-dark-50">{stats.bandwidth_mb} MB</p>
-                  <p className="text-xs text-dark-300">Bandwidth</p>
-                </div>
-              </div>
-              {stats.top_pages && stats.top_pages.length > 0 && (
-                <div>
-                  <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-2">Top Pages</h4>
-                  <div className="space-y-1">
-                    {stats.top_pages.map((p, i) => (
-                      <div key={i} className="flex items-center justify-between text-xs">
-                        <span className="text-dark-100 font-mono truncate flex-1">{p.path}</span>
-                        <span className="text-dark-300 ml-2 font-mono">{p.count}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {stats.status_codes && Object.keys(stats.status_codes).length > 0 && (
-                <div className="mt-4">
-                  <h4 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest mb-2">Status Codes</h4>
-                  <div className="flex gap-3 flex-wrap">
-                    {Object.entries(stats.status_codes).sort().map(([code, count]) => (
-                      <div key={code} className={`px-2 py-1 rounded text-xs font-mono ${code.startsWith("2") ? "bg-rust-500/15 text-rust-400" : code.startsWith("3") ? "bg-accent-500/15 text-accent-400" : code.startsWith("4") ? "bg-warn-500/15 text-warn-400" : "bg-danger-500/15 text-danger-400"}`}>
-                        {code}: {count}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
       {/* PHP Extensions */}
-      {site?.runtime === "php" && (
+      {tab === "settings" && site?.runtime === "php" && (
         <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
           <button onClick={() => { setShowPhpExts(!showPhpExts); if (!showPhpExts) loadPhpExtensions(); }}
             className="w-full px-5 py-4 flex items-center justify-between hover:bg-dark-700/30 transition-colors">
-            <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">PHP Extensions</h2>
+            <h2 className="text-sm font-medium text-dark-50">PHP Extensions</h2>
             <svg className={`w-4 h-4 text-dark-300 transition-transform ${showPhpExts ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
             </svg>
@@ -2953,10 +2757,11 @@ export default function SiteDetail() {
       )}
 
       {/* Environment Variables */}
+      {tab === "settings" && (
       <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
         <button onClick={() => { setShowEnvVars(!showEnvVars); if (!showEnvVars) loadEnvVars(); }}
           className="w-full px-5 py-4 flex items-center justify-between hover:bg-dark-700/30 transition-colors">
-          <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Environment Variables</h2>
+          <h2 className="text-sm font-medium text-dark-50">Environment Variables</h2>
           <svg className={`w-4 h-4 text-dark-300 transition-transform ${showEnvVars ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
           </svg>
@@ -2993,6 +2798,190 @@ export default function SiteDetail() {
           </div>
         )}
       </div>
+      )}
+
+      {/* Manage site */}
+      {tab === "settings" && (
+        <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
+          <h2 className="px-5 py-4 border-b border-dark-600 text-sm font-medium text-dark-50">Manage Site</h2>
+          <div className="p-5">
+          {confirmDelete ? (
+            <div className="flex items-center gap-2">
+              <span className="text-sm text-danger-400">Are you sure?</span>
+              <button
+                onClick={handleDelete}
+                disabled={deleting}
+                className="px-3 py-1.5 bg-danger-500 text-white rounded-lg text-sm hover:bg-danger-600 disabled:opacity-50"
+              >
+                {deleting ? "Deleting..." : "Yes, delete"}
+              </button>
+              <button
+                onClick={() => setConfirmDelete(false)}
+                className="px-3 py-1.5 bg-dark-600 text-dark-100 rounded-lg text-sm hover:bg-dark-500"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* Rename */}
+              <button onClick={() => { setNewDomain(site?.domain || ""); setShowRename(true); setRenameMsg(""); }}
+                className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors">
+                Rename
+              </button>
+              {/* Clone */}
+              {showCloneInput ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={cloneDomainValue}
+                    onChange={(e) => setCloneDomainValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && cloneDomainValue) {
+                        setShowCloneInput(false);
+                        setCloning(true);
+                        setCloneMsg("");
+                        api.post(`/sites/${id}/clone`, { domain: cloneDomainValue })
+                          .then(() => setCloneMsg(`Site cloned to ${cloneDomainValue}`))
+                          .catch((err) => setCloneMsg(err instanceof Error ? err.message : "Clone failed"))
+                          .finally(() => setCloning(false));
+                      }
+                      if (e.key === "Escape") setShowCloneInput(false);
+                    }}
+                    autoFocus
+                    className="w-48 px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm font-mono text-dark-100"
+                    placeholder="Clone to domain"
+                  />
+                  <button
+                    disabled={!cloneDomainValue || cloning}
+                    onClick={() => {
+                      setShowCloneInput(false);
+                      setCloning(true);
+                      setCloneMsg("");
+                      api.post(`/sites/${id}/clone`, { domain: cloneDomainValue })
+                        .then(() => setCloneMsg(`Site cloned to ${cloneDomainValue}`))
+                        .catch((err) => setCloneMsg(err instanceof Error ? err.message : "Clone failed"))
+                        .finally(() => setCloning(false));
+                    }}
+                    className="px-3 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium disabled:opacity-50"
+                  >
+                    {cloning ? "Cloning..." : "Clone"}
+                  </button>
+                  <button onClick={() => setShowCloneInput(false)} className="px-3 py-2 bg-dark-600 text-dark-200 rounded-lg text-sm font-medium">Cancel</button>
+                </div>
+              ) : (
+                /* Clone, Create Staging and Add Alias all end in
+                   `domain_claim::ensure_claimable`, so all three are refusals for a
+                   `client` — on the site they DO own, which is what made them read
+                   as a fault rather than a rule. Hidden rather than disabled: a
+                   disabled control still says "this is for you, later", and for
+                   this role there is no later. */
+                !isClient && (
+                  <button disabled={cloning} onClick={() => { setCloneDomainValue(`clone-${site?.domain}`); setShowCloneInput(true); }}
+                    className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 disabled:opacity-50 transition-colors">
+                    {cloning ? "Cloning..." : "Clone"}
+                  </button>
+                )
+              )}
+              {user?.role === "admin" && (
+                showTransfer ? (
+                  <div className="flex items-center gap-2">
+                    {/* Picked, not typed. The endpoint answers 404 "No account
+                        with that email" on a typo, so a text field could only
+                        fail late — and an operator does not carry their clients'
+                        addresses in their head. */}
+                    <select
+                      value={transferEmail}
+                      onChange={(e) => setTransferEmail(e.target.value)}
+                      autoFocus
+                      className="w-64 px-3 py-2 bg-dark-900 border border-dark-500 rounded-lg text-sm text-dark-100"
+                    >
+                      <option value="">Choose an account…</option>
+                      {transferTargets.map((u) => (
+                        <option key={u.id} value={u.email}>{u.email} ({u.role})</option>
+                      ))}
+                    </select>
+                    <button
+                      disabled={!transferEmail || transferring}
+                      onClick={() => {
+                        setTransferring(true);
+                        setTransferMsg("");
+                        api.post(`/sites/${id}/transfer`, { email: transferEmail })
+                          .then(() => {
+                            setShowTransfer(false);
+                            setTransferMsg(
+                              `Transferred to ${transferEmail}. You no longer own this site — ` +
+                              `find it again under Sites → "All sites on this server".`
+                            );
+                          })
+                          .catch((err) => setTransferMsg(err instanceof Error ? err.message : "Transfer failed"))
+                          .finally(() => setTransferring(false));
+                      }}
+                      className="px-3 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium disabled:opacity-50"
+                    >
+                      {transferring ? "Transferring..." : "Transfer"}
+                    </button>
+                    <button onClick={() => setShowTransfer(false)} className="px-3 py-2 bg-dark-600 text-dark-200 rounded-lg text-sm font-medium">Cancel</button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setShowTransfer(true)}
+                    title="Hand this site to another account. Ownership is exclusive — the current owner loses access."
+                    className="px-4 py-2 bg-dark-700 text-dark-100 rounded-lg text-sm font-medium hover:bg-dark-600 transition-colors"
+                  >
+                    Transfer
+                  </button>
+                )
+              )}
+              <button
+                onClick={handleDelete}
+                className="px-4 py-2 bg-danger-500/10 text-danger-400 rounded-lg text-sm font-medium hover:bg-danger-500/20 transition-colors"
+              >
+                Delete
+              </button>
+            </div>
+          )}
+          </div>
+        </div>
+      )}
+
+      {/* Rename modal */}
+      {tab === "settings" && showRename && (
+        <div className="mt-4 p-4 rounded-lg bg-dark-800 border border-dark-600">
+          <h3 className="text-sm font-medium text-dark-100 mb-3">Rename Domain</h3>
+          {site.ssl_enabled && (
+            <p className="mb-3 text-xs text-warn-400">
+              This site has an SSL certificate. A rename moves it but cannot re-issue it: it keeps naming {site.domain} until you issue a new one for the new domain.
+            </p>
+          )}
+          <div className="flex items-center gap-3">
+            <input type="text" value={newDomain} onChange={e => setNewDomain(e.target.value)}
+              placeholder="new-domain.com"
+              className="flex-1 bg-dark-700 text-dark-50 border border-dark-500 rounded-lg px-3 py-2 text-sm font-mono focus:ring-1 focus:ring-rust-500 focus:border-rust-500 outline-none" />
+            <button disabled={renaming || !newDomain || newDomain === site.domain} onClick={async () => {
+              setRenaming(true);
+              setRenameMsg("");
+              try {
+                const r = await api.put<{ new_domain: string; ssl_reissue_needed?: boolean }>(`/sites/${id}/domain`, { new_domain: newDomain });
+                setRenameNotice(r?.ssl_reissue_needed
+                  ? `Domain renamed to ${r.new_domain}. The SSL certificate still names ${site.domain}: browsers and the monitor reject it until you issue a new one on the Domains & SSL tab.`
+                  : `Domain renamed to ${r.new_domain}.`);
+                setSite(s => s ? { ...s, domain: r.new_domain } : s);
+                setShowRename(false);
+              } catch (e) { setRenameMsg(e instanceof Error ? e.message : "Rename failed"); }
+              finally { setRenaming(false); }
+            }} className="px-4 py-2 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50">
+              {renaming ? "Renaming..." : "Rename"}
+            </button>
+            <button onClick={() => setShowRename(false)} className="px-4 py-2 bg-dark-600 text-dark-100 rounded-lg text-sm hover:bg-dark-500">
+              Cancel
+            </button>
+          </div>
+          {renameMsg && (
+            <p className={`mt-2 text-xs ${renameMsg.includes("renamed") ? "text-rust-400" : "text-danger-400"}`}>{renameMsg}</p>
+          )}
+        </div>
+      )}
 
       {/* The SSL message used to render here — at the bottom of the whole page,
           far below the SSL card whose buttons produce it. It now renders inside

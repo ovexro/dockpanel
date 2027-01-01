@@ -476,6 +476,10 @@ async fn main() {
     let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
     spawn_supervised("traffic_accounting_scheduler", &shutdown_tx, move |rx| services::traffic_accounting_scheduler::run(s_db.clone(), s_agents.clone(), rx));
 
+    // The same logs, read for site analytics under a checkpoint of their own.
+    let (s_db, s_agents) = (state.db.clone(), state.agents.clone());
+    spawn_supervised("analytics_collector", &shutdown_tx, move |rx| services::analytics_collector::run(s_db.clone(), s_agents.clone(), rx));
+
     // Local BY INTENT, not by omission: it diagnoses the panel host itself. It takes
     // the registry so that intent is stated in the type and calls `agents.local()`.
     let (s_db, s_agents) = (state.db.clone(), state.agents.clone());

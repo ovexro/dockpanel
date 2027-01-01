@@ -1,4 +1,6 @@
 pub mod accounts;
+pub mod analytics;
+pub mod geoip;
 pub mod agent_unit;
 pub mod site_user;
 pub mod site_repo;

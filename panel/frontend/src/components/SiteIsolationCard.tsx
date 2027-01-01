@@ -37,7 +37,7 @@ export default function SiteIsolationCard<S extends IsolatableSite>({
   return (
     <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden mt-6">
       <div className="px-5 py-4 border-b border-dark-600 flex items-center justify-between">
-        <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Isolation</h2>
+        <h2 className="text-sm font-medium text-dark-50">Isolation</h2>
         <span
           className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium ${
             site.isolated ? "bg-rust-500/10 text-rust-400" : "bg-warn-500/10 text-warn-400"

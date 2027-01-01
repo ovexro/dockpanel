@@ -59,11 +59,11 @@ The frontend dev server proxies `/api` to `127.0.0.1:3080` (see `panel/frontend/
 panel/
 ├── agent/       # Rust — host-level operations (Docker, Nginx, SSL, terminal)
 │   ├── src/routes/     # HTTP endpoint handlers (39 files)
-│   └── src/services/   # Business logic (40 files)
+│   └── src/services/   # Business logic (51 files)
 ├── backend/     # Rust — API server, auth, DB, multi-server dispatch
-│   ├── src/routes/     # REST endpoints (62 files)
-│   ├── src/services/   # Background tasks (36 files)
-│   └── migrations/     # SQL migrations (152 files)
+│   ├── src/routes/     # REST endpoints (64 files)
+│   ├── src/services/   # Background tasks (40 files)
+│   └── migrations/     # SQL migrations (153 files)
 ├── cli/         # Rust — CLI tool (clap-based)
 │   └── src/commands/   # Subcommand handlers (11 files)
 └── frontend/    # React 19 + TypeScript + Tailwind 4

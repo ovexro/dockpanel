@@ -39,6 +39,7 @@ pub mod stacks;
 pub mod staging;
 pub mod sites;
 pub mod site_isolation;
+pub mod site_analytics;
 pub mod system_logs;
 pub mod teams;
 pub mod tls_certificates;
@@ -1499,6 +1500,8 @@ pub fn router() -> Router<AppState> {
         // Access Logs, Traffic Stats, PHP Errors, Health Check
         .route("/api/sites/{id}/access-logs", get(sites::access_logs))
         .route("/api/sites/{id}/stats", get(sites::site_stats))
+        .route("/api/sites/{id}/analytics", get(site_analytics::get_analytics).put(site_analytics::set_enabled))
+        .route("/api/sites/{id}/analytics/script", put(site_analytics::set_script))
         .route("/api/sites/{id}/php-errors", get(sites::php_errors))
         .route("/api/sites/{id}/health", get(sites::health_check))
         .route("/api/sites/{id}/health-summary", get(sites::health_summary))
