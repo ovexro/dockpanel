@@ -6,9 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — a failed site deploy restored an old backup over the site
+
+- When a deploy of a site failed, the panel restored the newest backup it had a record of, not the copy it had taken just before the deploy. Files changed since that backup went back to their old content. A failed deploy now puts back the copy taken for it, and deletes the copy afterwards. If no copy could be taken, nothing is restored, and the deploy log says so. Changes the site itself made to its files while the failed deploy ran are undone too.
+- An atomic deploy that fails no longer restores anything: the release in use was never switched.
+- A deploy that took more than 60 s was reported as failed while it was still running. The panel now waits as long as the agent works.
+- The copies taken before earlier deploys are still in `/var/backups/dockpanel/<domain>/`: the site does not list them, and they can be deleted once you do not need them.
+- Git Deploy showed a "Pre-deploy backup" step as done, but no backup was ever made: a Git deploy's domain has no site folder to archive. The step is gone.
+
 ### Fixed — a scheduled backup of a large site was recorded as failed after 60 s
 
-A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do. The snapshot Git Deploy takes before a deploy had the same 60 s limit.
+A site's own backup schedule waited 60 s for the agent, which allows 300 s for each of its two `tar` passes. On a large site the panel recorded the run as failed and alerted, while the agent finished and left an archive on disk that no record pointed to, so retention never removed it. The schedule now waits as long as manual and policy backups do.
 
 Archives left this way are still in `/var/backups/dockpanel/<domain>/`: compare that folder with the backups the site lists.
 

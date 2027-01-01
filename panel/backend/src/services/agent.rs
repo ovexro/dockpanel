@@ -118,6 +118,11 @@ pub const DRILL_TIMEOUT_SECS: u64 = 420;
 /// cut at 300s by the `TimeoutLayer`, use `DB_RESTORE_TIMEOUT_SECS` there.
 pub const BACKUP_OP_TIMEOUT_SECS: u64 = 660;
 
+/// A site deploy from a detached task. The agent allows 300s for the clone and 300s
+/// for the deploy script, so the plain 60s `post` reported a long deploy as failed
+/// while it was still running.
+pub const DEPLOY_TIMEOUT_SECS: u64 = 660;
+
 /// Test, provision, drop and password reset on an external database server
 /// (GH #225). Must exceed the agent's worst case — a bounded 240s client-image
 /// pull plus six 60s statements (a failed provision and its undo) is 600s — so

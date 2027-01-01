@@ -92,9 +92,11 @@ long_call routes/backup_orchestrator.rs '"/backups/verify/site"'                
 long_call routes/backup_orchestrator.rs '"/backups/verify/volume"'                    $B "on-demand volume verification" 1 1
 long_call routes/docker_apps.rs     '"/apps/deploy"'                                  $B "app deploy (image pull)" 1 1
 
+long_call routes/deploy.rs          'post_long("/deploy/atomic"'                       DEPLOY_TIMEOUT_SECS "atomic site deploy" 0 0
+long_call routes/deploy.rs          'post_long("/deploy/run"'                          DEPLOY_TIMEOUT_SECS "site deploy" 0 0
+
 # The anchors above name the calls somebody remembered. The per-site schedule
-# (backup_scheduler.rs) and both Git Deploy snapshots were not among them and kept the
-# 60s cap until 2027-01. This arm takes EVERY backup-create call, wherever it is.
+# (backup_scheduler.rs) was not among them and kept the 60s cap until 2027-01. This arm takes EVERY backup-create call, wherever it is.
 echo "── 2b. no backup-create call anywhere uses the 60s post ──"
 n_calls=0
 while IFS=: read -r file line _; do
@@ -111,7 +113,7 @@ while IFS=: read -r file line _; do
     bad "backup create uses the 60s post or no named budget ($rel:$line)"
   fi
 done < <(grep -rnE '/backups/[{][a-z_]*[}]/create' "$SRC" --include='*.rs')
-[ "$n_calls" -ge 8 ] || bad "only $n_calls backup-create calls found: the sweep has gone blind"
+[ "$n_calls" -ge 6 ] || bad "only $n_calls backup-create calls found: the sweep has gone blind"
 
 # A backup that now waits as long as the agent works holds its scheduler's tick for that
 # long: matching only the current minute would drop whatever fell due behind it.
