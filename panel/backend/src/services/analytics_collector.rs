@@ -426,37 +426,25 @@ mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    /// A backlog that takes longer to sum than the pool's statement limit, on a
-    /// throwaway database:
+    /// A backlog that takes longer to sum than the pool's statement limit, on an
+    /// EMPTY throwaway database:
     /// `ROLL_UP_TEST_DB=postgres://... cargo test backlog_of_days -- --ignored`.
     #[tokio::test]
     #[ignore]
     async fn a_backlog_of_days_is_summed_despite_the_statement_limit() {
         let url = std::env::var("ROLL_UP_TEST_DB").unwrap();
         let setup = PgPoolOptions::new().connect(&url).await.unwrap();
-        sqlx::migrate!("./migrations").run(&setup).await.unwrap();
+        // A stand-in for the one column the analytics tables refer to, then the real migration.
+        sqlx::raw_sql("CREATE TABLE sites AS SELECT gen_random_uuid() AS id; ALTER TABLE sites ADD PRIMARY KEY (id);")
+            .execute(&setup)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/20270101000000_site_analytics.sql"))
+            .execute(&setup)
+            .await
+            .unwrap();
+        let site: Uuid = sqlx::query_scalar("SELECT id FROM sites").fetch_one(&setup).await.unwrap();
         let today = Utc::now().date_naive();
-        let user: Uuid = sqlx::query_scalar(
-            "INSERT INTO users (email, password_hash) VALUES (gen_random_uuid() || '@example.org', 'x') RETURNING id",
-        )
-        .fetch_one(&setup)
-        .await
-        .unwrap();
-        let server: Uuid = sqlx::query_scalar(
-            "INSERT INTO servers (user_id, name, agent_token) VALUES ($1, gen_random_uuid()::text, 'x') RETURNING id",
-        )
-        .bind(user)
-        .fetch_one(&setup)
-        .await
-        .unwrap();
-        let site: Uuid = sqlx::query_scalar(
-            "INSERT INTO sites (user_id, server_id, domain) VALUES ($1, $2, gen_random_uuid() || '.example.org') RETURNING id",
-        )
-        .bind(user)
-        .bind(server)
-        .fetch_one(&setup)
-        .await
-        .unwrap();
         // Ten finished days of 20,000 views, and 100 views today.
         sqlx::query(
             "INSERT INTO site_pageviews (site_id, source, ts, visitor, path, referrer, browser, os, device) \
