@@ -2764,12 +2764,10 @@ fn is_wellformed_address_list(list: &str, extra_allowed: &str) -> bool {
 /// (IMAP/POP/SMTP-AUTH/webmail) — nor an adequate password KDF. Confirmed live with `doveadm
 /// pw -t` during the s236 mail-surface audit; see the `dovecot_hash_*` tests below.
 fn dovecot_password_hash(password: &str) -> Result<String, argon2::password_hash::Error> {
-    use argon2::password_hash::{rand_core::OsRng, SaltString};
     use argon2::{Argon2, PasswordHasher};
 
-    let salt = SaltString::generate(&mut OsRng);
     let phc = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)?
+        .hash_password(password.as_bytes())?
         .to_string();
     Ok(format!("{{ARGON2ID}}{phc}"))
 }
@@ -2929,8 +2927,7 @@ mod address_shape_tests {
 #[cfg(test)]
 mod tests {
     use super::dovecot_password_hash;
-    use argon2::password_hash::{PasswordHash, PasswordVerifier};
-    use argon2::Argon2;
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
 
     #[test]
     fn dovecot_hash_is_argon2id_scheme_and_verifies() {

@@ -6,7 +6,6 @@ use axum::{
 use uuid::Uuid;
 
 use argon2::{
-    password_hash::{rand_core::OsRng, SaltString},
     Argon2, PasswordHasher,
 };
 
@@ -132,9 +131,8 @@ pub async fn create(
         return Err(err(StatusCode::CONFLICT, "Email already registered"));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("create users", e))?
         .to_string();
 
@@ -286,9 +284,8 @@ pub async fn update(
                 "Password must be at least 8 characters",
             ));
         }
-        let salt = SaltString::generate(&mut OsRng);
         let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map_err(|e| internal_error("update users", e))?
             .to_string();
 
@@ -452,9 +449,8 @@ pub async fn reset_password(
     }
 
     // Hash new password with Argon2
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("reset_password", e))?
         .to_string();
 

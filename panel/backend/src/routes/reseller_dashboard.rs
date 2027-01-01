@@ -5,7 +5,6 @@ use axum::{
 };
 use uuid::Uuid;
 use argon2::{
-    password_hash::{rand_core::OsRng, SaltString},
     Argon2, PasswordHasher,
 };
 
@@ -183,9 +182,8 @@ pub async fn create_user(
     }
 
     // Hash password
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("create user", e))?
         .to_string();
 
@@ -313,9 +311,8 @@ pub async fn update_user(
             ));
         }
 
-        let salt = SaltString::generate(&mut OsRng);
         let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map_err(|e| internal_error("update user", e))?
             .to_string();
 

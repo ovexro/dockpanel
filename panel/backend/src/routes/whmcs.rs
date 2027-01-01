@@ -301,9 +301,8 @@ pub async fn webhook(
             } else {
                 // Create user with random password (they'll use password reset)
                 let temp_pass = uuid::Uuid::new_v4().to_string();
-                let salt = argon2::password_hash::SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
                 let hash = Argon2::default()
-                    .hash_password(temp_pass.as_bytes(), &salt)
+                    .hash_password(temp_pass.as_bytes())
                     .map_err(|e| internal_error("whmcs provision", e))?
                     .to_string();
 

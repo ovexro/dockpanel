@@ -10,7 +10,6 @@ use sha2::{Sha256, Digest};
 use subtle::ConstantTimeEq;
 
 use argon2::{
-    password_hash::{rand_core::OsRng, SaltString},
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
 };
 use totp_rs::{Algorithm, TOTP, Secret};
@@ -98,9 +97,8 @@ pub async fn setup(
         ));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("initial setup", e))?
         .to_string();
 
@@ -749,9 +747,8 @@ pub async fn register(
         ));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("register user", e))?
         .to_string();
 
@@ -1051,9 +1048,8 @@ pub async fn reset_password(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid or expired reset token"));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| internal_error("reset password", e))?
         .to_string();
 
@@ -1993,9 +1989,8 @@ pub async fn change_password(
         .map_err(|_| err(StatusCode::UNAUTHORIZED, "Current password is incorrect"))?;
 
     // Hash new password
-    let salt = SaltString::generate(&mut OsRng);
     let new_hash = Argon2::default()
-        .hash_password(new_pass.as_bytes(), &salt)
+        .hash_password(new_pass.as_bytes())
         .map_err(|e| internal_error("change password", e))?
         .to_string();
 
@@ -2239,6 +2234,20 @@ mod login_credential_tests {
         // the Argon2 time that equalises this branch), and must not match.
         assert!(Argon2::default()
             .verify_password(b"whatever-the-caller-typed", &parsed)
+            .is_err());
+    }
+
+    /// Written by argon2 0.5.3, as every account created before the 0.6 upgrade
+    /// has it. A version that stopped accepting it would lock all of them out.
+    #[test]
+    fn a_hash_stored_by_argon2_0_5_still_verifies() {
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$x1c1Oh2bGf8HnqJHKd/Ybg$KQXUPsHVfQUZijl7uySrVZczfOa/fA3bk/bXzix3DxQ";
+        let parsed = PasswordHash::new(stored).expect("a stored hash must parse");
+        assert!(Argon2::default()
+            .verify_password(b"stored-before-the-upgrade", &parsed)
+            .is_ok());
+        assert!(Argon2::default()
+            .verify_password(b"some-other-password", &parsed)
             .is_err());
     }
 }
