@@ -375,18 +375,17 @@ pub async fn set_auto_update(
 // WordPress Toolkit endpoints
 // ---------------------------------------------------------------------------
 
-/// GET /api/wordpress/sites — List all WordPress sites with overview info.
+/// GET /api/wordpress/sites — List WordPress sites visible to the caller.
+/// Admins see all sites on the selected server; non-admins see only their own.
 pub async fn all_wp_sites(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     ServerScope(server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // No admin check — query already filters by user_id so owners only see their own sites
-
-    // Get all sites for this server
     let sites: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, domain FROM sites WHERE user_id = $1 AND server_id = $2 ORDER BY domain",
+        "SELECT id, domain FROM sites WHERE ($1 = 'admin' OR user_id = $2) AND server_id = $3 ORDER BY domain",
     )
+    .bind(&claims.role)
     .bind(claims.sub)
     .bind(server_id)
     .fetch_all(&state.db)
@@ -446,15 +445,15 @@ pub struct BulkUpdateRequest {
     pub target: String,
 }
 
-/// POST /api/wordpress/bulk-update — Bulk update plugins/themes across sites.
+/// POST /api/wordpress/bulk-update — Bulk update plugins/themes across owned sites.
+/// Each site_id is checked against `SITE_CALLER_PREDICATE`, so non-admin owners
+/// can bulk-update their own WordPress sites without touching anyone else's.
 pub async fn bulk_update(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     ServerScope(server_id, agent): ServerScope,
     Json(body): Json<BulkUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&claims.role)?;
-
     if !["plugins", "themes", "core", "all"].contains(&body.target.as_str()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
