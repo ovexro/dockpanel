@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.275.2] - 2027-01-01
+
 ### Fixed — a deploy that failed with an error left nothing in the deploy log
 
 - When the agent answered a site deploy with an error, or did not answer, no log row was written: the reason was shown once, and a deploy started by a webhook push showed nothing. Such a deploy is now recorded as failed, with the message and an alert in the notification center.
