@@ -993,6 +993,27 @@ fn parse_login_lines(content: &str) -> Vec<LoginEntry> {
     entries
 }
 
+/// Render the Fail2Ban jail definition for the DockPanel panel login endpoint.
+///
+/// `dockpanel-panel.conf` inherits nginx's default `/var/log/nginx/access.log`
+/// rather than declaring a `<domain>.access.log` file. The glob `*.access.log`
+/// requires a literal dot before `access.log` and therefore never matched the
+/// panel's own access log, leaving `/api/auth/login` brute-force attempts
+/// unmonitored (`Total failed: 0`). Listing both paths covers default and
+/// custom panel log filenames.
+pub fn render_panel_jail_config() -> &'static str {
+    r#"[dockpanel]
+enabled = true
+filter = dockpanel
+port = http,https
+logpath = /var/log/nginx/access.log
+          /var/log/nginx/*.access.log
+maxretry = 5
+findtime = 600
+bantime = 3600
+"#
+}
+
 /// Create a Fail2Ban jail for the DockPanel panel login endpoint.
 /// Monitors nginx access log for repeated 401 responses to /api/auth/login.
 pub async fn setup_panel_jail() -> Result<(), String> {
@@ -1005,16 +1026,7 @@ ignoreregex =
         .map_err(|e| format!("Failed to write filter: {e}"))?;
 
     // 2. Create jail config
-    // Find the nginx access log for the panel
-    let jail = r#"[dockpanel]
-enabled = true
-filter = dockpanel
-port = http,https
-logpath = /var/log/nginx/*.access.log
-maxretry = 5
-findtime = 600
-bantime = 3600
-"#;
+    let jail = render_panel_jail_config();
     tokio::fs::write("/etc/fail2ban/jail.d/dockpanel.conf", jail).await
         .map_err(|e| format!("Failed to write jail config: {e}"))?;
 
@@ -1364,5 +1376,20 @@ something else\n\
             ]
         );
         assert!(parse_ufw_rules("Status: inactive\n").is_empty());
+    }
+
+    #[test]
+    fn panel_fail2ban_jail_watches_default_nginx_access_log() {
+        let cfg = render_panel_jail_config();
+        assert!(
+            cfg.lines()
+                .any(|l| l.trim() == "logpath = /var/log/nginx/access.log"),
+            "panel jail must watch default /var/log/nginx/access.log: {cfg}"
+        );
+        assert!(
+            cfg.lines()
+                .any(|l| l.trim() == "/var/log/nginx/*.access.log"),
+            "panel jail must retain wildcard *.access.log coverage: {cfg}"
+        );
     }
 }
