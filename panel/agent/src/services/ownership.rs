@@ -258,15 +258,20 @@ pub fn systemd_unit(path: &str, domain: &str) -> Owner {
     )
 }
 
-/// Does the Fail2Ban jail at `path` watch `domain`'s access log?
+/// Does the Fail2Ban jail at `path` watch `domain`'s nginx log?
 ///
 /// The jail's `logpath` is the one line that says what it is actually
 /// protecting, which is exactly what the colliding `nginx-{mangled}.conf`
-/// filename does not.
+/// filename does not. Accepts both `.error.log` (current) and `.access.log`
+/// (legacy jails written before the `nginx-http-auth` logpath fix) so site
+/// deletion and rename continue to manage pre-upgrade jails safely.
 pub fn fail2ban_jail(path: &str, domain: &str) -> Owner {
     owner_by_lines(
         path,
-        &[format!("logpath = /var/log/nginx/{domain}.access.log")],
+        &[
+            format!("logpath = /var/log/nginx/{domain}.error.log"),
+            format!("logpath = /var/log/nginx/{domain}.access.log"),
+        ],
     )
 }
 
@@ -521,10 +526,20 @@ mod tests {
     fn the_fail2ban_collision_is_refused_on_the_same_pair() {
         let (_d, p) = tmpfile(
             "[nginx-a-b-com]\nenabled = true\nfilter = nginx-http-auth\n\
-             logpath = /var/log/nginx/a.b.com.access.log\nmaxretry = 10\n",
+             logpath = /var/log/nginx/a.b.com.error.log\nmaxretry = 10\n",
         );
         assert_eq!(fail2ban_jail(&p, "a.b.com"), Owner::Ours);
         assert_eq!(fail2ban_jail(&p, "a-b.com"), Owner::Theirs);
+
+        // Legacy jails written before the error.log fix still carry `.access.log`
+        // and must stay removable by their real owner (and still refused to the
+        // colliding neighbour).
+        let (_d2, p_legacy) = tmpfile(
+            "[nginx-a-b-com]\nenabled = true\nfilter = nginx-http-auth\n\
+             logpath = /var/log/nginx/a.b.com.access.log\nmaxretry = 10\n",
+        );
+        assert_eq!(fail2ban_jail(&p_legacy, "a.b.com"), Owner::Ours);
+        assert_eq!(fail2ban_jail(&p_legacy, "a-b.com"), Owner::Theirs);
     }
 
     #[test]
