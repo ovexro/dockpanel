@@ -351,28 +351,39 @@ impl RestoreReport {
     }
 }
 
-/// Create a staging directory that only root can read. The dumps inside are the
-/// site's entire content in plaintext.
+/// Create a unique staging directory that only root can read. The dumps and
+/// SQLite snapshots staged inside are the site's content in plaintext, and two
+/// concurrent runs in the same second must never share a staging directory
+/// (otherwise one run's teardown removes the other's files mid-flight).
+///
+/// The UUID prefix precedes `tag` so suffix-based startup orphan sweeps
+/// (`*-sqlite` in [`cleanup_stale_sqlite_staging_at`]) continue to match.
 fn make_staging(tag: &str) -> Result<PathBuf, String> {
-    let dir = staging_root().join(tag);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let root = staging_root();
+    std::fs::create_dir_all(&root).map_err(|e| format!("Failed to create staging root: {e}"))?;
+    let dir = root.join(format!("{}-{tag}", uuid::Uuid::new_v4().simple()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // The parent is shared by every staged backup; keep it closed too.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to restrict staging root to root: {e}"))?;
+        // Use non-recursive create (`mkdir`) so a collision fails loudly
+        // instead of silently sharing a staging directory across runs.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("Failed to create staging dir: {e}"))?;
         // The dumps staged here are plaintext: a directory that stays open is a
-        // leak, so a chmod that cannot land fails the backup.
+        // leak, so a chmod that cannot land fails the backup (also overrides umask).
         if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("Failed to restrict staging dir to root: {e}"));
         }
-        // The parent is shared by every staged backup; keep it closed too.
-        if let Err(e) =
-            std::fs::set_permissions(staging_root(), std::fs::Permissions::from_mode(0o700))
-        {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("Failed to restrict staging root to root: {e}"));
-        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
     }
     Ok(dir)
 }
@@ -1225,12 +1236,45 @@ fn is_benign_tar_exit_one(
     })
 }
 
+/// Pick an unused `{domain}-{timestamp}.tar.gz` archive name inside `dest_dir`.
+///
+/// In the common case (at most one backup per second) this returns the exact
+/// traditional `{domain}-{timestamp}.tar.gz`. When two serialized backups for
+/// the same site run within the same UTC second, the second gets a numeric
+/// suffix (`-2`, `-3`, …) instead of silently overwriting the first archive
+/// and leaving two database rows pointing at a single file.
+fn next_available_backup_filename(dest_dir: &Path, domain: &str, timestamp: &str) -> String {
+    let base = format!("{domain}-{timestamp}.tar.gz");
+    if !dest_dir.join(&base).exists() {
+        return base;
+    }
+    for n in 2..=1000u32 {
+        let candidate = format!("{domain}-{timestamp}-{n}.tar.gz");
+        if !dest_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!(
+        "{domain}-{timestamp}-{}.tar.gz",
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 /// Create a backup of the site's webroot, plus a dump of each database the panel
 /// passes in.
+///
+/// Acquires [`crate::site_lock::lock_site`] under the `backup:{domain}`
+/// namespace for its full duration so concurrent scheduled/policy/manual
+/// backups of the same site serialize cleanly without blocking unrelated
+/// whole-site operations (nginx config, analytics script, SSL, alias edits)
+/// that take `lock_site(domain)`. Callers must not pre-acquire
+/// `lock_site(&format!("backup:{domain}"))`.
 ///
 /// With an empty `databases` slice this produces byte-for-byte the archive it
 /// always did, so nothing about existing backups or callers changes.
 pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupInfo, String> {
+    let _guard = crate::site_lock::lock_site(&format!("backup:{domain}")).await;
+
     let site_root = webroot_root().join(domain);
     if !site_root.exists() {
         return Err(format!("Site root does not exist: {}", site_root.display()));
@@ -1240,10 +1284,9 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Failed to create backup dir: {e}"))?;
 
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let filename = format!("{domain}-{timestamp}.tar.gz");
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let filename = next_available_backup_filename(&dest_dir, domain, &timestamp);
     let filepath = dest_dir.join(&filename);
-
     let filepath_str = filepath
         .to_str()
         .ok_or_else(|| "Invalid backup path encoding".to_string())?;
@@ -1346,8 +1389,9 @@ pub async fn create_backup(domain: &str, databases: &[DbSpec]) -> Result<BackupI
             return Err(e);
         }
 
-        let tmp_tar = dest_dir.join(format!(".{filename}.tmp.tar"));
-        let tmp_tar_gz = dest_dir.join(format!(".{filename}.tmp.tar.gz"));
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_tar = dest_dir.join(format!(".{filename}.{run_id}.tmp.tar"));
+        let tmp_tar_gz = dest_dir.join(format!(".{filename}.{run_id}.tmp.tar.gz"));
         let tmp_tar_str = tmp_tar
             .to_str()
             .ok_or_else(|| "Invalid temp tar path encoding".to_string())?;
@@ -2850,6 +2894,150 @@ mod db_payload_tests {
         assert!(outside.join("precious.txt").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn make_staging_returns_distinct_dirs_for_identical_tags() {
+        let d1 = make_staging("same-second-sqlite").expect("first staging dir");
+        let d2 = make_staging("same-second-sqlite").expect("second staging dir");
+        assert_ne!(
+            d1, d2,
+            "identical tags in the same second must never share a staging dir"
+        );
+        assert!(d1.is_dir() && d2.is_dir());
+        assert!(
+            d1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-sqlite"),
+            "UUID prefix must preserve the -sqlite suffix for startup orphan cleanup: {}",
+            d1.display()
+        );
+        assert!(
+            d2.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-sqlite"),
+            "UUID prefix must preserve the -sqlite suffix for startup orphan cleanup: {}",
+            d2.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m1 = std::fs::metadata(&d1).unwrap().permissions().mode() & 0o777;
+            let m2 = std::fs::metadata(&d2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m1, 0o700);
+            assert_eq!(m2, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn next_available_backup_filename_disambiguates_same_second_collisions() {
+        let dir = std::env::temp_dir().join(format!("dp-fname-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = next_available_backup_filename(&dir, "example.com", "20270101-030048");
+        assert_eq!(first, "example.com-20270101-030048.tar.gz");
+        assert!(is_safe_filename(&first));
+
+        std::fs::write(dir.join(&first), b"archive-1").unwrap();
+        let second = next_available_backup_filename(&dir, "example.com", "20270101-030048");
+        assert_eq!(second, "example.com-20270101-030048-2.tar.gz");
+        assert!(is_safe_filename(&second));
+
+        std::fs::write(dir.join(&second), b"archive-2").unwrap();
+        let third = next_available_backup_filename(&dir, "example.com", "20270101-030048");
+        assert_eq!(third, "example.com-20270101-030048-3.tar.gz");
+        assert!(is_safe_filename(&third));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_site_backups_serialize_and_produce_distinct_archives() {
+        let site = TestSite::new("concurrent-plain");
+        let domain = site.domain().to_string();
+
+        let (r1, r2) = tokio::join!(create_backup(&domain, &[]), create_backup(&domain, &[]));
+        let info1 = r1.expect("first concurrent backup must succeed");
+        let info2 = r2.expect("second concurrent backup must succeed");
+
+        assert_ne!(
+            info1.filename, info2.filename,
+            "same-second serialized backups must not overwrite each other's archive"
+        );
+        let a1 = backup_dir(&domain).join(&info1.filename);
+        let a2 = backup_dir(&domain).join(&info2.filename);
+        assert!(
+            a1.is_file() && a2.is_file(),
+            "both archives must exist on disk"
+        );
+        assert!(members(&a1).contains("./index.html"));
+        assert!(members(&a2).contains("./index.html"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_site_backups_with_live_sqlite_both_succeed_with_distinct_archives() {
+        if std::process::Command::new("sqlite3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let site = TestSite::new("concurrent-sqlite");
+        let db_dir = site.root().join("database");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("database.sqlite");
+        assert!(std::process::Command::new("sqlite3")
+            .args([
+                db_path.to_str().unwrap(),
+                "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items(name) VALUES('alpha'), ('beta');",
+            ])
+            .status()
+            .expect("sqlite3")
+            .success());
+
+        let domain = site.domain().to_string();
+        let (r1, r2) = tokio::join!(create_backup(&domain, &[]), create_backup(&domain, &[]));
+        let info1 = r1.expect("first concurrent SQLite backup must succeed");
+        let info2 = r2.expect("second concurrent SQLite backup must succeed");
+
+        assert_ne!(
+            info1.filename, info2.filename,
+            "same-second serialized backups must not overwrite each other's archive"
+        );
+        let a1 = backup_dir(&domain).join(&info1.filename);
+        let a2 = backup_dir(&domain).join(&info2.filename);
+        assert!(
+            a1.is_file() && a2.is_file(),
+            "both archives must exist on disk"
+        );
+        assert!(members(&a1).contains("./database/database.sqlite"));
+        assert!(members(&a2).contains("./database/database.sqlite"));
+    }
+
+    #[tokio::test]
+    async fn create_backup_does_not_block_on_whole_site_lock() {
+        let site = TestSite::new("nonblocking-site-lock");
+        let domain = site.domain().to_string();
+
+        // Simulate an unrelated whole-site operation (nginx/SSL/analytics/alias)
+        // holding `lock_site(domain)`. `create_backup` must use its own
+        // `backup:{domain}` namespace so neither stalls the other.
+        let _site_guard = crate::site_lock::lock_site(&domain).await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            create_backup(&domain, &[]),
+        )
+        .await
+        .expect("create_backup must not block on whole-site lock_site(domain)");
+        let info = res.expect("backup must succeed while whole-site lock is held");
+        assert!(backup_dir(&domain).join(&info.filename).is_file());
     }
 }
 
