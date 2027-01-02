@@ -618,6 +618,11 @@ service auth {{
     // 11. A listener the firewall drops is not an installed service.
     open_mail_ports().await;
 
+    // 12. Reload Postfix and Dovecot automatically whenever Certbot renews the
+    // TLS certificate they serve. Without a deploy hook, both daemons keep
+    // holding the expired certificate in memory after renewal.
+    ensure_certbot_mail_deploy_hook().await;
+
     tracing::info!("Mail server installation complete");
 
     Ok(ok("Mail server installed and configured"))
@@ -662,10 +667,53 @@ async fn mail_uninstall() -> Result<Json<serde_json::Value>, ApiErr> {
     // 4. Remove DockPanel mail config dirs (NOT /var/vmail — user mail data)
     let _ = tokio::fs::remove_dir_all("/etc/dockpanel/mail").await;
     let _ = tokio::fs::remove_dir_all("/etc/dockpanel/dkim").await;
+    let _ = tokio::fs::remove_file(CERTBOT_MAIL_DEPLOY_HOOK).await;
 
     tracing::info!("Mail server uninstalled (user mail data preserved in /var/vmail)");
 
     Ok(ok("Mail server uninstalled. Note: /var/vmail (user mail data) was NOT removed. Delete it manually if no longer needed."))
+}
+
+const CERTBOT_MAIL_DEPLOY_HOOK: &str =
+    "/etc/letsencrypt/renewal-hooks/deploy/dockpanel-mail-reload.sh";
+
+fn render_certbot_mail_deploy_hook() -> &'static str {
+    "#!/bin/sh\n\
+     # Managed by DockPanel — reload mail daemons after Certbot renews TLS certs.\n\
+     set -e\n\
+     systemctl reload postfix 2>/dev/null || true\n\
+     systemctl reload dovecot 2>/dev/null || true\n"
+}
+
+async fn ensure_certbot_mail_deploy_hook_in(letsencrypt_dir: &std::path::Path) {
+    if !letsencrypt_dir.exists() {
+        return;
+    }
+    let hook_dir = letsencrypt_dir.join("renewal-hooks/deploy");
+    if let Err(e) = tokio::fs::create_dir_all(&hook_dir).await {
+        tracing::warn!("Could not create {}: {e}", hook_dir.display());
+        return;
+    }
+    let hook_path = hook_dir.join("dockpanel-mail-reload.sh");
+    let Some(hook_str) = hook_path.to_str() else {
+        return;
+    };
+    if let Err(e) = write_file_atomic(hook_str, render_certbot_mail_deploy_hook()).await {
+        tracing::warn!("Could not write Certbot mail deploy hook: {e}");
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        if let Err(e) = tokio::fs::set_permissions(&hook_path, perms).await {
+            tracing::warn!("Could not chmod Certbot mail deploy hook: {e}");
+        }
+    }
+}
+
+async fn ensure_certbot_mail_deploy_hook() {
+    ensure_certbot_mail_deploy_hook_in(std::path::Path::new("/etc/letsencrypt")).await;
 }
 
 /// Whether the installed Dovecot needs the 2.4+ settings syntax.
@@ -3258,5 +3306,58 @@ mod webmail_status_tests {
     fn container_without_ports_reports_zero_port() {
         let info = ContainerInspectResponse::default();
         assert_eq!(parse_webmail_inspect(&info), (true, false, 0));
+    }
+}
+
+#[cfg(test)]
+mod certbot_mail_hook_tests {
+    use super::*;
+
+    #[test]
+    fn certbot_mail_deploy_hook_reloads_postfix_and_dovecot() {
+        let hook = render_certbot_mail_deploy_hook();
+        assert!(
+            hook.starts_with("#!/bin/sh\n"),
+            "hook must have POSIX shebang"
+        );
+        assert!(
+            hook.contains("systemctl reload postfix"),
+            "hook must reload postfix: {hook}"
+        );
+        assert!(
+            hook.contains("systemctl reload dovecot"),
+            "hook must reload dovecot: {hook}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_certbot_mail_deploy_hook_writes_executable_hook_and_skips_missing_base() {
+        let root =
+            std::env::temp_dir().join(format!("dockpanel-mail-hook-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("absent-letsencrypt");
+        ensure_certbot_mail_deploy_hook_in(&missing).await;
+        assert!(
+            !missing.exists(),
+            "must not create /etc/letsencrypt when Certbot is not installed"
+        );
+
+        let le_dir = root.join("letsencrypt");
+        std::fs::create_dir_all(&le_dir).unwrap();
+        ensure_certbot_mail_deploy_hook_in(&le_dir).await;
+
+        let hook = le_dir.join("renewal-hooks/deploy/dockpanel-mail-reload.sh");
+        assert!(hook.exists(), "deploy hook must be created");
+        let body = std::fs::read_to_string(&hook).unwrap();
+        assert_eq!(body, render_certbot_mail_deploy_hook());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "deploy hook must be executable (0755)");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
