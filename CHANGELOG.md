@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — Postfix and Dovecot were not reloaded after Certbot certificate renewal
+
+- `POST /mail/install` previously installed no Certbot deploy hook, leaving Postfix and Dovecot holding expired TLS certificates in memory after automatic renewals. Installing mail now writes an executable (`0755`) `/etc/letsencrypt/renewal-hooks/deploy/dockpanel-mail-reload.sh` hook when `/etc/letsencrypt` exists, and `POST /mail/uninstall` removes it.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log
