@@ -2083,17 +2083,42 @@ install_recommended_services() {
     systemctl restart dockpanel-agent > /dev/null 2>&1 || true
 
     # Certbot (needed for SSL certificates)
+    # Debian/Ubuntu ships `certbot.timer`; RHEL/AlmaLinux/Rocky/Fedora (EPEL)
+    # ships `certbot-renew.timer`; snap installs ship `snap.certbot.renew.timer`.
+    # Enabling only `certbot.timer` silently failed on every EL9/EL10/Fedora
+    # install and left automatic renewals dead until the certificate expired.
+    enable_certbot_timer() {
+        local candidate
+        for candidate in certbot.timer certbot-renew.timer snap.certbot.renew.timer; do
+            if systemctl cat "$candidate" > /dev/null 2>&1; then
+                if systemctl enable --now "$candidate" > /dev/null 2>&1; then
+                    CERTBOT_TIMER_ACTIVE="$candidate"
+                    return 0
+                fi
+            fi
+        done
+        return 1
+    }
+
+    local CERTBOT_TIMER_ACTIVE=""
     if ! command -v certbot &> /dev/null; then
         if run "Installing Certbot" pkg_install certbot python3-certbot-nginx; then
-            systemctl enable --now certbot.timer > /dev/null 2>&1
-            log "Certbot installed with auto-renewal"
+            if enable_certbot_timer; then
+                log "Certbot installed with auto-renewal ($CERTBOT_TIMER_ACTIVE)"
+            else
+                warn "Certbot installed, but no renewal timer (certbot.timer / certbot-renew.timer / snap.certbot.renew.timer) could be enabled"
+            fi
             svc_ok "Certbot"
         else
             warn "Certbot failed to install — SSL provisioning will not work until it is"
             svc_fail "Certbot"
         fi
     else
-        log "Certbot already installed"
+        if enable_certbot_timer; then
+            log "Certbot already installed (auto-renewal active via $CERTBOT_TIMER_ACTIVE)"
+        else
+            log "Certbot already installed"
+        fi
         svc_ok "Certbot"
     fi
 

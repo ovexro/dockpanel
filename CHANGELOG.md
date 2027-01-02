@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — installer did not enable EPEL's Certbot renewal timer on RHEL-family distros
+
+- `scripts/setup.sh` previously enabled only `certbot.timer` (Debian/Ubuntu) and skipped timer activation when `certbot` was already installed. On AlmaLinux, Rocky, RHEL, and Fedora, EPEL ships `certbot-renew.timer` (and snap installs ship `snap.certbot.renew.timer`), so automatic certificate renewal was silently left unenabled. The installer now probes `certbot.timer`, `certbot-renew.timer`, and `snap.certbot.renew.timer` via `systemctl cat` and enables whichever unit is present on both fresh and pre-existing Certbot installs.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log
