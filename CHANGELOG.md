@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — DockPanel login Fail2Ban jail never watched nginx's default access log
+
+- `setup_panel_jail()` previously wrote `logpath = /var/log/nginx/*.access.log`. Because `dockpanel-panel.conf` inherits nginx's default `/var/log/nginx/access.log` (no leading dot), the glob never matched the panel's own access log and left `/api/auth/login` brute-force attempts unmonitored. The jail now watches both `/var/log/nginx/access.log` and `/var/log/nginx/*.access.log`.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log
