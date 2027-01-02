@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed — per-site nginx-http-auth Fail2Ban jails watched access logs instead of error logs
+
+- `PUT /nginx/sites/{domain}` previously wrote `filter = nginx-http-auth` with `logpath = /var/log/nginx/{domain}.access.log`. Fail2Ban's `nginx-http-auth` filter matches nginx error-log lines, never access logs, so per-site jails never triggered bans. Per-site jails now watch `/var/log/nginx/{domain}.error.log`, while `ownership::fail2ban_jail` continues recognizing legacy `.access.log` jails so deleting or renaming pre-upgrade sites still cleans them up safely.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log

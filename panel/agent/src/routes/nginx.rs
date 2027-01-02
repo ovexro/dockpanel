@@ -425,14 +425,18 @@ async fn put_site(
                     }),
                 ));
             }
-            // Auto-configure Fail2Ban jail for this site's access log
+            // Auto-configure Fail2Ban jail for this site's nginx error log.
+            // `nginx-http-auth`'s filter regex matches nginx error-log lines
+            // (`user "...": password mismatch, client: <HOST>`), never access
+            // logs; pointing it at `.access.log` never matched any attempt and
+            // caused fail2ban to scan every site access log fruitlessly.
             let jail_name = format!("nginx-{}", domain.replace('.', "-"));
             let jail_config = format!(
                 "[{jail_name}]\n\
                  enabled = true\n\
                  port = http,https\n\
                  filter = nginx-http-auth\n\
-                 logpath = /var/log/nginx/{domain}.access.log\n\
+                 logpath = /var/log/nginx/{domain}.error.log\n\
                  maxretry = 10\n\
                  findtime = 300\n\
                  bantime = 3600\n"
@@ -441,7 +445,7 @@ async fn put_site(
             // `jail_name` collapses '.' to '-', which is not injective over the
             // domains `is_valid_domain` accepts, so `a.b.com` and `a-b.com` share
             // one jail file. Writing it unconditionally repointed the existing
-            // jail's `logpath` at the other tenant's access log — leaving the
+            // jail's `logpath` at the other tenant's nginx log — leaving the
             // first site unprotected while its jail appeared to still exist.
             let jail_path = format!("/etc/fail2ban/jail.d/{jail_name}.conf");
             let jail_is_someone_elses = std::path::Path::new(&jail_path).exists()
@@ -450,7 +454,7 @@ async fn put_site(
             if jail_is_someone_elses {
                 tracing::warn!(
                     "Not writing {jail_path} for {domain}: it already watches another \
-                     domain's access log. Jail names collapse '.' to '-', so these two \
+                     domain's nginx log. Jail names collapse '.' to '-', so these two \
                      domains share one jail file and only the first keeps protection."
                 );
             } else if let Ok(()) = std::fs::write(&jail_path, &jail_config) {
